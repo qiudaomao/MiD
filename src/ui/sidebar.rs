@@ -12,9 +12,9 @@ impl MiDWorkspace {
         div()
             .flex()
             .flex_col()
-            .w(px(248.0))
+            .w(px(264.0))
             .h_full()
-            // Transparent over macOS NSVisualEffectView vibrancy backdrop!
+            // Transparent over native macOS NSVisualEffectView(Sidebar) vibrancy!
             .pb(px(8.0))
             .child(
                 // Clean glass segmented tab switcher + quick new note actions
@@ -22,6 +22,7 @@ impl MiDWorkspace {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(4.0))
                     .px(px(10.0))
                     .pt(px(4.0))
                     .pb(px(6.0))
@@ -42,45 +43,46 @@ impl MiDWorkspace {
                         div()
                             .flex()
                             .items_center()
+                            .flex_shrink_0()
                             .gap(px(2.0))
                             .child(
                                 div()
                                     .id("new-md-btn")
                                     .flex()
                                     .items_center()
-                                    .gap(px(2.0))
-                                    .px(px(5.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
+                                    .justify_center()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_glass_control)
+                                    .border_1()
+                                    .border_color(t.border_glass)
+                                    .hover(|s| s.bg(t.bg_hover))
                                     .cursor_pointer()
-                                    .text_size(px(10.5))
-                                    .text_color(t.text_muted)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_new_note("md");
                                         cx.notify();
                                     }))
-                                    .child(icon(Icon::Plus, px(11.0), t.text_muted))
-                                    .child("md"),
+                                    .child(icon(Icon::Plus, px(13.0), t.text_primary)),
                             )
                             .child(
                                 div()
                                     .id("new-txt-btn")
                                     .flex()
                                     .items_center()
-                                    .gap(px(2.0))
+                                    .justify_center()
                                     .px(px(5.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
                                     .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
                                     .cursor_pointer()
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.text_muted)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_new_note("txt");
                                         cx.notify();
                                     }))
-                                    .child(icon(Icon::Plus, px(11.0), t.text_muted))
                                     .child("txt"),
                             ),
                     ),
@@ -274,8 +276,8 @@ impl MiDWorkspace {
             .id(SharedString::from(format!("sbtab-{}", label)))
             .flex()
             .items_center()
-            .gap(px(4.0))
-            .px(px(7.0))
+            .gap(px(3.5))
+            .px(px(6.0))
             .py(px(3.0))
             .rounded(px(5.0))
             .cursor_pointer()

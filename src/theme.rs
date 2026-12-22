@@ -52,14 +52,20 @@ pub struct Theme {
 
 impl Theme {
     pub fn dark() -> Self {
+        let bg_vibrancy = if cfg!(target_os = "macos") {
+            // Pure clear over native NSVisualEffectView(Sidebar) -> exact premultiplied alpha, zero halo!
+            rgba(0x00000000)
+        } else {
+            rgb(0x11141b)
+        };
         Self {
             mode: ThemeMode::Dark,
-            // Frosted obsidian glass over macOS NSVisualEffectView
-            bg_vibrancy: rgba(0x11141bc2),
-            bg_glass_control: rgba(0xffffff10),
-            bg_glass_hover: rgba(0xffffff14),
-            bg_glass_selected: rgba(0x63a1ff30),
-            border_glass: rgba(0xffffff14),
+            bg_vibrancy,
+            // Crisp opaque controls over the frosted vibrancy surface (zero Metal alpha-fringing)
+            bg_glass_control: rgb(0x222734),
+            bg_glass_hover: rgba(0xffffff12),
+            bg_glass_selected: rgb(0x253856),
+            border_glass: rgba(0xffffff18),
             // Crisp lifted card surface
             bg_canvas: rgb(0x161922),
             bg_sidebar: rgb(0x1a1e28),
@@ -96,14 +102,20 @@ impl Theme {
     }
 
     pub fn light() -> Self {
+        let bg_vibrancy = if cfg!(target_os = "macos") {
+            // Pure clear over native NSVisualEffectView(Sidebar) -> exact premultiplied alpha, zero halo!
+            rgba(0x00000000)
+        } else {
+            rgb(0xeef1f6)
+        };
         Self {
             mode: ThemeMode::Light,
-            // Translucent cool alabaster frosted glass over macOS NSVisualEffectView
-            bg_vibrancy: rgba(0xeef1f6b8),
-            bg_glass_control: rgba(0xffffffb8),
+            bg_vibrancy,
+            // Crisp opaque elevated controls over the frosted vibrancy surface (zero Metal alpha-fringing)
+            bg_glass_control: rgb(0xffffff),
             bg_glass_hover: rgba(0x0f172a0e),
-            bg_glass_selected: rgba(0x2563eb20),
-            border_glass: rgba(0x0f172a14),
+            bg_glass_selected: rgb(0xdbeafe),
+            border_glass: rgba(0x0f172a16),
             // Pure elevated lifted sheet
             bg_canvas: rgb(0xffffff),
             bg_sidebar: rgb(0xf7f8fb),

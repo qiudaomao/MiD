@@ -304,6 +304,7 @@ pub struct MiDWorkspace {
     pub input_focus: InputFocus,
     pub toast: Option<String>,
     pub toast_gen: u64,
+    pub applied_dark_mode: bool,
 }
 
 impl MiDWorkspace {
@@ -314,6 +315,9 @@ impl MiDWorkspace {
         } else {
             ThemeMode::Light
         };
+
+        // Install native macOS NSVisualEffectView(Sidebar) vibrancy behind GPUI's Metal view
+        crate::macos_vibrancy::install_vibrancy(window, config.dark_mode);
 
         let vault_path = config
             .last_vault
@@ -378,6 +382,7 @@ impl MiDWorkspace {
             input_focus: InputFocus::Editor,
             toast: Some("Loading vault in background...".to_string()),
             toast_gen: 0,
+            applied_dark_mode: theme_mode == ThemeMode::Dark,
         };
 
         ws.start_vault_load(vault_path, cx);
@@ -2315,6 +2320,10 @@ impl MiDWorkspace {
 
 impl Render for MiDWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.applied_dark_mode != self.config.dark_mode {
+            self.applied_dark_mode = self.config.dark_mode;
+            crate::macos_vibrancy::update_vibrancy_appearance(window, self.config.dark_mode);
+        }
         let t = self.theme;
         let show_sidebar = self.nav == ActiveNav::Notes && self.sidebar_visible;
 
