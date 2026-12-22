@@ -1,29 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod actions;
-mod ai;
-mod config;
-mod i18n;
-mod icons;
-mod macos_menu;
-mod macos_vibrancy;
-mod mcp;
-mod parser;
-mod search;
-mod sync;
-mod text_input;
-mod theme;
-mod todo;
-mod ui;
-mod vault;
-mod vim;
-
 use gpui::*;
-use ui::MiDWorkspace;
+use mid_core::{actions, config, http_server, icons, macos_vibrancy, mcp, ui::MiDWorkspace, vault};
 
 fn main() {
-    // Headless MCP (Model Context Protocol) stdio server mode: `mid --mcp [--vault <dir>]`
     let args: Vec<String> = std::env::args().collect();
+
+    // 1. Headless MCP (Model Context Protocol) stdio server mode: `mid --mcp [--vault <dir>]`
     if args.iter().any(|a| a == "--mcp") {
         let explicit_vault = args
             .windows(2)
@@ -34,6 +17,39 @@ fn main() {
             .filter(|p| p.exists() && p.is_dir())
             .unwrap_or_else(vault::Vault::default_starter_vault);
         mcp::run_stdio_server(&vault_path);
+        return;
+    }
+
+    // 2. Headless HTTP + MCP server mode: `mid --serve [--bind 0.0.0.0:3927] [--token <tok>] [--vault <dir>]`
+    if args.iter().any(|a| a == "--serve") {
+        let cfg = config::AppConfig::load();
+        let explicit_vault = args
+            .windows(2)
+            .find(|w| w[0] == "--vault")
+            .map(|w| std::path::PathBuf::from(&w[1]));
+        let vault_path = explicit_vault
+            .or(cfg.last_vault.clone())
+            .filter(|p| p.exists() && p.is_dir())
+            .unwrap_or_else(vault::Vault::default_starter_vault);
+        let bind = args
+            .windows(2)
+            .find(|w| w[0] == "--bind")
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| cfg.http.bind.clone());
+        let token = args
+            .windows(2)
+            .find(|w| w[0] == "--token")
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| cfg.http.token.clone());
+        if let Err(err) = http_server::run_http_server_blocking(
+            &bind,
+            vault_path,
+            cfg.effective_device_name(),
+            token,
+        ) {
+            eprintln!("Error: {}", err);
+            std::process::exit(1);
+        }
         return;
     }
 

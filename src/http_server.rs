@@ -1,0 +1,669 @@
+use crate::ai::{ActiveNoteSnapshot, execute_native_tool, load_workspace_state};
+use crate::mcp::handle_mcp_request;
+use crate::todo::DEFAULT_TODO_FILENAME;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+/// Live shared state for the embedded or standalone MiD HTTP + MCP server.
+pub struct HttpServerState {
+    pub vault_root: Mutex<PathBuf>,
+    pub device_name: Mutex<String>,
+    pub token: Mutex<String>,
+    /// Queue of vault relative paths modified/created/deleted by remote HTTP clients,
+    /// drained by the MiD GUI for instant live hot-reload.
+    pub changed_files: Mutex<Vec<String>>,
+    pub todo_modified: AtomicBool,
+}
+
+impl HttpServerState {
+    pub fn new(vault_root: PathBuf, device_name: String, token: String) -> Self {
+        Self {
+            vault_root: Mutex::new(vault_root),
+            device_name: Mutex::new(device_name),
+            token: Mutex::new(token),
+            changed_files: Mutex::new(Vec::new()),
+            todo_modified: AtomicBool::new(false),
+        }
+    }
+
+    pub fn update_context(&self, vault_root: PathBuf, device_name: String, token: String) {
+        if let Ok(mut v) = self.vault_root.lock() {
+            *v = vault_root;
+        }
+        if let Ok(mut d) = self.device_name.lock() {
+            *d = device_name;
+        }
+        if let Ok(mut t) = self.token.lock() {
+            *t = token;
+        }
+    }
+
+    pub fn drain_changes(&self) -> (Vec<String>, bool) {
+        let files = self
+            .changed_files
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        let todo = self.todo_modified.swap(false, Ordering::SeqCst);
+        (files, todo)
+    }
+
+    fn record_changes(&self, modified: Vec<String>, todo_mod: bool) {
+        if !modified.is_empty() {
+            if let Ok(mut q) = self.changed_files.lock() {
+                for f in modified {
+                    if !q.contains(&f) {
+                        q.push(f);
+                    }
+                }
+            }
+        }
+        if todo_mod {
+            self.todo_modified.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Handle to a running background HTTP server thread. Dropping or calling `stop()` shuts it down cleanly.
+pub struct HttpServerHandle {
+    pub bind_addr: String,
+    pub state: Arc<HttpServerState>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl HttpServerHandle {
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        // Nudge non-blocking/blocking accept loop if needed
+        let _ = TcpStream::connect(&self.bind_addr);
+    }
+}
+
+impl Drop for HttpServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Start MiD's native zero-bloat HTTP + Streamable MCP server in a background thread.
+pub fn spawn_http_server(
+    bind_addr: &str,
+    state: Arc<HttpServerState>,
+) -> Result<HttpServerHandle, String> {
+    let listener = TcpListener::bind(bind_addr)
+        .map_err(|e| format!("Failed to bind HTTP server on {}: {}", bind_addr, e))?;
+    let actual_addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind_addr.to_string());
+    let _ = listener.set_nonblocking(true);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop_flag.clone();
+    let state_bg = state.clone();
+
+    thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let st = state_bg.clone();
+                    thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                        handle_connection(stream, &st);
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(35));
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    });
+
+    Ok(HttpServerHandle {
+        bind_addr: actual_addr,
+        state,
+        stop_flag,
+    })
+}
+
+/// Blocking foreground HTTP server for `mid-cli serve` / `mid --serve`.
+pub fn run_http_server_blocking(
+    bind_addr: &str,
+    vault_root: PathBuf,
+    device_name: String,
+    token: String,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(bind_addr)
+        .map_err(|e| format!("Failed to bind HTTP server on {}: {}", bind_addr, e))?;
+    let actual = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind_addr.to_string());
+    let state = Arc::new(HttpServerState::new(vault_root.clone(), device_name.clone(), token.clone()));
+    eprintln!(
+        "MiD HTTP & MCP server listening on http://{} (device: {}, vault: {}, auth: {})",
+        actual,
+        device_name,
+        vault_root.display(),
+        if token.is_empty() { "off" } else { "bearer token" }
+    );
+    for stream in listener.incoming().flatten() {
+        let st = state.clone();
+        thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+            handle_connection(stream, &st);
+        });
+    }
+    Ok(())
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_query_string(qs: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn read_http_request(stream: &TcpStream) -> Option<ParsedHttpRequest> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).ok()? == 0 {
+        return None;
+    }
+    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let method = parts[0].to_ascii_uppercase();
+    let raw_target = parts[1];
+    let (raw_path, query) = match raw_target.split_once('?') {
+        Some((p, qs)) => (p.to_string(), parse_query_string(qs)),
+        None => (raw_target.to_string(), HashMap::new()),
+    };
+
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024);
+
+    let mut body_bytes = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body_bytes).ok()?;
+    }
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
+
+    Some(ParsedHttpRequest {
+        method,
+        path: percent_decode(&raw_path),
+        query,
+        headers,
+        body,
+    })
+}
+
+fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        reason,
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn check_auth(req: &ParsedHttpRequest, expected_token: &str) -> bool {
+    let expected = expected_token.trim();
+    if expected.is_empty() {
+        return true;
+    }
+    if let Some(auth) = req.headers.get("authorization") {
+        let provided = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+            .unwrap_or(auth)
+            .trim();
+        if provided == expected {
+            return true;
+        }
+    }
+    if let Some(tok) = req.query.get("token") {
+        if tok.trim() == expected {
+            return true;
+        }
+    }
+    false
+}
+
+fn safe_delete_note(vault_root: &Path, rel_path: &str) -> Result<String, String> {
+    let clean = rel_path.trim().replace('\\', "/").trim_start_matches('/').to_string();
+    if clean.is_empty() {
+        return Err("Empty path".to_string());
+    }
+    for comp in Path::new(&clean).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!("Invalid relative path: {}", rel_path));
+        }
+    }
+    let abs = vault_root.join(&clean);
+    if !abs.exists() {
+        return Err(format!("File not found: {}", clean));
+    }
+    fs::remove_file(&abs).map_err(|e| format!("Failed deleting {}: {}", clean, e))?;
+    Ok(clean)
+}
+
+fn handle_connection(mut stream: TcpStream, state: &HttpServerState) {
+    let Some(req) = read_http_request(&stream) else {
+        return;
+    };
+
+    if req.method == "OPTIONS" {
+        write_json_response(&mut stream, 204, "No Content", "");
+        return;
+    }
+
+    let vault_root = state
+        .vault_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let device_name = state
+        .device_name
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "MiD".to_string());
+    let token = state
+        .token
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    // Public health endpoint (so clients can verify connectivity & device name)
+    if req.method == "GET" && (req.path == "/api/health" || req.path == "/health") {
+        let body = json!({
+            "ok": true,
+            "app": "MiD",
+            "version": env!("CARGO_PKG_VERSION"),
+            "device": device_name,
+            "vault": vault_root.file_name().and_then(|s| s.to_str()).unwrap_or("Vault"),
+            "auth_required": !token.trim().is_empty(),
+        })
+        .to_string();
+        write_json_response(&mut stream, 200, "OK", &body);
+        return;
+    }
+
+    if !check_auth(&req, &token) {
+        write_json_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            r#"{"error":"Unauthorized: missing or invalid Bearer token"}"#,
+        );
+        return;
+    }
+
+    // Streamable HTTP MCP JSON-RPC 2.0 endpoint
+    if req.method == "POST" && req.path == "/mcp" {
+        let Ok(rpc) = serde_json::from_str::<Value>(&req.body) else {
+            write_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+            );
+            return;
+        };
+        if let Some(resp) = handle_mcp_request(&vault_root, &rpc) {
+            write_json_response(&mut stream, 200, "OK", &resp.to_string());
+        } else {
+            write_json_response(&mut stream, 202, "Accepted", "{}");
+        }
+        return;
+    }
+
+    let ws_state = load_workspace_state(&vault_root);
+    let active_note = ws_state.active_tab.as_ref().and_then(|rel| {
+        let content = fs::read_to_string(vault_root.join(rel)).ok()?;
+        Some(ActiveNoteSnapshot {
+            rel_path: rel.clone(),
+            content,
+        })
+    });
+    let todo_file = ws_state
+        .active_todo_rel
+        .as_ref()
+        .map(|r| vault_root.join(r))
+        .unwrap_or_else(|| vault_root.join(DEFAULT_TODO_FILENAME));
+
+    let mut modified_files = Vec::new();
+    let mut todo_modified = false;
+
+    let (status, reason, body) = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/files") => {
+            let mut args = serde_json::Map::new();
+            if let Some(f) = req.query.get("folder") {
+                args.insert("folder".into(), Value::String(f.clone()));
+            }
+            if let Some(p) = req.query.get("pattern") {
+                args.insert("pattern".into(), Value::String(p.clone()));
+            }
+            if let Some(l) = req.query.get("limit").and_then(|s| s.parse::<u64>().ok()) {
+                args.insert("limit".into(), Value::Number(l.into()));
+            }
+            let out = execute_native_tool(
+                &vault_root,
+                &todo_file,
+                active_note.as_ref(),
+                &ws_state.open_tabs,
+                "list_files",
+                &Value::Object(args),
+                &mut modified_files,
+                &mut todo_modified,
+            );
+            (200, "OK", out)
+        }
+        ("GET", "/api/tabs") => {
+            let out = execute_native_tool(
+                &vault_root,
+                &todo_file,
+                active_note.as_ref(),
+                &ws_state.open_tabs,
+                "get_open_tabs",
+                &json!({}),
+                &mut modified_files,
+                &mut todo_modified,
+            );
+            (200, "OK", out)
+        }
+        ("GET", "/api/tags") => {
+            let out = execute_native_tool(
+                &vault_root,
+                &todo_file,
+                active_note.as_ref(),
+                &ws_state.open_tabs,
+                "list_tags",
+                &json!({}),
+                &mut modified_files,
+                &mut todo_modified,
+            );
+            (200, "OK", out)
+        }
+        ("GET", "/api/search") => {
+            let q = req.query.get("q").cloned().unwrap_or_default();
+            let regex = req
+                .query
+                .get("regex")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let yaml_only = req
+                .query
+                .get("yaml_only")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let limit = req
+                .query
+                .get("limit")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30);
+            let out = execute_native_tool(
+                &vault_root,
+                &todo_file,
+                active_note.as_ref(),
+                &ws_state.open_tabs,
+                "search_vault",
+                &json!({
+                    "query": q,
+                    "regex": regex,
+                    "yaml_only": yaml_only,
+                    "limit": limit,
+                }),
+                &mut modified_files,
+                &mut todo_modified,
+            );
+            (200, "OK", out)
+        }
+        ("GET", "/api/note") => {
+            let rel = req.query.get("path").cloned().unwrap_or_default();
+            let mut args = serde_json::Map::new();
+            args.insert("rel_path".into(), Value::String(rel));
+            if let Some(s) = req
+                .query
+                .get("start_line")
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                args.insert("start_line".into(), Value::Number(s.into()));
+            }
+            if let Some(e) = req
+                .query
+                .get("end_line")
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                args.insert("end_line".into(), Value::Number(e.into()));
+            } else {
+                // Full file read for remote editor/TUI
+                args.insert("end_line".into(), Value::Number(100_000u64.into()));
+            }
+            let out = execute_native_tool(
+                &vault_root,
+                &todo_file,
+                active_note.as_ref(),
+                &ws_state.open_tabs,
+                "read_note",
+                &Value::Object(args),
+                &mut modified_files,
+                &mut todo_modified,
+            );
+            (200, "OK", out)
+        }
+        ("PUT", "/api/note") | ("POST", "/api/note") => {
+            let args: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+            let out = execute_native_tool(
+                &vault_root,
+                &todo_file,
+                active_note.as_ref(),
+                &ws_state.open_tabs,
+                "write_note",
+                &args,
+                &mut modified_files,
+                &mut todo_modified,
+            );
+            (200, "OK", out)
+        }
+        ("PATCH", "/api/note") => {
+            let args: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+            let out = execute_native_tool(
+                &vault_root,
+                &todo_file,
+                active_note.as_ref(),
+                &ws_state.open_tabs,
+                "edit_note",
+                &args,
+                &mut modified_files,
+                &mut todo_modified,
+            );
+            (200, "OK", out)
+        }
+        ("DELETE", "/api/note") => {
+            let rel = req.query.get("path").cloned().unwrap_or_default();
+            match safe_delete_note(&vault_root, &rel) {
+                Ok(clean) => {
+                    modified_files.push(clean.clone());
+                    (200, "OK", json!({ "ok": true, "deleted": clean }).to_string())
+                }
+                Err(err) => (400, "Bad Request", json!({ "error": err }).to_string()),
+            }
+        }
+        ("GET", "/api/todos") => {
+            let out = execute_native_tool(
+                &vault_root,
+                &todo_file,
+                active_note.as_ref(),
+                &ws_state.open_tabs,
+                "manage_todos",
+                &json!({ "action": "list" }),
+                &mut modified_files,
+                &mut todo_modified,
+            );
+            (200, "OK", out)
+        }
+        ("POST", "/api/todos") => {
+            let args: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+            let out = execute_native_tool(
+                &vault_root,
+                &todo_file,
+                active_note.as_ref(),
+                &ws_state.open_tabs,
+                "manage_todos",
+                &args,
+                &mut modified_files,
+                &mut todo_modified,
+            );
+            (200, "OK", out)
+        }
+        _ => (
+            404,
+            "Not Found",
+            json!({ "error": format!("Unknown route: {} {}", req.method, req.path) }).to_string(),
+        ),
+    };
+
+    state.record_changes(modified_files, todo_modified);
+    write_json_response(&mut stream, status, reason, &body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http_exchange(addr: &str, raw_req: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn http_server_serves_rest_api_auth_and_streamable_mcp() {
+        let tmp = std::env::temp_dir().join(format!("mid_http_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("readme.md"), "# Remote Hello\nFrom HTTP API.\n").unwrap();
+
+        let state = Arc::new(HttpServerState::new(
+            tmp.clone(),
+            "Win-Desktop".to_string(),
+            "secret123".to_string(),
+        ));
+        let handle = spawn_http_server("127.0.0.1:0", state.clone()).unwrap();
+        let addr = handle.bind_addr.clone();
+
+        // 1. Health endpoint works without auth
+        let health = http_exchange(&addr, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("200 OK"));
+        assert!(health.contains("Win-Desktop"));
+
+        // 2. Unauthorized without token
+        let unauth = http_exchange(&addr, "GET /api/files HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unauth.contains("401 Unauthorized"));
+
+        // 3. Authorized GET /api/files + GET /api/note
+        let files = http_exchange(
+            &addr,
+            "GET /api/files HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n\r\n",
+        );
+        assert!(files.contains("readme.md"));
+
+        // 4. PUT /api/note writes file and records change for GUI hot-reload
+        let put_body = r##"{"rel_path":"remote.md","content":"# Created Remotely\n"}"##;
+        let put_req = format!(
+            "PUT /api/note HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nContent-Length: {}\r\n\r\n{}",
+            put_body.len(),
+            put_body
+        );
+        let put_resp = http_exchange(&addr, &put_req);
+        assert!(put_resp.contains("\"ok\":true"));
+        assert!(tmp.join("remote.md").exists());
+        let (changed, _) = state.drain_changes();
+        assert_eq!(changed, vec!["remote.md"]);
+
+        // 5. POST /mcp handles Streamable HTTP MCP tools/list
+        let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+        let mcp_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nContent-Length: {}\r\n\r\n{}",
+            mcp_body.len(),
+            mcp_body
+        );
+        let mcp_resp = http_exchange(&addr, &mcp_req);
+        assert!(mcp_resp.contains("get_open_tabs"));
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

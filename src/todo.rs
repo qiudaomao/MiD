@@ -1,4 +1,5 @@
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
+#[cfg(feature = "gui")]
 use gpui::{Rgba, rgb};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -39,6 +40,7 @@ impl TodoColor {
         }
     }
 
+    #[cfg(feature = "gui")]
     pub fn rgb(&self) -> Rgba {
         match self {
             Self::Red => rgb(0xf45d6d),

@@ -23,7 +23,7 @@ impl LanguagePref {
 
 /// Detect the operating system's preferred UI language (macOS `NSLocale`, Windows UI lang, or `LANG`/`LC_ALL`).
 pub fn detect_system_language() -> Language {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "gui"))]
     {
         use objc2_foundation::NSLocale;
         let langs = NSLocale::preferredLanguages();
@@ -222,6 +222,13 @@ fn tr_en(key: &str) -> &'static str {
         "settings.fetching_models" => "Loading…",
         "settings.mcp_section" => "MCP Server (stdio)",
         "settings.copy_mcp" => "Copy MCP JSON",
+        "settings.http_section" => "HTTP & Remote API Server (for mid-cli / TUI / HTTP MCP)",
+        "settings.http_on" => "✓ Running",
+        "settings.http_off" => "○ Stopped",
+        "settings.http_bind" => "Bind address (127.0.0.1:3927 or 0.0.0.0:3927 for LAN)",
+        "settings.http_token" => "Optional Bearer Token (local only)",
+        "settings.http_restart" => "Apply & Restart",
+        "settings.copy_cli_cmd" => "Copy Remote TUI Command",
         // Conflict Modal
         "conflict.title" => "Sync Conflict Detected",
         "conflict.subtitle" => "Automatic 3-way merge could not resolve overlapping changes. Choose how to resolve:",
@@ -468,6 +475,13 @@ fn tr_zh(key: &str) -> &'static str {
         "settings.fetching_models" => "获取中…",
         "settings.mcp_section" => "对外 MCP 服务 (stdio)",
         "settings.copy_mcp" => "复制 MCP 配置",
+        "settings.http_section" => "HTTP 与远程 API 服务（供 Linux mid-cli / TUI / HTTP MCP 远程连接）",
+        "settings.http_on" => "✓ 已启动",
+        "settings.http_off" => "○ 已关闭",
+        "settings.http_bind" => "监听地址（本机 127.0.0.1:3927，局域网远程用 0.0.0.0:3927）",
+        "settings.http_token" => "可选访问 Token（仅存本机）",
+        "settings.http_restart" => "应用并重启",
+        "settings.copy_cli_cmd" => "复制远程 TUI 命令",
         // Conflict Modal
         "conflict.title" => "同步冲突处理",
         "conflict.subtitle" => "自动三方合并无法解决重叠修改，请手动选择保留版本：",

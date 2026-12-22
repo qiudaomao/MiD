@@ -1,3 +1,4 @@
+#[cfg(feature = "gui")]
 use gpui::{BoxShadow, Hsla, Rgba, hsla, point, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +29,7 @@ pub enum ThemeMode {
     Light,
 }
 
+#[cfg(feature = "gui")]
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub mode: ThemeMode,
@@ -75,6 +77,7 @@ pub struct Theme {
     pub selection_bg: Rgba,
 }
 
+#[cfg(feature = "gui")]
 impl Theme {
     pub fn dark() -> Self {
         let bg_vibrancy = if cfg!(target_os = "macos") {

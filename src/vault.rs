@@ -1,4 +1,5 @@
 use crate::parser::{ParsedFrontmatter, extract_all_tags, split_frontmatter};
+#[cfg(feature = "gui")]
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -709,7 +710,10 @@ impl Vault {
         let clean = folder_rel.trim_matches('/');
         let abs = self.root.join(clean);
         if abs.exists() {
+            #[cfg(feature = "gui")]
             crate::macos_menu::trash_or_remove_file(&abs)?;
+            #[cfg(not(feature = "gui"))]
+            fs::remove_dir_all(&abs).map_err(|e| format!("Failed to delete folder: {}", e))?;
         }
 
         let prefix = format!("{}/", clean);
@@ -915,7 +919,10 @@ impl Vault {
         let old_tags = self.notes[idx].tags.clone();
 
         if abs_path.exists() {
+            #[cfg(feature = "gui")]
             crate::macos_menu::trash_or_remove_file(&abs_path)?;
+            #[cfg(not(feature = "gui"))]
+            fs::remove_file(&abs_path).map_err(|e| format!("Failed to delete file: {}", e))?;
         }
 
         self.notes.remove(idx);
@@ -1095,6 +1102,7 @@ impl Vault {
 
     /// Read image from OS clipboard (macOS / Windows) and save as PNG into the configured assets folder.
     /// Returns `(markdown_link_path, abs_saved_path)`.
+    #[cfg(feature = "gui")]
     pub fn save_clipboard_image(&self, note_stem: &str) -> Result<(String, PathBuf), String> {
         let mut clipboard = arboard::Clipboard::new()
             .map_err(|e| format!("Clipboard unavailable: {}", e))?;

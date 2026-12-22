@@ -12,6 +12,7 @@ use crate::ai::{
     list_chat_sessions, load_chat_session, new_session_id, run_agent_turn, save_workspace_state,
 };
 use crate::config::{AppConfig, SyncMode};
+use crate::http_server::{HttpServerHandle, HttpServerState, spawn_http_server};
 use crate::i18n::{Language, LanguagePref};
 use crate::icons::{Icon, icon};
 use crate::macos_menu::{
@@ -210,6 +211,8 @@ pub enum InputFocus {
     SettingsAiBaseUrl,
     SettingsAiApiKey,
     SettingsAiModel,
+    SettingsHttpBind,
+    SettingsHttpToken,
 }
 
 #[derive(Clone, Debug)]
@@ -658,6 +661,12 @@ pub struct MiDWorkspace {
     pub settings_ai_base_url: TextInputState,
     pub settings_ai_api_key: TextInputState,
     pub settings_ai_model: TextInputState,
+    pub settings_http_bind: TextInputState,
+    pub settings_http_token: TextInputState,
+
+    // Embedded HTTP + Streamable MCP server handle & hot-reload watcher
+    pub http_server: Option<HttpServerHandle>,
+    pub http_status_msg: Option<String>,
 
     // Global Search Popup Dialog (Cmd+Shift+F / Search icon)
     pub search_open: bool,
@@ -744,6 +753,8 @@ impl MiDWorkspace {
         let initial_ai_url = config.ai.base_url.clone();
         let initial_ai_key = config.ai.api_key.clone();
         let initial_ai_model = config.ai.model.clone();
+        let initial_http_bind = config.http.bind.clone();
+        let initial_http_token = config.http.token.clone();
         let initial_sessions = list_chat_sessions(&vault_path);
         let (initial_session_id, initial_messages) = if let Some(latest) = initial_sessions.first()
         {
@@ -828,6 +839,10 @@ impl MiDWorkspace {
             settings_ai_base_url: TextInputState::new(initial_ai_url),
             settings_ai_api_key: TextInputState::new(initial_ai_key),
             settings_ai_model: TextInputState::new(initial_ai_model),
+            settings_http_bind: TextInputState::new(initial_http_bind),
+            settings_http_token: TextInputState::new(initial_http_token),
+            http_server: None,
+            http_status_msg: None,
             search_open: false,
             search_gen: 0,
             search_loading: false,
@@ -854,6 +869,7 @@ impl MiDWorkspace {
         };
 
         ws.start_vault_load(vault_path, cx);
+        ws.restart_http_server(cx);
         ws
     }
 
@@ -2360,8 +2376,103 @@ impl MiDWorkspace {
         self.config.ai.api_key = self.settings_ai_api_key.text.trim().to_string();
         self.config.ai.model = self.settings_ai_model.text.trim().to_string();
         let root = self.vault.root.clone();
+        self.config.http.bind = self.settings_http_bind.text.trim().to_string();
+        if self.config.http.bind.is_empty() {
+            self.config.http.bind = "127.0.0.1:3927".to_string();
+        }
+        self.config.http.token = self.settings_http_token.text.clone();
         self.config.save_vault_settings(&root);
+        if let Some(ref srv) = self.http_server {
+            srv.state.update_context(
+                root,
+                self.config.effective_device_name(),
+                self.config.http.token.clone(),
+            );
+        }
         self.rebuild_sidebar_rows();
+    }
+
+    pub fn restart_http_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.http_server.take() {
+            prev.stop();
+        }
+        if !self.config.http.enabled {
+            self.http_status_msg = None;
+            return;
+        }
+        let bind = if self.config.http.bind.trim().is_empty() {
+            "127.0.0.1:3927".to_string()
+        } else {
+            self.config.http.bind.trim().to_string()
+        };
+        let state = std::sync::Arc::new(HttpServerState::new(
+            self.vault.root.clone(),
+            self.config.effective_device_name(),
+            self.config.http.token.clone(),
+        ));
+        match spawn_http_server(&bind, state.clone()) {
+            Ok(handle) => {
+                let actual = handle.bind_addr.clone();
+                self.http_status_msg = Some(format!("http://{}", actual));
+                self.http_server = Some(handle);
+                // Live watcher: hot-reload any note/todo edited by remote `mid-cli` / HTTP clients!
+                let state_poll = state.clone();
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(350))
+                            .await;
+                        let (changed, todo_mod) = state_poll.drain_changes();
+                        let still_same = this
+                            .update(cx, |ws, cx| {
+                                let same = ws
+                                    .http_server
+                                    .as_ref()
+                                    .is_some_and(|h| std::sync::Arc::ptr_eq(&h.state, &state_poll));
+                                if !same {
+                                    return false;
+                                }
+                                if !changed.is_empty() {
+                                    ws.reload_external_changes(&changed);
+                                    cx.notify();
+                                }
+                                if todo_mod {
+                                    ws.todos =
+                                        TodoStore::load_from_file(ws.todos.file_path.clone());
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !still_same {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.http_status_msg = Some(format!("Error: {}", err));
+            }
+        }
+    }
+
+    pub fn remote_tui_command(&self) -> String {
+        let addr = self
+            .http_server
+            .as_ref()
+            .map(|h| h.bind_addr.clone())
+            .unwrap_or_else(|| self.config.http.bind.clone());
+        let host_hint = addr.replace("0.0.0.0", "<this-machine-ip>");
+        if self.config.http.token.trim().is_empty() {
+            format!("mid-cli tui --remote http://{}", host_hint)
+        } else {
+            format!(
+                "mid-cli tui --remote http://{} --token '{}'",
+                host_hint,
+                self.config.http.token.trim()
+            )
+        }
     }
 
     /// Non-blocking two-phase background vault loader:
@@ -2384,6 +2495,13 @@ impl MiDWorkspace {
             self.ai_messages.clear();
         }
         self.ai_history_open = false;
+        if let Some(ref srv) = self.http_server {
+            srv.state.update_context(
+                path.clone(),
+                self.config.effective_device_name(),
+                self.config.http.token.clone(),
+            );
+        }
         self.vault = Vault::empty(path.clone(), assets.clone());
         self.vault_loading = true;
         self.index_progress = None;
@@ -3068,6 +3186,8 @@ impl MiDWorkspace {
             InputFocus::SettingsAiBaseUrl => Some(&mut self.settings_ai_base_url),
             InputFocus::SettingsAiApiKey => Some(&mut self.settings_ai_api_key),
             InputFocus::SettingsAiModel => Some(&mut self.settings_ai_model),
+            InputFocus::SettingsHttpBind => Some(&mut self.settings_http_bind),
+            InputFocus::SettingsHttpToken => Some(&mut self.settings_http_token),
             InputFocus::Editor => None,
         }
     }
@@ -3949,6 +4069,8 @@ impl MiDWorkspace {
             InputFocus::SettingsAiBaseUrl => Some(&self.settings_ai_base_url),
             InputFocus::SettingsAiApiKey => Some(&self.settings_ai_api_key),
             InputFocus::SettingsAiModel => Some(&self.settings_ai_model),
+            InputFocus::SettingsHttpBind => Some(&self.settings_http_bind),
+            InputFocus::SettingsHttpToken => Some(&self.settings_http_token),
             InputFocus::Editor => None,
         };
         if let Some(inp) = inp {
@@ -3987,6 +4109,8 @@ impl MiDWorkspace {
                 | InputFocus::SettingsAiBaseUrl
                 | InputFocus::SettingsAiApiKey
                 | InputFocus::SettingsAiModel
+                | InputFocus::SettingsHttpBind
+                | InputFocus::SettingsHttpToken
         )
     }
 
@@ -4348,7 +4472,9 @@ impl MiDWorkspace {
             | InputFocus::SettingsGitRemote
             | InputFocus::SettingsAiBaseUrl
             | InputFocus::SettingsAiApiKey
-            | InputFocus::SettingsAiModel => {}
+            | InputFocus::SettingsAiModel
+            | InputFocus::SettingsHttpBind
+            | InputFocus::SettingsHttpToken => {}
             InputFocus::Palette => {}
             InputFocus::Editor => {
                 if self.nav != ActiveNav::Notes || self.editor_mode == EditorMode::View {
@@ -5887,6 +6013,176 @@ impl MiDWorkspace {
                                                     }))
                                                     .child(icon(Icon::Copy, px(11.0), t.text_muted))
                                                     .child(self.tr("settings.copy_mcp")),
+                                            ),
+                                    ),
+                            )
+                            // Embedded HTTP & Streamable MCP Server (for remote Linux mid-cli / TUI!)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child(self.tr("settings.http_section")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-http-toggle")
+                                                    .px(px(10.0))
+                                                    .py(px(3.5))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .when(self.config.http.enabled, |d| {
+                                                        d.bg(t.accent_soft)
+                                                            .text_color(t.accent_primary)
+                                                    })
+                                                    .when(!self.config.http.enabled, |d| {
+                                                        d.bg(t.bg_sidebar)
+                                                            .border_1()
+                                                            .border_color(t.border_subtle)
+                                                            .text_color(t.text_muted)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.config.http.enabled =
+                                                            !this.config.http.enabled;
+                                                        this.commit_settings_inputs();
+                                                        this.restart_http_server(cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if self.config.http.enabled {
+                                                        self.tr("settings.http_on")
+                                                    } else {
+                                                        self.tr("settings.http_off")
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(8.0))
+                                            .child(div().flex_1().min_w_0().child(
+                                                self.render_settings_text_field(
+                                                    "settings-http-bind",
+                                                    &self.settings_http_bind,
+                                                    self.tr("settings.http_bind"),
+                                                    InputFocus::SettingsHttpBind,
+                                                    false,
+                                                    cx,
+                                                ),
+                                            ))
+                                            .child(div().flex_1().min_w_0().child(
+                                                self.render_settings_text_field(
+                                                    "settings-http-token",
+                                                    &self.settings_http_token,
+                                                    self.tr("settings.http_token"),
+                                                    InputFocus::SettingsHttpToken,
+                                                    true,
+                                                    cx,
+                                                ),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family("monospace")
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_muted)
+                                                    .child(
+                                                        self.http_status_msg
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                self.tr("settings.local_only_hint")
+                                                                    .to_string()
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .id("settings-copy-cli-btn")
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .px(px(8.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(t.bg_sidebar)
+                                                            .border_1()
+                                                            .border_color(t.border_subtle)
+                                                            .hover(|s| s.bg(t.bg_hover))
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.5))
+                                                            .text_color(t.text_secondary)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                let cmd = this.remote_tui_command();
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(cmd),
+                                                                );
+                                                                this.notify_toast(
+                                                                    "Copied mid-cli remote command",
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            }))
+                                                            .child(icon(
+                                                                Icon::Copy,
+                                                                px(11.0),
+                                                                t.text_muted,
+                                                            ))
+                                                            .child(self.tr("settings.copy_cli_cmd")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("settings-http-restart")
+                                                            .px(px(9.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(t.accent_soft)
+                                                            .hover(|s| s.bg(t.bg_selected))
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t.accent_primary)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.commit_settings_inputs();
+                                                                this.restart_http_server(cx);
+                                                                this.notify_toast(
+                                                                    "HTTP server updated",
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            }))
+                                                            .child(self.tr("settings.http_restart")),
+                                                    ),
                                             ),
                                     ),
                             )

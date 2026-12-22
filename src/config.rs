@@ -61,6 +61,31 @@ impl Default for AiConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HttpConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_http_bind")]
+    pub bind: String,
+    /// Optional Bearer token stored strictly on this machine (never synced to `.mid/`).
+    #[serde(default)]
+    pub token: String,
+}
+
+fn default_http_bind() -> String {
+    "127.0.0.1:3927".to_string()
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: default_http_bind(),
+            token: String::new(),
+        }
+    }
+}
+
 /// Machine-local secrets per vault (persisted ONLY in OS local app config, never synced into `.mid/`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LocalVaultSecrets {
@@ -220,6 +245,9 @@ pub struct AppConfig {
     pub sync: SyncConfig,
     #[serde(default)]
     pub ai: AiConfig,
+    /// Local HTTP + Streamable MCP API server configuration (stored strictly on this machine).
+    #[serde(default)]
+    pub http: HttpConfig,
     /// Per-vault local secrets (`api_key`, `webdav_password`) stored ONLY on this machine.
     #[serde(default)]
     pub vault_secrets: HashMap<String, LocalVaultSecrets>,
@@ -243,6 +271,7 @@ impl Default for AppConfig {
             hidden_patterns: Vec::new(),
             sync: SyncConfig::default(),
             ai: AiConfig::default(),
+            http: HttpConfig::default(),
             vault_secrets: HashMap::new(),
         }
     }
