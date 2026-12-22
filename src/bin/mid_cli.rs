@@ -15,12 +15,141 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CliProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    remote: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    password: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    vault: String,
+}
+
+/// CLI & TUI configuration persisted at `~/.config/mid/config.json` (override with `--config`).
+/// Allows running `mid-cli` directly into TUI without passing `--remote` / `--token` every time.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CliConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    default_profile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    remote: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    password: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    vault: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    profiles: BTreeMap<String, CliProfile>,
+}
+
+impl CliConfig {
+    /// Standard `~/.config/mid/config.json` path (honoring `$XDG_CONFIG_HOME` if set on Linux/macOS).
+    fn default_path() -> PathBuf {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("mid").join("config.json");
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            return home.join(".config").join("mid").join("config.json");
+        }
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("mid")
+            .join("config.json")
+    }
+
+    fn load_from(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating {}: {}", parent.display(), e))?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(path, format!("{}\n", json))
+            .map_err(|e| format!("Failed writing {}: {}", path.display(), e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    /// Resolve `(remote, auth_token_or_password, vault)` for the requested or default profile.
+    fn resolve(&self, requested_profile: Option<&str>) -> (Option<String>, String, Option<PathBuf>) {
+        let profile_name = requested_profile
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let d = self.default_profile.trim();
+                if d.is_empty() { None } else { Some(d) }
+            });
+
+        let (rem, tok, pass, vlt) = if let Some(name) = profile_name {
+            if let Some(p) = self.profiles.get(name) {
+                (
+                    p.remote.trim(),
+                    p.token.trim(),
+                    p.password.as_str(),
+                    p.vault.trim(),
+                )
+            } else {
+                (
+                    self.remote.trim(),
+                    self.token.trim(),
+                    self.password.as_str(),
+                    self.vault.trim(),
+                )
+            }
+        } else {
+            (
+                self.remote.trim(),
+                self.token.trim(),
+                self.password.as_str(),
+                self.vault.trim(),
+            )
+        };
+
+        let remote_opt = if rem.is_empty() {
+            None
+        } else {
+            Some(rem.to_string())
+        };
+        let auth = if !tok.is_empty() {
+            tok.to_string()
+        } else if !pass.is_empty() {
+            pass.to_string()
+        } else {
+            String::new()
+        };
+        let vault_opt = if vlt.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(vlt))
+        };
+        (remote_opt, auth, vault_opt)
+    }
+}
 
 enum Backend {
     Local { vault_root: PathBuf },
@@ -308,15 +437,26 @@ fn print_help() {
 USAGE:
   mid-cli [GLOBAL OPTIONS] [COMMAND]
 
+CONFIG FILE:
+  ~/.config/mid/config.json  (auto-loaded so `mid-cli` opens TUI directly!)
+
 GLOBAL OPTIONS:
-  --remote <URL>       Connect remotely to a MiD GUI or `mid-cli serve` (or set $MID_REMOTE)
+  -p, --profile <NAME> Select a named profile from ~/.config/mid/config.json (or $MID_PROFILE)
+  --config <PATH>      Use a custom CLI config file path
+  --remote <URL>       Connect remotely to a MiD GUI or `mid-cli serve` (or $MID_REMOTE)
                        Example: --remote http://192.168.1.20:3927
-  --token <TOKEN>      Bearer token for remote HTTP auth (or set $MID_TOKEN)
-  --vault <PATH>       Local vault path (defaults to last opened MiD vault)
+  --token <TOKEN>      Bearer token for remote HTTP auth (or $MID_TOKEN)
+  --password <PASS>    WebUI/HTTP password (also accepted as auth, or $MID_PASSWORD)
+  --vault <PATH>       Local vault path (defaults to config.json or last opened MiD vault)
   -h, --help           Show this help message
 
 COMMANDS:
   tui                  Launch interactive split-pane Terminal UI (default if no command given)
+  config path          Print config file path (~/.config/mid/config.json)
+  config show          Show current ~/.config/mid/config.json
+  config init          Create a starter ~/.config/mid/config.json template
+  config set           Save --remote / --token / --password / --vault (add -p <name> for a profile)
+  config use <NAME>    Switch default_profile in ~/.config/mid/config.json
   serve                Start headless HTTP + WebUI + Streamable MCP server
                        Options: --bind 0.0.0.0:3927 --token <TOKEN> --password <PASS> [--no-webui]
   mcp                  Start headless stdio MCP (Model Context Protocol) server
@@ -337,11 +477,15 @@ COMMANDS:
                        Toggle completion of a todo item
 
 EXAMPLES:
-  # Connect from Linux SSH to a Windows/macOS MiD GUI over LAN:
-  mid-cli tui --remote http://192.168.1.20:3927 --token mysecret
+  # Save Windows GUI remote once into ~/.config/mid/config.json, then just run `mid-cli`:
+  mid-cli config set --remote http://192.168.1.20:3927 --password mypass -p win
+  mid-cli
 
-  # Start a headless HTTP + MCP server on Linux:
-  mid-cli serve --bind 0.0.0.0:3927 --vault ~/notes --token mysecret
+  # Switch profile on the fly:
+  mid-cli -p mbp
+
+  # Start a headless HTTP + WebUI + MCP server on Linux:
+  mid-cli serve --bind 0.0.0.0:3927 --vault ~/notes --password mypass
 "#
     );
 }
@@ -353,27 +497,39 @@ fn main() {
         return;
     }
 
-    let mut remote = std::env::var("MID_REMOTE").ok().filter(|s| !s.trim().is_empty());
-    let mut token = std::env::var("MID_TOKEN").unwrap_or_default();
-    let mut password_arg = std::env::var("MID_PASSWORD").ok();
+    let mut config_path_arg: Option<PathBuf> = None;
+    let mut profile_arg = std::env::var("MID_PROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut remote_cli: Option<String> = None;
+    let mut token_cli: Option<String> = None;
+    let mut password_cli: Option<String> = None;
     let mut webui_override: Option<bool> = None;
-    let mut vault_arg: Option<PathBuf> = None;
+    let mut vault_cli: Option<PathBuf> = None;
     let mut bind_arg: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < raw_args.len() {
         match raw_args[i].as_str() {
+            "--config" if i + 1 < raw_args.len() => {
+                config_path_arg = Some(PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            }
+            "--profile" | "-p" if i + 1 < raw_args.len() => {
+                profile_arg = Some(raw_args[i + 1].clone());
+                i += 2;
+            }
             "--remote" if i + 1 < raw_args.len() => {
-                remote = Some(raw_args[i + 1].clone());
+                remote_cli = Some(raw_args[i + 1].clone());
                 i += 2;
             }
             "--token" if i + 1 < raw_args.len() => {
-                token = raw_args[i + 1].clone();
+                token_cli = Some(raw_args[i + 1].clone());
                 i += 2;
             }
             "--password" if i + 1 < raw_args.len() => {
-                password_arg = Some(raw_args[i + 1].clone());
+                password_cli = Some(raw_args[i + 1].clone());
                 i += 2;
             }
             "--webui" => {
@@ -385,7 +541,7 @@ fn main() {
                 i += 1;
             }
             "--vault" if i + 1 < raw_args.len() => {
-                vault_arg = Some(PathBuf::from(&raw_args[i + 1]));
+                vault_cli = Some(PathBuf::from(&raw_args[i + 1]));
                 i += 2;
             }
             "--bind" if i + 1 < raw_args.len() => {
@@ -399,13 +555,144 @@ fn main() {
         }
     }
 
+    let cli_cfg_path = config_path_arg.unwrap_or_else(CliConfig::default_path);
+    let mut cli_cfg = CliConfig::load_from(&cli_cfg_path);
+    let subcmd = positional.first().map(|s| s.as_str()).unwrap_or("tui");
+
+    // `mid-cli config <path|show|init|set|use>`
+    if subcmd == "config" {
+        let action = positional.get(1).map(|s| s.as_str()).unwrap_or("show");
+        let res: Result<(), String> = match action {
+            "path" => {
+                println!("{}", cli_cfg_path.display());
+                Ok(())
+            }
+            "show" => {
+                if !cli_cfg_path.exists() {
+                    println!(
+                        "# {} does not exist yet (run `mid-cli config init` or `mid-cli config set --remote ...`)",
+                        cli_cfg_path.display()
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&cli_cfg).unwrap());
+                Ok(())
+            }
+            "init" => {
+                if cli_cfg_path.exists() {
+                    println!("Config already exists at {}", cli_cfg_path.display());
+                    Ok(())
+                } else {
+                    let mut starter = CliConfig {
+                        default_profile: "default".to_string(),
+                        remote: String::new(),
+                        token: String::new(),
+                        password: String::new(),
+                        vault: String::new(),
+                        profiles: BTreeMap::new(),
+                    };
+                    starter.profiles.insert(
+                        "default".to_string(),
+                        CliProfile {
+                            remote: "http://127.0.0.1:3927".to_string(),
+                            token: String::new(),
+                            password: String::new(),
+                            vault: String::new(),
+                        },
+                    );
+                    starter
+                        .save_to(&cli_cfg_path)
+                        .map(|()| println!("Created {}", cli_cfg_path.display()))
+                }
+            }
+            "set" => {
+                if let Some(ref prof_name) = profile_arg {
+                    let entry = cli_cfg.profiles.entry(prof_name.clone()).or_default();
+                    if let Some(r) = remote_cli {
+                        entry.remote = r;
+                    }
+                    if let Some(t) = token_cli {
+                        entry.token = t;
+                    }
+                    if let Some(p) = password_cli {
+                        entry.password = p;
+                    }
+                    if let Some(v) = vault_cli {
+                        entry.vault = v.display().to_string();
+                    }
+                    cli_cfg.default_profile = prof_name.clone();
+                } else {
+                    if let Some(r) = remote_cli {
+                        cli_cfg.remote = r;
+                    }
+                    if let Some(t) = token_cli {
+                        cli_cfg.token = t;
+                    }
+                    if let Some(p) = password_cli {
+                        cli_cfg.password = p;
+                    }
+                    if let Some(v) = vault_cli {
+                        cli_cfg.vault = v.display().to_string();
+                    }
+                }
+                cli_cfg
+                    .save_to(&cli_cfg_path)
+                    .map(|()| println!("Saved {}", cli_cfg_path.display()))
+            }
+            "use" => {
+                let target = positional.get(2).map(|s| s.as_str()).unwrap_or("");
+                if target.is_empty() {
+                    Err("Usage: mid-cli config use <profile_name>".to_string())
+                } else if !cli_cfg.profiles.contains_key(target) {
+                    Err(format!(
+                        "Profile '{}' not found in {}",
+                        target,
+                        cli_cfg_path.display()
+                    ))
+                } else {
+                    cli_cfg.default_profile = target.to_string();
+                    cli_cfg
+                        .save_to(&cli_cfg_path)
+                        .map(|()| println!("Default profile switched to '{}'", target))
+                }
+            }
+            other => Err(format!(
+                "Unknown config action '{}'. Use: path | show | init | set | use",
+                other
+            )),
+        };
+        if let Err(err) = res {
+            eprintln!("Error: {}", err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Merge priority: CLI flags > Env vars > ~/.config/mid/config.json > GUI AppConfig
+    let (cfg_remote, cfg_auth, cfg_vault) = cli_cfg.resolve(profile_arg.as_deref());
+    let env_remote = std::env::var("MID_REMOTE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_token = std::env::var("MID_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_password = std::env::var("MID_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    let remote = remote_cli.or(env_remote).or(cfg_remote);
+    let token = token_cli
+        .or(env_token)
+        .or_else(|| password_cli.clone())
+        .or_else(|| env_password.clone())
+        .unwrap_or(cfg_auth);
+    let password_arg = password_cli.or(env_password);
+
     let cfg = AppConfig::load();
-    let local_vault = vault_arg
+    let local_vault = vault_cli
+        .or(cfg_vault)
         .or_else(|| cfg.last_vault.clone())
         .filter(|p| p.exists() && p.is_dir())
         .unwrap_or_else(Vault::default_starter_vault);
-
-    let subcmd = positional.first().map(|s| s.as_str()).unwrap_or("tui");
 
     // Server subcommands always run locally against `local_vault`
     match subcmd {
@@ -1371,4 +1658,52 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         ]),
     };
     f.render_widget(Paragraph::new(footer_text), chunks[2]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_config_saves_loads_and_resolves_profiles() {
+        let tmp = std::env::temp_dir().join(format!("mid_clicfg_{}.json", uuid::Uuid::new_v4()));
+        let mut cfg = CliConfig {
+            default_profile: "win".to_string(),
+            remote: "http://127.0.0.1:3927".to_string(),
+            token: String::new(),
+            password: String::new(),
+            vault: String::new(),
+            profiles: BTreeMap::new(),
+        };
+        cfg.profiles.insert(
+            "win".to_string(),
+            CliProfile {
+                remote: "http://192.168.1.20:3927".to_string(),
+                token: String::new(),
+                password: "win-secret".to_string(),
+                vault: String::new(),
+            },
+        );
+        cfg.profiles.insert(
+            "mbp".to_string(),
+            CliProfile {
+                remote: "http://192.168.1.30:3927".to_string(),
+                token: "mbp-tok".to_string(),
+                password: String::new(),
+                vault: String::new(),
+            },
+        );
+        cfg.save_to(&tmp).unwrap();
+
+        let reloaded = CliConfig::load_from(&tmp);
+        let (r_def, a_def, _) = reloaded.resolve(None);
+        assert_eq!(r_def.as_deref(), Some("http://192.168.1.20:3927"));
+        assert_eq!(a_def, "win-secret");
+
+        let (r_mbp, a_mbp, _) = reloaded.resolve(Some("mbp"));
+        assert_eq!(r_mbp.as_deref(), Some("http://192.168.1.30:3927"));
+        assert_eq!(a_mbp, "mbp-tok");
+
+        let _ = fs::remove_file(&tmp);
+    }
 }
