@@ -2394,6 +2394,7 @@ impl MiDWorkspace {
                 self.config.http.token.clone(),
                 self.config.http.webui_enabled,
                 self.config.http.webui_password.clone(),
+                self.config.ai.clone(),
             );
         }
         self.rebuild_sidebar_rows();
@@ -2418,6 +2419,7 @@ impl MiDWorkspace {
             self.config.http.token.clone(),
             self.config.http.webui_enabled,
             self.config.http.webui_password.clone(),
+            self.config.ai.clone(),
         ));
         match spawn_http_server(&bind, state.clone()) {
             Ok(handle) => {
@@ -2511,6 +2513,7 @@ impl MiDWorkspace {
                 self.config.http.token.clone(),
                 self.config.http.webui_enabled,
                 self.config.http.webui_password.clone(),
+                self.config.ai.clone(),
             );
         }
         self.vault = Vault::empty(path.clone(), assets.clone());

@@ -3,7 +3,10 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use mid_core::ai::{ActiveNoteSnapshot, execute_native_tool, load_workspace_state};
+use mid_core::ai::{
+    ActiveNoteSnapshot, AiChatMessage, AiRole, append_chat_message, execute_native_tool,
+    list_chat_sessions, load_chat_session, load_workspace_state, new_session_id, run_agent_turn,
+};
 use mid_core::config::AppConfig;
 use mid_core::http_server::run_http_server_blocking;
 use mid_core::mcp::run_stdio_server;
@@ -176,9 +179,9 @@ impl Backend {
         cmd.args([
             "-sS",
             "--connect-timeout",
-            "8",
+            "10",
             "--max-time",
-            "30",
+            "120",
             "-X",
             method,
             "-H",
@@ -415,6 +418,135 @@ impl Backend {
             }
         }
     }
+
+    fn ai_sessions(&self) -> Result<Value, String> {
+        match self {
+            Backend::Local { vault_root } => {
+                let mut cfg = AppConfig::load();
+                cfg.load_vault_settings(vault_root);
+                let sessions: Vec<Value> = list_chat_sessions(vault_root)
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "title": s.title,
+                            "message_count": s.message_count,
+                            "updated_ts": s.updated_ts,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "sessions": sessions, "model": cfg.ai.model }))
+            }
+            Backend::Remote { base_url, token } => {
+                Self::remote_request(base_url, token, "GET", "/api/ai/sessions", None)
+            }
+        }
+    }
+
+    fn ai_load_session(&self, sid: &str) -> Result<Vec<AiChatMessage>, String> {
+        match self {
+            Backend::Local { vault_root } => Ok(load_chat_session(vault_root, sid)),
+            Backend::Remote { base_url, token } => {
+                let path = format!("/api/ai/session?id={}", url_encode(sid));
+                let val = Self::remote_request(base_url, token, "GET", &path, None)?;
+                let msgs: Vec<AiChatMessage> =
+                    serde_json::from_value(val["messages"].clone()).unwrap_or_default();
+                Ok(msgs)
+            }
+        }
+    }
+
+    fn ai_chat(
+        &self,
+        session_id: Option<&str>,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<Value, String> {
+        match self {
+            Backend::Local { vault_root } => {
+                let mut cfg = AppConfig::load();
+                cfg.load_vault_settings(vault_root);
+                if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                    cfg.ai.model = m.trim().to_string();
+                }
+                let sid = session_id
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(new_session_id);
+                let ws = load_workspace_state(vault_root);
+                let active_note = ws.active_tab.as_ref().and_then(|rel| {
+                    let content = fs::read_to_string(vault_root.join(rel)).ok()?;
+                    Some(ActiveNoteSnapshot {
+                        rel_path: rel.clone(),
+                        content,
+                    })
+                });
+                let todo_file = ws
+                    .active_todo_rel
+                    .as_ref()
+                    .map(|r| vault_root.join(r))
+                    .unwrap_or_else(|| vault_root.join(DEFAULT_TODO_FILENAME));
+                let history = load_chat_session(vault_root, &sid);
+                let dev = cfg.effective_device_name();
+                append_chat_message(
+                    vault_root,
+                    &sid,
+                    &AiChatMessage {
+                        ts: chrono::Local::now().timestamp(),
+                        role: AiRole::User,
+                        content: prompt.to_string(),
+                        tool_trace: Vec::new(),
+                        device: dev.clone(),
+                    },
+                );
+                let run = run_agent_turn(
+                    &cfg.ai,
+                    vault_root,
+                    &todo_file,
+                    active_note.as_ref(),
+                    &ws.open_tabs,
+                    &history,
+                    prompt,
+                    None,
+                )?;
+                let reply = if run.assistant_reply.is_empty() {
+                    "(No text response)".to_string()
+                } else {
+                    run.assistant_reply
+                };
+                append_chat_message(
+                    vault_root,
+                    &sid,
+                    &AiChatMessage {
+                        ts: chrono::Local::now().timestamp(),
+                        role: AiRole::Assistant,
+                        content: reply.clone(),
+                        tool_trace: run.tool_trace.clone(),
+                        device: dev,
+                    },
+                );
+                let messages = load_chat_session(vault_root, &sid);
+                Ok(json!({
+                    "ok": true,
+                    "session_id": sid,
+                    "reply": reply,
+                    "tool_trace": run.tool_trace,
+                    "modified_files": run.modified_files,
+                    "messages": messages,
+                }))
+            }
+            Backend::Remote { base_url, token } => {
+                let mut body = json!({ "prompt": prompt });
+                if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                    body["session_id"] = Value::String(sid.to_string());
+                }
+                if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                    body["model"] = Value::String(m.to_string());
+                }
+                Self::remote_request(base_url, token, "POST", "/api/ai/chat", Some(&body))
+            }
+        }
+    }
 }
 
 fn url_encode(input: &str) -> String {
@@ -475,6 +607,8 @@ COMMANDS:
   todos add <title>    Add a new todo item
   todos toggle <id|title>
                        Toggle completion of a todo item
+  chat <prompt>        Ask AI assistant (with native vault tools & .mid/chats/*.jsonl history)
+                       Options: --session <ID> --model <MODEL>
 
 EXAMPLES:
   # Save Windows GUI remote once into ~/.config/mid/config.json, then just run `mid-cli`:
@@ -687,12 +821,13 @@ fn main() {
         .unwrap_or(cfg_auth);
     let password_arg = password_cli.or(env_password);
 
-    let cfg = AppConfig::load();
+    let mut cfg = AppConfig::load();
     let local_vault = vault_cli
         .or(cfg_vault)
         .or_else(|| cfg.last_vault.clone())
         .filter(|p| p.exists() && p.is_dir())
         .unwrap_or_else(Vault::default_starter_vault);
+    cfg.load_vault_settings(&local_vault);
 
     // Server subcommands always run locally against `local_vault`
     match subcmd {
@@ -718,6 +853,7 @@ fn main() {
                 tok,
                 webui_on,
                 webui_pass,
+                cfg.ai.clone(),
             ) {
                 eprintln!("Error: {}", err);
                 std::process::exit(1);
@@ -895,6 +1031,54 @@ fn main() {
             }
             Some(other) => Err(format!("Unknown todos subcommand: {}", other)),
         },
+        "chat" => {
+            let mut sid: Option<String> = None;
+            let mut model: Option<String> = None;
+            let mut prompt_parts: Vec<String> = Vec::new();
+            let mut k = 1usize;
+            while k < positional.len() {
+                match positional[k].as_str() {
+                    "--session" if k + 1 < positional.len() => {
+                        sid = Some(positional[k + 1].clone());
+                        k += 2;
+                    }
+                    "--model" if k + 1 < positional.len() => {
+                        model = Some(positional[k + 1].clone());
+                        k += 2;
+                    }
+                    other => {
+                        prompt_parts.push(other.to_string());
+                        k += 1;
+                    }
+                }
+            }
+            let prompt = prompt_parts.join(" ");
+            if prompt.trim().is_empty() {
+                Err("Usage: mid-cli chat <prompt> [--session <id>] [--model <model>]".to_string())
+            } else {
+                backend
+                    .ai_chat(sid.as_deref(), &prompt, model.as_deref())
+                    .map(|v| {
+                        if let Some(tools) = v["tool_trace"].as_array() {
+                            if !tools.is_empty() {
+                                eprintln!(
+                                    "[AI tools ({})]: {}",
+                                    tools.len(),
+                                    tools
+                                        .iter()
+                                        .filter_map(|t| t.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                );
+                            }
+                        }
+                        if let Some(s) = v["session_id"].as_str() {
+                            eprintln!("[session: {}]", s);
+                        }
+                        println!("{}", v["reply"].as_str().unwrap_or(""));
+                    })
+            }
+        }
         other => Err(format!(
             "Unknown command '{}'. Run `mid-cli --help` for usage.",
             other
@@ -926,6 +1110,7 @@ enum InputMode {
     SearchInput,
     NewNoteInput,
     NewTodoInput,
+    AiChatInput,
 }
 
 #[derive(Clone)]
@@ -950,6 +1135,14 @@ struct TuiApp {
     cursor_col: usize,
     scroll_y: u16,
     dirty: bool,
+    // Interactive AI Chat panel (`c` to toggle!)
+    ai_open: bool,
+    ai_session_id: String,
+    ai_sessions: Vec<(String, String)>,
+    ai_messages: Vec<AiChatMessage>,
+    ai_model: String,
+    ai_show_tools: bool,
+    ai_scroll_y: u16,
     prompt_buf: String,
     status_msg: String,
 }
@@ -981,8 +1174,15 @@ impl TuiApp {
             cursor_col: 0,
             scroll_y: 0,
             dirty: false,
+            ai_open: false,
+            ai_session_id: String::new(),
+            ai_sessions: Vec::new(),
+            ai_messages: Vec::new(),
+            ai_model: String::new(),
+            ai_show_tools: false,
+            ai_scroll_y: 0,
             prompt_buf: String::new(),
-            status_msg: "Ready — j/k move, Enter open, e edit, / search, t tabs, T todos, q quit"
+            status_msg: "Ready — j/k move, Enter open, e edit, c AI chat, / search, t tabs, T todos, q quit"
                 .to_string(),
         };
         app.refresh_tabs_and_todos(backend);
@@ -997,6 +1197,9 @@ impl TuiApp {
             self.files = files;
         }
         self.refresh_tabs_and_todos(backend);
+        if self.ai_open {
+            self.refresh_ai(backend);
+        }
         if let Some(cur) = self.active_note.clone() {
             if !self.dirty {
                 self.open_note(backend, &cur);
@@ -1004,6 +1207,34 @@ impl TuiApp {
         }
         self.clamp_selection();
         self.status_msg = format!("Refreshed ({} files)", self.files.len());
+    }
+
+    fn refresh_ai(&mut self, backend: &Backend) {
+        if let Ok(v) = backend.ai_sessions() {
+            self.ai_model = v["model"].as_str().unwrap_or("").to_string();
+            self.ai_sessions = v["sessions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| {
+                    (
+                        s["id"].as_str().unwrap_or("").to_string(),
+                        s["title"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            if self.ai_session_id.is_empty() {
+                if let Some((first_id, _)) = self.ai_sessions.first().cloned() {
+                    self.ai_session_id = first_id;
+                }
+            }
+            if !self.ai_session_id.is_empty() {
+                if let Ok(msgs) = backend.ai_load_session(&self.ai_session_id) {
+                    self.ai_messages = msgs;
+                }
+            }
+        }
     }
 
     fn refresh_tabs_and_todos(&mut self, backend: &Backend) {
@@ -1298,7 +1529,10 @@ fn run_tui_loop(
 
         match app.input_mode {
             InputMode::Edit => app.handle_edit_key(key.code, key.modifiers, backend),
-            InputMode::SearchInput | InputMode::NewNoteInput | InputMode::NewTodoInput => {
+            InputMode::SearchInput
+            | InputMode::NewNoteInput
+            | InputMode::NewTodoInput
+            | InputMode::AiChatInput => {
                 match key.code {
                     KeyCode::Esc => {
                         app.input_mode = InputMode::Browse;
@@ -1314,6 +1548,59 @@ fn run_tui_loop(
                         app.prompt_buf.clear();
                         if !text.is_empty() {
                             match mode {
+                                InputMode::AiChatInput => {
+                                    app.ai_open = true;
+                                    app.ai_messages.push(AiChatMessage {
+                                        ts: chrono::Local::now().timestamp(),
+                                        role: AiRole::User,
+                                        content: text.clone(),
+                                        tool_trace: Vec::new(),
+                                        device: String::new(),
+                                    });
+                                    app.status_msg = "AI thinking & running vault tools…".to_string();
+                                    let _ = terminal.draw(|f| draw_tui(f, app));
+                                    let sid_opt = if app.ai_session_id.is_empty() {
+                                        None
+                                    } else {
+                                        Some(app.ai_session_id.as_str())
+                                    };
+                                    match backend.ai_chat(sid_opt, &text, None) {
+                                        Ok(v) => {
+                                            if let Some(s) = v["session_id"].as_str() {
+                                                app.ai_session_id = s.to_string();
+                                            }
+                                            if let Ok(msgs) = serde_json::from_value::<Vec<AiChatMessage>>(
+                                                v["messages"].clone(),
+                                            ) {
+                                                app.ai_messages = msgs;
+                                            }
+                                            let modified: Vec<String> = v["modified_files"]
+                                                .as_array()
+                                                .cloned()
+                                                .unwrap_or_default()
+                                                .into_iter()
+                                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                                .collect();
+                                            if !modified.is_empty() {
+                                                app.refresh_all(backend);
+                                                app.status_msg =
+                                                    format!("AI updated: {}", modified.join(", "));
+                                            } else {
+                                                app.status_msg = "AI reply received (x: toggle tools, i: ask again)".to_string();
+                                            }
+                                        }
+                                        Err(e) => {
+                                            app.ai_messages.push(AiChatMessage {
+                                                ts: chrono::Local::now().timestamp(),
+                                                role: AiRole::Assistant,
+                                                content: format!("⚠ {}", e),
+                                                tool_trace: Vec::new(),
+                                                device: String::new(),
+                                            });
+                                            app.status_msg = format!("AI error: {}", e);
+                                        }
+                                    }
+                                }
                                 InputMode::SearchInput => match backend.search(&text, false, false) {
                                     Ok(v) => {
                                         let mut results = Vec::new();
@@ -1406,13 +1693,61 @@ fn run_tui_loop(
                     KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
                     KeyCode::Enter | KeyCode::Char(' ') => app.activate_selected(backend),
                     KeyCode::Char('J') | KeyCode::PageDown => {
-                        app.scroll_y = app.scroll_y.saturating_add(6);
+                        if app.ai_open {
+                            app.ai_scroll_y = app.ai_scroll_y.saturating_add(5);
+                        } else {
+                            app.scroll_y = app.scroll_y.saturating_add(6);
+                        }
                     }
                     KeyCode::Char('K') | KeyCode::PageUp => {
-                        app.scroll_y = app.scroll_y.saturating_sub(6);
+                        if app.ai_open {
+                            app.ai_scroll_y = app.ai_scroll_y.saturating_sub(5);
+                        } else {
+                            app.scroll_y = app.scroll_y.saturating_sub(6);
+                        }
+                    }
+                    KeyCode::Char('c') => {
+                        app.ai_open = !app.ai_open;
+                        if app.ai_open {
+                            app.refresh_ai(backend);
+                            app.status_msg =
+                                "AI Chat — i: ask, N: new chat, H: switch session, x: toggle tools, c: close"
+                                    .to_string();
+                        } else {
+                            app.status_msg = "Returned to Note Viewer".to_string();
+                        }
+                    }
+                    KeyCode::Char('N') if app.ai_open => {
+                        app.ai_session_id.clear();
+                        app.ai_messages.clear();
+                        app.ai_scroll_y = 0;
+                        app.status_msg = "Started new AI chat session".to_string();
+                    }
+                    KeyCode::Char('H') if app.ai_open => {
+                        if !app.ai_sessions.is_empty() {
+                            let cur_idx = app
+                                .ai_sessions
+                                .iter()
+                                .position(|(id, _)| id == &app.ai_session_id)
+                                .unwrap_or(0);
+                            let next_idx = (cur_idx + 1) % app.ai_sessions.len();
+                            let (next_id, next_title) = app.ai_sessions[next_idx].clone();
+                            app.ai_session_id = next_id.clone();
+                            if let Ok(msgs) = backend.ai_load_session(&next_id) {
+                                app.ai_messages = msgs;
+                                app.ai_scroll_y = 0;
+                            }
+                            app.status_msg = format!("Switched AI session: {}", next_title);
+                        }
+                    }
+                    KeyCode::Char('x') if app.ai_open => {
+                        app.ai_show_tools = !app.ai_show_tools;
                     }
                     KeyCode::Char('e') | KeyCode::Char('i') => {
-                        if app.active_note.is_some() {
+                        if app.ai_open {
+                            app.input_mode = InputMode::AiChatInput;
+                            app.prompt_buf.clear();
+                        } else if app.active_note.is_some() {
                             app.input_mode = InputMode::Edit;
                             app.status_msg =
                                 "EDIT mode — type freely, Ctrl+S save, Esc exit".to_string();
@@ -1471,6 +1806,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         InputMode::SearchInput => (" SEARCH ", Color::Yellow),
         InputMode::NewNoteInput => (" NEW NOTE ", Color::Magenta),
         InputMode::NewTodoInput => (" NEW TODO ", Color::Cyan),
+        InputMode::AiChatInput => (" AI CHAT ", Color::LightMagenta),
     };
     let dirty_mark = if app.dirty { " [modified]" } else { "" };
     let top_line = Line::from(vec![
@@ -1560,6 +1896,80 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         .highlight_symbol("▸ ");
     f.render_stateful_widget(sidebar, body[0], &mut app.list_state);
 
+    // Right pane: either AI Chat panel (`c`) or Note Editor/Viewer
+    if app.ai_open {
+        let model_disp = if app.ai_model.is_empty() {
+            "default"
+        } else {
+            app.ai_model.as_str()
+        };
+        let ai_title = format!(
+            " ✨ AI Chat ({}) · {} session(s) [i:Ask N:New H:History x:Tools c:Close] ",
+            model_disp,
+            app.ai_sessions.len()
+        );
+        let mut chat_lines: Vec<Line> = Vec::new();
+        if app.ai_messages.is_empty() {
+            chat_lines.push(Line::from(Span::styled(
+                "Press 'i' to ask AI to search, read, summarize, or edit notes in your vault.",
+                Style::default().fg(Color::DarkGray),
+            )));
+            chat_lines.push(Line::from(Span::styled(
+                "Sessions auto-save as JSONL in .mid/chats/.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            for msg in &app.ai_messages {
+                if msg.role == AiRole::User {
+                    chat_lines.push(Line::from(Span::styled(
+                        "▸ You:",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    for l in msg.content.lines() {
+                        chat_lines.push(Line::from(format!("  {}", l)));
+                    }
+                } else {
+                    chat_lines.push(Line::from(Span::styled(
+                        "✦ MiD AI:",
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    if !msg.tool_trace.is_empty() {
+                        if app.ai_show_tools {
+                            for tr in &msg.tool_trace {
+                                chat_lines.push(Line::from(Span::styled(
+                                    format!("  ✓ {}", tr),
+                                    Style::default().fg(Color::DarkGray),
+                                )));
+                            }
+                        } else {
+                            chat_lines.push(Line::from(Span::styled(
+                                format!("  [⚡ {} tool call(s) — press x to expand]", msg.tool_trace.len()),
+                                Style::default().fg(Color::DarkGray),
+                            )));
+                        }
+                    }
+                    for l in msg.content.lines() {
+                        chat_lines.push(Line::from(format!("  {}", l)));
+                    }
+                }
+                chat_lines.push(Line::from(""));
+            }
+        }
+        let chat_widget = Paragraph::new(chat_lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(ai_title)
+                    .border_style(Style::default().fg(Color::Magenta)),
+            )
+            .scroll((app.ai_scroll_y, 0))
+            .wrap(Wrap { trim: false });
+        f.render_widget(chat_widget, body[1]);
+    } else {
     // Editor / Viewer pane
     let note_title = app
         .active_note
@@ -1631,6 +2041,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         .scroll((app.scroll_y, 0))
         .wrap(Wrap { trim: false });
     f.render_widget(editor, body[1]);
+    }
 
     // 3. Bottom status / prompt bar
     let footer_text = match app.input_mode {
@@ -1646,13 +2057,17 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
             Span::styled(" + New todo: ", Style::default().fg(Color::Cyan)),
             Span::raw(format!("{}█", app.prompt_buf)),
         ]),
+        InputMode::AiChatInput => Line::from(vec![
+            Span::styled(" ✨ Ask AI: ", Style::default().fg(Color::Magenta)),
+            Span::raw(format!("{}█", app.prompt_buf)),
+        ]),
         _ => Line::from(vec![
             Span::styled(
                 format!(" {} ", app.status_msg),
                 Style::default().fg(Color::White),
             ),
             Span::styled(
-                " | f:Files  t:Tabs  T:Todos  /:Search  e:Edit  n:New  a:AddTodo  r:Refresh  q:Quit",
+                " | c:AI  f:Files  t:Tabs  T:Todos  /:Search  e:Edit  n:New  r:Refresh  q:Quit",
                 Style::default().fg(Color::DarkGray),
             ),
         ]),

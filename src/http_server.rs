@@ -1,6 +1,12 @@
-use crate::ai::{ActiveNoteSnapshot, execute_native_tool, load_workspace_state};
+use crate::ai::{
+    ActiveNoteSnapshot, AiChatMessage, AiRole, append_chat_message, delete_chat_session,
+    execute_native_tool, fetch_available_models, list_chat_sessions, load_chat_session,
+    load_workspace_state, new_session_id, run_agent_turn,
+};
+use crate::config::AiConfig;
 use crate::mcp::handle_mcp_request;
 use crate::todo::DEFAULT_TODO_FILENAME;
+use chrono::Local;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -21,6 +27,8 @@ pub struct HttpServerState {
     pub token: Mutex<String>,
     pub webui_enabled: AtomicBool,
     pub webui_password: Mutex<String>,
+    /// OpenAI-compatible AI config kept strictly on the server machine (never sent raw to clients).
+    pub ai_config: Mutex<AiConfig>,
     /// Active authenticated WebUI session IDs (issued by `POST /api/auth/login`).
     pub sessions: Mutex<HashSet<String>>,
     /// Queue of vault relative paths modified/created/deleted by remote HTTP/WebUI clients,
@@ -36,6 +44,7 @@ impl HttpServerState {
         token: String,
         webui_enabled: bool,
         webui_password: String,
+        ai_config: AiConfig,
     ) -> Self {
         Self {
             vault_root: Mutex::new(vault_root),
@@ -43,6 +52,7 @@ impl HttpServerState {
             token: Mutex::new(token),
             webui_enabled: AtomicBool::new(webui_enabled),
             webui_password: Mutex::new(webui_password),
+            ai_config: Mutex::new(ai_config),
             sessions: Mutex::new(HashSet::new()),
             changed_files: Mutex::new(Vec::new()),
             todo_modified: AtomicBool::new(false),
@@ -56,6 +66,7 @@ impl HttpServerState {
         token: String,
         webui_enabled: bool,
         webui_password: String,
+        ai_config: AiConfig,
     ) {
         if let Ok(mut v) = self.vault_root.lock() {
             *v = vault_root;
@@ -75,6 +86,9 @@ impl HttpServerState {
                     s.clear();
                 }
             }
+        }
+        if let Ok(mut ai) = self.ai_config.lock() {
+            *ai = ai_config;
         }
     }
 
@@ -148,8 +162,8 @@ pub fn spawn_http_server(
                 Ok((stream, _)) => {
                     let st = state_bg.clone();
                     thread::spawn(move || {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
                         handle_connection(stream, &st);
                     });
                 }
@@ -170,7 +184,7 @@ pub fn spawn_http_server(
     })
 }
 
-/// Blocking foreground HTTP + WebUI + MCP server for `mid-cli serve` / `mid --serve`.
+/// Blocking foreground HTTP + WebUI + AI + MCP server for `mid-cli serve` / `mid --serve`.
 pub fn run_http_server_blocking(
     bind_addr: &str,
     vault_root: PathBuf,
@@ -178,6 +192,7 @@ pub fn run_http_server_blocking(
     token: String,
     webui_enabled: bool,
     webui_password: String,
+    ai_config: AiConfig,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| format!("Failed to bind HTTP server on {}: {}", bind_addr, e))?;
@@ -192,6 +207,7 @@ pub fn run_http_server_blocking(
         token,
         webui_enabled,
         webui_password,
+        ai_config,
     ));
     eprintln!(
         "MiD HTTP & MCP server listening on http://{} (device: {}, vault: {}, webui: {}, auth: {})",
@@ -204,8 +220,8 @@ pub fn run_http_server_blocking(
     for stream in listener.incoming().flatten() {
         let st = state.clone();
         thread::spawn(move || {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
             handle_connection(stream, &st);
         });
     }
@@ -801,6 +817,184 @@ fn handle_connection(mut stream: TcpStream, state: &HttpServerState) {
             );
             (200, "OK", out)
         }
+        // --- AI Chat Endpoints (shared by WebUI & remote mid-cli/TUI, backed by `.mid/chats/*.jsonl`) ---
+        ("GET", "/api/ai/sessions") => {
+            let sessions: Vec<Value> = list_chat_sessions(&vault_root)
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "title": s.title,
+                        "message_count": s.message_count,
+                        "updated_ts": s.updated_ts,
+                    })
+                })
+                .collect();
+            let ai_cfg = state
+                .ai_config
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            (
+                200,
+                "OK",
+                json!({
+                    "sessions": sessions,
+                    "model": ai_cfg.model,
+                    "configured": !ai_cfg.base_url.trim().is_empty(),
+                })
+                .to_string(),
+            )
+        }
+        ("GET", "/api/ai/session") => {
+            let sid = req.query.get("id").cloned().unwrap_or_default();
+            let msgs = if sid.trim().is_empty() {
+                Vec::new()
+            } else {
+                load_chat_session(&vault_root, &sid)
+            };
+            (
+                200,
+                "OK",
+                json!({ "session_id": sid, "messages": msgs }).to_string(),
+            )
+        }
+        ("DELETE", "/api/ai/session") => {
+            let sid = req.query.get("id").cloned().unwrap_or_default();
+            if !sid.trim().is_empty() {
+                delete_chat_session(&vault_root, &sid);
+            }
+            (200, "OK", json!({ "ok": true, "deleted": sid }).to_string())
+        }
+        ("GET", "/api/ai/models") => {
+            let ai_cfg = state
+                .ai_config
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            match fetch_available_models(&ai_cfg) {
+                Ok(models) => (
+                    200,
+                    "OK",
+                    json!({ "models": models, "current": ai_cfg.model }).to_string(),
+                ),
+                Err(err) => (
+                    200,
+                    "OK",
+                    json!({ "models": [], "current": ai_cfg.model, "error": err }).to_string(),
+                ),
+            }
+        }
+        ("POST", "/api/ai/chat") => {
+            let body_json: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+            let prompt = body_json
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if prompt.is_empty() {
+                (400, "Bad Request", r#"{"error":"Prompt cannot be empty"}"#.to_string())
+            } else {
+                let sid = body_json
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(new_session_id);
+                let mut ai_cfg = state
+                    .ai_config
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if let Some(m) = body_json
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    ai_cfg.model = m.to_string();
+                }
+
+                let history = load_chat_session(&vault_root, &sid);
+                let user_msg = AiChatMessage {
+                    ts: Local::now().timestamp(),
+                    role: AiRole::User,
+                    content: prompt.clone(),
+                    tool_trace: Vec::new(),
+                    device: device_name.clone(),
+                };
+                append_chat_message(&vault_root, &sid, &user_msg);
+
+                match run_agent_turn(
+                    &ai_cfg,
+                    &vault_root,
+                    &todo_file,
+                    active_note.as_ref(),
+                    &ws_state.open_tabs,
+                    &history,
+                    &prompt,
+                    None,
+                ) {
+                    Ok(run) => {
+                        let reply = if run.assistant_reply.is_empty() {
+                            "(No text response)".to_string()
+                        } else {
+                            run.assistant_reply
+                        };
+                        let assistant_msg = AiChatMessage {
+                            ts: Local::now().timestamp(),
+                            role: AiRole::Assistant,
+                            content: reply.clone(),
+                            tool_trace: run.tool_trace.clone(),
+                            device: device_name.clone(),
+                        };
+                        append_chat_message(&vault_root, &sid, &assistant_msg);
+                        modified_files.extend(run.modified_files.clone());
+                        modified_files.push(format!(".mid/chats/{}.jsonl", sid));
+                        if run.todo_modified {
+                            todo_modified = true;
+                        }
+                        let all_msgs = load_chat_session(&vault_root, &sid);
+                        (
+                            200,
+                            "OK",
+                            json!({
+                                "ok": true,
+                                "session_id": sid,
+                                "reply": reply,
+                                "tool_trace": run.tool_trace,
+                                "modified_files": run.modified_files,
+                                "messages": all_msgs,
+                            })
+                            .to_string(),
+                        )
+                    }
+                    Err(err) => {
+                        let err_msg = AiChatMessage {
+                            ts: Local::now().timestamp(),
+                            role: AiRole::Assistant,
+                            content: format!("⚠ {}", err),
+                            tool_trace: Vec::new(),
+                            device: device_name.clone(),
+                        };
+                        append_chat_message(&vault_root, &sid, &err_msg);
+                        (
+                            200,
+                            "OK",
+                            json!({
+                                "ok": false,
+                                "session_id": sid,
+                                "error": err,
+                                "messages": load_chat_session(&vault_root, &sid),
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            }
+        }
         _ => (
             404,
             "Not Found",
@@ -837,6 +1031,7 @@ mod tests {
             "secret123".to_string(),
             true,
             "webpass456".to_string(),
+            AiConfig::default(),
         ));
         let handle = spawn_http_server("127.0.0.1:0", state.clone()).unwrap();
         let addr = handle.bind_addr.clone();
@@ -930,6 +1125,14 @@ mod tests {
         );
         let mcp_resp = http_exchange(&addr, &mcp_req);
         assert!(mcp_resp.contains("get_open_tabs"));
+
+        // 6. GET /api/ai/sessions works with auth
+        let ai_sess = http_exchange(
+            &addr,
+            "GET /api/ai/sessions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n\r\n",
+        );
+        assert!(ai_sess.contains("200 OK"));
+        assert!(ai_sess.contains("\"sessions\""));
 
         handle.stop();
         let _ = fs::remove_dir_all(&tmp);

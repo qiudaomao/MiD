@@ -208,8 +208,48 @@ aside {
 }
 .toast.show { opacity: 0.95; }
 
+/* Right-side translucent bubble AI Chat Sidebar (matches native MiD GUI!) */
+#ai-pane {
+  width: 272px; flex-shrink: 0; display: flex; flex-direction: column; gap: 7px; min-height: 0;
+}
+.ai-top { display: flex; align-items: center; gap: 4px; }
+.ai-select {
+  flex: 1; min-width: 0; padding: 5px 7px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--surface); font-size: 11.5px; color: var(--text); outline: none;
+}
+.ai-history {
+  max-height: 150px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px;
+  padding: 5px; border-radius: 9px; background: var(--surface); border: 1px solid var(--border);
+}
+.ai-msgs {
+  flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+  padding: 2px 2px;
+}
+.ai-row { display: flex; flex-direction: column; max-width: 100%; }
+.ai-row.user { align-items: flex-end; padding-left: 18px; }
+.ai-row.assistant { align-items: flex-start; padding-right: 10px; }
+.ai-bubble {
+  max-width: 100%; padding: 8px 11px; border-radius: 12px; font-size: 12.5px; line-height: 1.55;
+  white-space: pre-wrap; word-break: break-word;
+}
+.ai-row.user .ai-bubble {
+  background: var(--accent); color: #fff; border-bottom-right-radius: 4px;
+}
+.ai-row.assistant .ai-bubble {
+  background: var(--surface); border: 1px solid var(--border); border-bottom-left-radius: 4px;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.04);
+}
+.ai-tools {
+  margin-bottom: 6px; font-size: 11px; color: var(--muted); background: var(--elev);
+  border-radius: 6px; padding: 3px 7px;
+}
+.ai-tools summary { cursor: pointer; user-select: none; list-style: none; }
+.ai-tools ul { margin: 4px 0 2px 0; padding-left: 14px; font-family: ui-monospace, monospace; font-size: 10.5px; }
+.ai-composer { display: flex; gap: 5px; padding-top: 4px; border-top: 1px solid var(--border); }
+
 @media (max-width: 780px) {
   aside { width: 210px; }
+  #ai-pane { width: 230px; }
   .device-badge { display: none; }
 }
 </style>
@@ -238,6 +278,7 @@ aside {
         <button data-mode="split" class="active">Split</button>
         <button data-mode="preview">Preview</button>
       </div>
+      <button class="btn" id="btn-ai-toggle" title="AI Assistant">✨ AI</button>
       <button class="btn" id="btn-refresh" title="Refresh">↻</button>
       <button class="btn" id="btn-theme" title="Toggle theme">◐</button>
       <button class="btn hidden" id="btn-logout">Logout</button>
@@ -282,6 +323,21 @@ aside {
         <div id="todos-list" style="display:flex;flex-direction:column;gap:6px;"></div>
       </div>
     </section>
+
+    <section id="ai-pane" class="hidden">
+      <div class="ai-top">
+        <select class="ai-select" id="ai-model-select" title="Model"></select>
+        <button class="btn" id="btn-ai-models" title="Fetch models" style="padding:4px 6px;">↻</button>
+        <button class="btn" id="btn-ai-new" title="New Chat" style="padding:4px 7px;">+</button>
+        <button class="btn" id="btn-ai-history" title="Sessions" style="padding:4px 7px;">0</button>
+      </div>
+      <div id="ai-history" class="ai-history hidden"></div>
+      <div id="ai-msgs" class="ai-msgs"></div>
+      <form class="ai-composer" id="ai-form">
+        <input class="field" id="ai-input" placeholder="Ask AI to search or edit notes…" style="padding:6px 8px;font-size:12px;" />
+        <button class="btn btn-primary" id="ai-send" type="submit" style="padding:6px 10px;">↑</button>
+      </form>
+    </section>
   </main>
 </div>
 
@@ -300,6 +356,14 @@ const state = {
   dirty: false,
   autoSaveTimer: null,
   authRequired: false,
+  aiOpen: false,
+  aiSessionId: '',
+  aiSessions: [],
+  aiMessages: [],
+  aiLoading: false,
+  aiModel: '',
+  aiModels: [],
+  aiHistoryOpen: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -722,6 +786,176 @@ $('todo-add-form').onsubmit = async (e) => {
     await loadTodos();
     showToast('Added todo');
   } catch (err) { showToast(err.message); }
+};
+
+// --- AI Chat Sidebar (uses the exact same HTTP server + .mid/chats/*.jsonl) ---
+function renderAiModelSelect() {
+  const sel = $('ai-model-select');
+  const list = Array.from(new Set([state.aiModel, ...state.aiModels].filter(Boolean)));
+  if (!list.length) list.push('gpt-4o-mini');
+  sel.innerHTML = '';
+  for (const m of list) {
+    const opt = document.createElement('option');
+    opt.value = m;
+    opt.textContent = m;
+    if (m === state.aiModel) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+function renderAiHistory() {
+  $('btn-ai-history').textContent = String(state.aiSessions.length);
+  const box = $('ai-history');
+  box.classList.toggle('hidden', !state.aiHistoryOpen);
+  if (!state.aiHistoryOpen) return;
+  box.innerHTML = '';
+  if (!state.aiSessions.length) {
+    box.innerHTML = '<div class="sb-sub" style="padding:4px 6px;">No saved sessions yet.</div>';
+    return;
+  }
+  for (const s of state.aiSessions) {
+    const row = document.createElement('div');
+    row.className = 'sb-item' + (s.id === state.aiSessionId ? ' active' : '');
+    row.style.padding = '5px 7px';
+    row.style.fontSize = '11.5px';
+    row.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(s.title)}</span><span class="sb-sub">${s.message_count}</span>`;
+    row.onclick = async () => {
+      state.aiHistoryOpen = false;
+      await loadAiSession(s.id);
+      renderAiHistory();
+    };
+    box.appendChild(row);
+  }
+}
+
+function renderAiMessages() {
+  const box = $('ai-msgs');
+  box.innerHTML = '';
+  if (!state.aiMessages.length && !state.aiLoading) {
+    box.innerHTML = '<div class="ai-row assistant"><div class="ai-bubble" style="color:var(--muted);">Ask AI to search, read, summarize, or edit notes. Chats auto-save as JSONL in <code>.mid/chats/</code>.</div></div>';
+    return;
+  }
+  for (const msg of state.aiMessages) {
+    const row = document.createElement('div');
+    row.className = 'ai-row ' + (msg.role === 'user' ? 'user' : 'assistant');
+    const bubble = document.createElement('div');
+    bubble.className = 'ai-bubble';
+    if (msg.role !== 'user' && msg.tool_trace && msg.tool_trace.length) {
+      const det = document.createElement('details');
+      det.className = 'ai-tools';
+      const items = msg.tool_trace.map((t) => `<li>✓ ${escHtml(t)}</li>`).join('');
+      det.innerHTML = `<summary>⚡ ${msg.tool_trace.length} tool call(s) ▸</summary><ul>${items}</ul>`;
+      bubble.appendChild(det);
+    }
+    const body = document.createElement('div');
+    body.textContent = msg.content || '';
+    bubble.appendChild(body);
+    row.appendChild(bubble);
+    box.appendChild(row);
+  }
+  if (state.aiLoading) {
+    const row = document.createElement('div');
+    row.className = 'ai-row assistant';
+    row.innerHTML = '<div class="ai-bubble" style="border-color:var(--accent);color:var(--accent);">✨ Thinking & running vault tools…</div>';
+    box.appendChild(row);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+async function loadAiSessions() {
+  try {
+    const res = await api('/api/ai/sessions');
+    state.aiSessions = res.sessions || [];
+    if (!state.aiModel && res.model) state.aiModel = res.model;
+    renderAiModelSelect();
+    renderAiHistory();
+    if (!state.aiSessionId && state.aiSessions.length) {
+      await loadAiSession(state.aiSessions[0].id);
+    } else {
+      renderAiMessages();
+    }
+  } catch (e) { showToast(e.message); }
+}
+
+async function loadAiSession(sid) {
+  const res = await api('/api/ai/session?id=' + encodeURIComponent(sid));
+  state.aiSessionId = sid;
+  state.aiMessages = res.messages || [];
+  renderAiMessages();
+}
+
+async function fetchAiModels() {
+  try {
+    const res = await api('/api/ai/models');
+    if (res.models && res.models.length) {
+      state.aiModels = res.models;
+      if (!state.aiModel && res.current) state.aiModel = res.current;
+      renderAiModelSelect();
+      showToast(`Loaded ${res.models.length} model(s)`);
+    }
+  } catch (e) { showToast(e.message); }
+}
+
+$('btn-ai-toggle').onclick = async () => {
+  state.aiOpen = !state.aiOpen;
+  $('ai-pane').classList.toggle('hidden', !state.aiOpen);
+  if (state.aiOpen) {
+    await loadAiSessions();
+    if (!state.aiModels.length) fetchAiModels();
+    setTimeout(() => $('ai-input').focus(), 40);
+  }
+};
+
+$('btn-ai-models').onclick = () => fetchAiModels();
+$('ai-model-select').onchange = (e) => { state.aiModel = e.target.value; };
+$('btn-ai-new').onclick = () => {
+  state.aiSessionId = '';
+  state.aiMessages = [];
+  state.aiHistoryOpen = false;
+  renderAiHistory();
+  renderAiMessages();
+  $('ai-input').focus();
+};
+$('btn-ai-history').onclick = async () => {
+  state.aiHistoryOpen = !state.aiHistoryOpen;
+  if (state.aiHistoryOpen) await loadAiSessions();
+  renderAiHistory();
+};
+
+$('ai-form').onsubmit = async (e) => {
+  e.preventDefault();
+  if (state.aiLoading) return;
+  const prompt = $('ai-input').value.trim();
+  if (!prompt) return;
+  $('ai-input').value = '';
+  state.aiMessages.push({ role: 'user', content: prompt, tool_trace: [] });
+  state.aiLoading = true;
+  renderAiMessages();
+  try {
+    const res = await api('/api/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify({
+        session_id: state.aiSessionId || undefined,
+        prompt,
+        model: state.aiModel || undefined,
+      }),
+    });
+    state.aiSessionId = res.session_id || state.aiSessionId;
+    state.aiMessages = res.messages || state.aiMessages;
+    if (res.modified_files && res.modified_files.length) {
+      await loadAll();
+      if (state.activePath && res.modified_files.includes(state.activePath)) {
+        await openNote(state.activePath);
+      }
+      showToast('AI updated ' + res.modified_files.join(', '));
+    }
+  } catch (err) {
+    state.aiMessages.push({ role: 'assistant', content: '⚠ ' + err.message, tool_trace: [] });
+  } finally {
+    state.aiLoading = false;
+    await loadAiSessions();
+    renderAiMessages();
+  }
 };
 
 // Bootstrap

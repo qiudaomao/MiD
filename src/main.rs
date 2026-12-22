@@ -22,7 +22,7 @@ fn main() {
 
     // 2. Headless HTTP + MCP server mode: `mid --serve [--bind 0.0.0.0:3927] [--token <tok>] [--vault <dir>]`
     if args.iter().any(|a| a == "--serve") {
-        let cfg = config::AppConfig::load();
+        let mut cfg = config::AppConfig::load();
         let explicit_vault = args
             .windows(2)
             .find(|w| w[0] == "--vault")
@@ -31,6 +31,7 @@ fn main() {
             .or(cfg.last_vault.clone())
             .filter(|p| p.exists() && p.is_dir())
             .unwrap_or_else(vault::Vault::default_starter_vault);
+        cfg.load_vault_settings(&vault_path);
         let bind = args
             .windows(2)
             .find(|w| w[0] == "--bind")
@@ -60,6 +61,7 @@ fn main() {
             token,
             webui_enabled,
             webui_password,
+            cfg.ai.clone(),
         ) {
             eprintln!("Error: {}", err);
             std::process::exit(1);
