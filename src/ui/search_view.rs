@@ -233,6 +233,7 @@ impl MiDWorkspace {
                                 let kind_badge = match hit.kind {
                                     NoteKind::Markdown => ".md",
                                     NoteKind::PlainText => ".txt",
+                                    NoteKind::Todo => ".todo.md",
                                 };
 
                                 div()

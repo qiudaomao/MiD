@@ -26,6 +26,13 @@ impl MiDWorkspace {
         } else {
             done_count as f32 / total_count as f32
         };
+        let active_todo_name = self
+            .active_todo_rel
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .unwrap_or(crate::todo::DEFAULT_TODO_FILENAME)
+            .to_string();
+        let todo_files = self.vault.todo_files();
 
         div()
             .flex()
@@ -37,14 +44,15 @@ impl MiDWorkspace {
             .rounded_t(px(11.0))
             .bg(t.bg_canvas)
             .child(
-                // Header bar: Title + completion progress + layout switcher + sort cycle
+                // Compact Header bar: active `xxx.todo.md` + completion progress + file switcher + layout & sort
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
-                    .px(px(18.0))
-                    .py(px(10.0))
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(7.0))
                     .rounded_t(px(11.0))
                     .bg(t.bg_elevated)
                     .border_b_1()
@@ -53,23 +61,26 @@ impl MiDWorkspace {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(icon(Icon::Todos, px(14.5), t.success))
                             .child(
                                 div()
-                                    .text_base()
+                                    .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.text_primary)
-                                    .child(self.tr("todo.title")),
+                                    .truncate()
+                                    .child(active_todo_name),
                             )
                             .child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
                                     .rounded(px(99.0))
-                                    .bg(t.bg_elevated)
+                                    .bg(t.bg_canvas)
                                     .border_1()
                                     .border_color(t.border_subtle)
-                                    .text_xs()
+                                    .text_size(px(10.5))
                                     .text_color(t.text_muted)
                                     .child(format!(
                                         "{} {} · {} {}",
@@ -84,11 +95,11 @@ impl MiDWorkspace {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(5.0))
                                         .child(
                                             div()
-                                                .w(px(80.0))
-                                                .h(px(6.0))
+                                                .w(px(64.0))
+                                                .h(px(5.0))
                                                 .rounded(px(99.0))
                                                 .bg(t.bg_input)
                                                 .overflow_hidden()
@@ -102,7 +113,7 @@ impl MiDWorkspace {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(10.5))
                                                 .text_color(t.success)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(format!(
@@ -111,25 +122,96 @@ impl MiDWorkspace {
                                                 )),
                                         ),
                                 )
+                            })
+                            .when(todo_files.len() > 1, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .pl(px(4.0))
+                                        .children(todo_files.iter().take(5).enumerate().map(
+                                            |(i, rel)| {
+                                                let is_cur = self.active_todo_rel.as_deref()
+                                                    == Some(rel.as_str());
+                                                let rel_click = rel.clone();
+                                                let short = rel
+                                                    .rsplit('/')
+                                                    .next()
+                                                    .unwrap_or(rel)
+                                                    .strip_suffix(".todo.md")
+                                                    .unwrap_or(rel)
+                                                    .to_string();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "todo-file-pill-{}",
+                                                        i
+                                                    )))
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .when(is_cur, |d| {
+                                                        d.bg(t.accent_soft)
+                                                            .text_color(t.accent_primary)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .when(!is_cur, |d| {
+                                                        d.bg(t.bg_sidebar)
+                                                            .text_color(t.text_muted)
+                                                            .hover(|s| {
+                                                                s.bg(t.bg_hover)
+                                                                    .text_color(t.text_primary)
+                                                            })
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_note(&rel_click, None);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(short)
+                                            },
+                                        )),
+                                )
                             }),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .flex_shrink_0()
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .id("todo-sort-btn")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(t.bg_elevated)
+                                    .id("todo-new-file-btn")
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.bg_canvas)
                                     .border_1()
                                     .border_color(t.border_subtle)
                                     .hover(|s| s.bg(t.bg_hover).border_color(t.border_strong))
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.create_and_rename_todo_file(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("todo.new_file")),
+                            )
+                            .child(
+                                div()
+                                    .id("todo-sort-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.bg_canvas)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .hover(|s| s.bg(t.bg_hover).border_color(t.border_strong))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
                                     .text_color(t.text_primary)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.todo_sort = this.todo_sort.next();
@@ -180,8 +262,8 @@ impl MiDWorkspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(16.0))
-                    .gap(px(16.0))
+                    .p(px(12.0))
+                    .gap(px(12.0))
                     .when(
                         self.todo_layout == TodoLayout::ListOnly
                             || self.todo_layout == TodoLayout::Split,
@@ -234,9 +316,9 @@ impl MiDWorkspace {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .px(px(18.0))
-            .py(px(12.0))
+            .gap(px(6.0))
+            .px(px(14.0))
+            .py(px(8.0))
             .bg(t.bg_elevated)
             .border_b_1()
             .border_color(t.border_subtle)
@@ -500,9 +582,9 @@ impl MiDWorkspace {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
-            .px(px(18.0))
-            .py(px(8.0))
+            .gap(px(6.0))
+            .px(px(14.0))
+            .py(px(5.0))
             .bg(t.bg_sidebar)
             .border_b_1()
             .border_color(t.border_subtle)
@@ -649,10 +731,11 @@ impl MiDWorkspace {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(3.0))
             .child(
                 div()
-                    .text_xs()
+                    .pb(px(2.0))
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text_muted)
                     .child(format!("{} ({})", self.tr("todo.list_header"), indices.len())),
@@ -660,8 +743,8 @@ impl MiDWorkspace {
             .when(indices.is_empty(), |el| {
                 el.child(
                     div()
-                        .p(px(16.0))
-                        .rounded(px(8.0))
+                        .p(px(12.0))
+                        .rounded(px(7.0))
                         .bg(t.bg_elevated)
                         .border_1()
                         .border_color(t.border_subtle)
@@ -680,14 +763,15 @@ impl MiDWorkspace {
                 let rel_label = item.relative_start_label(now);
                 let start_fmt = item.start_time.format("%b %d %H:%M").to_string();
 
+                // Sleek single-line compact todo row
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
                     .bg(t.bg_elevated)
                     .border_1()
                     .border_color(t.border_subtle)
@@ -696,7 +780,7 @@ impl MiDWorkspace {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(7.0))
                             .flex_1()
                             .min_w_0()
                             .child(
@@ -705,13 +789,15 @@ impl MiDWorkspace {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(5.0))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.0))
                                     .hover(|s| s.bg(t.bg_hover))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.todos.toggle_done(&id_done);
+                                        this.sync_active_todo_to_vault();
                                         cx.notify();
                                     }))
                                     .child(icon(
@@ -720,108 +806,109 @@ impl MiDWorkspace {
                                         } else {
                                             Icon::Square
                                         },
-                                        px(15.0),
+                                        px(13.5),
                                         if item.done { t.success } else { t.text_muted },
                                     )),
                             )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("td-bar-{}", item.id)))
-                                    .w(px(5.0))
-                                    .h(px(24.0))
-                                    .rounded(px(3.0))
+                                    .w(px(4.0))
+                                    .h(px(16.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(2.0))
                                     .bg(item.color.rgb())
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.todos.cycle_color(&id_col);
+                                        this.sync_active_todo_to_vault();
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.5))
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if item.done {
+                                        t.text_muted
+                                    } else {
+                                        t.text_primary
+                                    })
+                                    .when(item.done, |el| el.line_through())
+                                    .child(item.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .gap(px(4.0))
+                                    .when(!item.category.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(0.5))
+                                                .rounded(px(4.0))
+                                                .bg(t.bg_sidebar)
+                                                .text_size(px(10.0))
+                                                .text_color(t.text_secondary)
+                                                .child(item.category.clone()),
+                                        )
+                                    })
+                                    .children(item.tags.iter().map(|tag| {
+                                        let c = t.tag_color(tag);
                                         div()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if item.done {
-                                                t.text_muted
-                                            } else {
-                                                t.text_primary
-                                            })
-                                            .when(item.done, |el| el.line_through())
-                                            .child(item.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(t.bg_sidebar)
-                                                    .text_xs()
-                                                    .text_color(t.text_secondary)
-                                                    .child(item.category.clone()),
-                                            )
-                                            .children(item.tags.iter().map(|tag| {
-                                                let c = t.tag_color(tag);
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(99.0))
-                                                    .bg(t.soft_bg(c))
-                                                    .text_color(c)
-                                                    .text_xs()
-                                                    .child(tag.clone())
-                                            })),
-                                    ),
+                                            .px(px(5.0))
+                                            .py(px(0.5))
+                                            .rounded(px(99.0))
+                                            .bg(t.soft_bg(c))
+                                            .text_color(c)
+                                            .text_size(px(10.0))
+                                            .child(tag.clone())
+                                    })),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(10.5))
                                     .text_color(t.text_muted)
-                                    .child(format!("Start: {}", start_fmt)),
+                                    .child(start_fmt),
                             )
                             .child(
                                 div()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
+                                    .px(px(5.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
                                     .bg(t.soft_bg(item.color.rgb()))
                                     .text_color(item.color.rgb())
-                                    .text_xs()
+                                    .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(rel_label),
                             )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("td-m1d-{}", item.id)))
-                                    .px(px(5.0))
-                                    .py(px(2.0))
+                                    .px(px(4.0))
+                                    .py(px(1.0))
                                     .rounded(px(4.0))
                                     .bg(t.bg_sidebar)
                                     .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_size(px(10.0))
                                     .text_color(t.text_muted)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.todos.shift_start_days(&id_minus, -1);
+                                        this.sync_active_todo_to_vault();
                                         cx.notify();
                                     }))
                                     .child("-1d"),
@@ -829,16 +916,17 @@ impl MiDWorkspace {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("td-p1d-{}", item.id)))
-                                    .px(px(5.0))
-                                    .py(px(2.0))
+                                    .px(px(4.0))
+                                    .py(px(1.0))
                                     .rounded(px(4.0))
                                     .bg(t.bg_sidebar)
                                     .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_size(px(10.0))
                                     .text_color(t.text_muted)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.todos.shift_start_days(&id_plus, 1);
+                                        this.sync_active_todo_to_vault();
                                         cx.notify();
                                     }))
                                     .child("+1d"),
@@ -849,16 +937,17 @@ impl MiDWorkspace {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(5.0))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
                                     .hover(|s| s.bg(t.bg_hover))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.todos.delete(&id_del);
+                                        this.sync_active_todo_to_vault();
                                         cx.notify();
                                     }))
-                                    .child(icon(Icon::Close, px(12.0), t.text_muted)),
+                                    .child(icon(Icon::Close, px(11.0), t.text_muted)),
                             ),
                     )
             }))
@@ -888,9 +977,9 @@ impl MiDWorkspace {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(14.0))
-            .rounded(px(10.0))
+            .gap(px(5.0))
+            .p(px(11.0))
+            .rounded(px(9.0))
             .bg(t.bg_elevated)
             .border_1()
             .border_color(t.border_subtle)
@@ -960,18 +1049,19 @@ impl MiDWorkspace {
                     ),
             )
             .child(
-                // Axis date labels row
+                // Axis date labels row (wide 360px title column so longer titles stay readable!)
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
-                    .pb(px(4.0))
+                    .gap(px(10.0))
+                    .pb(px(3.0))
                     .border_b_1()
                     .border_color(t.border_subtle)
                     .child(
                         div()
-                            .w(px(220.0))
-                            .text_xs()
+                            .w(px(360.0))
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
                             .text_color(t.text_muted)
                             .child(self.tr("todo.task_hint")),
                     )
@@ -981,13 +1071,14 @@ impl MiDWorkspace {
                             .flex_1()
                             .justify_between()
                             .children(ticks.into_iter().map(|lbl| {
-                                div().text_xs().text_color(t.text_muted).child(lbl)
+                                div().text_size(px(10.5)).text_color(t.text_muted).child(lbl)
                             })),
                     )
                     .child(
                         div()
-                            .w(px(60.0))
-                            .text_xs()
+                            .w(px(54.0))
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
                             .text_color(t.text_muted)
                             .child(self.tr("todo.span")),
                     ),
@@ -1004,14 +1095,15 @@ impl MiDWorkspace {
                     .id(SharedString::from(format!("tl-row-{}", item.id)))
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
                     .px(px(4.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
+                    .py(px(2.5))
+                    .rounded(px(5.0))
                     .hover(|s| s.bg(t.bg_hover))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.todos.toggle_done(&id_toggle);
+                        this.sync_active_todo_to_vault();
                         cx.notify();
                     }))
                     .child(
@@ -1019,9 +1111,17 @@ impl MiDWorkspace {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .w(px(216.0))
+                            .w(px(360.0))
+                            .flex_shrink_0()
                             .overflow_hidden()
-                            .child(div().w(px(4.0)).h(px(14.0)).rounded(px(2.0)).bg(color))
+                            .child(
+                                div()
+                                    .w(px(4.0))
+                                    .h(px(13.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(2.0))
+                                    .bg(color),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -1043,7 +1143,7 @@ impl MiDWorkspace {
                         div()
                             .relative()
                             .flex_1()
-                            .h(px(20.0))
+                            .h(px(18.0))
                             .rounded(px(4.0))
                             .bg(t.bg_sidebar)
                             .children((1..tick_count).map(|ti| {
@@ -1069,10 +1169,10 @@ impl MiDWorkspace {
                                 div()
                                     .absolute()
                                     .top(px(3.0))
-                                    .h(px(14.0))
+                                    .h(px(12.0))
                                     .left(relative(bar.start_frac))
                                     .w(relative(width_frac))
-                                    .rounded(px(4.0))
+                                    .rounded(px(3.5))
                                     .when(item.done, |el| {
                                         el.bg(t.soft_bg(t.success))
                                             .border_1()
@@ -1088,8 +1188,9 @@ impl MiDWorkspace {
                     )
                     .child(
                         div()
-                            .w(px(60.0))
-                            .text_xs()
+                            .w(px(54.0))
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
                             .text_color(if item.done { t.success } else { color })
                             .font_weight(FontWeight::MEDIUM)
                             .child(if item.done {

@@ -227,16 +227,46 @@ pub struct TodoStore {
     pub items: Vec<TodoItem>,
 }
 
+pub const DEFAULT_TODO_FILENAME: &str = "MiD.todo.md";
+
+pub fn is_todo_md_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".todo.md")
+}
+
 impl TodoStore {
+    /// Load a specific `xxx.todo.md` file from disk.
+    /// Supports full MiD YAML metadata (`<!-- mid-todos-yaml ... -->`) and falls back to
+    /// parsing standard Markdown `- [ ]` / `- [x]` checkboxes if the file was created/edited manually.
+    pub fn load_from_file(file_path: PathBuf) -> Self {
+        let items = if let Ok(raw) = fs::read_to_string(&file_path) {
+            parse_todos_from_md(&raw).unwrap_or_else(|| parse_markdown_checkbox_todos(&raw))
+        } else {
+            Vec::new()
+        };
+        Self { file_path, items }
+    }
+
     pub fn load_for_vault(vault_root: &Path) -> Self {
-        let file_path = vault_root.join("MiD-Todos.md");
-        if let Ok(raw) = fs::read_to_string(&file_path) {
+        // 1. Prefer `MiD.todo.md` if present
+        let primary = vault_root.join(DEFAULT_TODO_FILENAME);
+        if primary.exists() {
+            return Self::load_from_file(primary);
+        }
+
+        // 2. Migrate legacy `MiD-Todos.md` into `MiD.todo.md` if present
+        let legacy = vault_root.join("MiD-Todos.md");
+        if let Ok(raw) = fs::read_to_string(&legacy) {
             if let Some(items) = parse_todos_from_md(&raw) {
-                return Self { file_path, items };
+                let store = Self {
+                    file_path: primary,
+                    items,
+                };
+                store.save();
+                return store;
             }
         }
 
-        // Seed starter items so the user immediately sees color tags & timeline bars
+        // 3. Seed starter items into `MiD.todo.md` so the user immediately sees color tags & timeline bars
         let now = Local::now();
         let starter = vec![
             TodoItem::new(
@@ -270,19 +300,37 @@ impl TodoStore {
         ];
 
         let store = Self {
-            file_path,
+            file_path: primary,
             items: starter,
         };
         store.save();
         store
     }
 
-    pub fn save(&self) {
+    pub fn display_title(&self) -> String {
+        let name = self
+            .file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(DEFAULT_TODO_FILENAME);
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".todo.md") && name.len() > 8 {
+            name[..name.len() - 8].to_string()
+        } else {
+            name.trim_end_matches(".md").to_string()
+        }
+    }
+
+    pub fn render_markdown(&self) -> String {
         let payload = TodoFilePayload {
             items: self.items.clone(),
         };
         let yaml = serde_yaml::to_string(&payload).unwrap_or_default();
-        let mut md = String::from("---\ntitle: MiD Todos\ntags:\n  - todo\n---\n\n# MiD Todo List\n\n");
+        let title = self.display_title();
+        let mut md = format!(
+            "---\ntitle: {}\ntags:\n  - todo\n---\n\n# {}\n\n",
+            title, title
+        );
         for item in &self.items {
             let check = if item.done { "x" } else { " " };
             let tags = item
@@ -303,6 +351,14 @@ impl TodoStore {
         md.push_str("\n<!-- mid-todos-yaml\n");
         md.push_str(&yaml);
         md.push_str("-->\n");
+        md
+    }
+
+    pub fn save(&self) {
+        if let Some(parent) = self.file_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let md = self.render_markdown();
         let _ = fs::write(&self.file_path, md);
     }
 
@@ -514,9 +570,72 @@ fn parse_todos_from_md(raw: &str) -> Option<Vec<TodoItem>> {
     Some(payload.items)
 }
 
+/// Fallback parser for hand-written `xxx.todo.md` files containing standard Markdown task items.
+fn parse_markdown_checkbox_todos(raw: &str) -> Vec<TodoItem> {
+    let now = Local::now();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let (done, rest) = if let Some(r) = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("* [ ] "))
+        {
+            (false, r)
+        } else if let Some(r) = trimmed
+            .strip_prefix("- [x] ")
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+            .or_else(|| trimmed.strip_prefix("* [x] "))
+            .or_else(|| trimmed.strip_prefix("* [X] "))
+        {
+            (true, r)
+        } else {
+            continue;
+        };
+
+        let mut tags = Vec::new();
+        let mut title_parts = Vec::new();
+        for tok in rest.split_whitespace() {
+            if let Some(t) = tok.strip_prefix('#') {
+                let clean = t.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+                if !clean.is_empty() {
+                    tags.push(clean.to_string());
+                    continue;
+                }
+            }
+            title_parts.push(tok);
+        }
+        let title = title_parts.join(" ").trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let mut item = TodoItem::new(title, TodoColor::Blue, "General".to_string(), tags, now);
+        item.done = done;
+        out.push(item);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_todo_md_naming_and_parses_checkbox_fallback() {
+        assert!(is_todo_md_path("work.todo.md"));
+        assert!(is_todo_md_path("Projects/Q1.TODO.MD"));
+        assert!(!is_todo_md_path("notes.md"));
+        assert!(!is_todo_md_path("todo.txt"));
+
+        let parsed = parse_markdown_checkbox_todos(
+            "# Sprint\n- [ ] Ship CJK IME #Important\n- [x] Fix corners #Easy\n",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, "Ship CJK IME");
+        assert!(!parsed[0].done);
+        assert_eq!(parsed[0].tags, vec!["Important"]);
+        assert_eq!(parsed[1].title, "Fix corners");
+        assert!(parsed[1].done);
+    }
 
     #[test]
     fn sorts_and_parses_relative_start_times() {

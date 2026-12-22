@@ -534,6 +534,14 @@ impl MiDWorkspace {
                                     },
                                 ),
                                 NoteKind::PlainText => (Icon::FileCode, t.tag_easy),
+                                NoteKind::Todo => (
+                                    Icon::Todos,
+                                    if is_active || is_renaming {
+                                        t.accent_primary
+                                    } else {
+                                        t.success
+                                    },
+                                ),
                             };
 
                             if is_renaming {

@@ -31,10 +31,16 @@ const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024; // Skip >2 MB files during ba
 pub enum NoteKind {
     Markdown,
     PlainText,
+    Todo,
 }
 
 impl NoteKind {
     pub fn from_path(path: &Path) -> Option<Self> {
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            if crate::todo::is_todo_md_path(name) {
+                return Some(Self::Todo);
+            }
+        }
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
             "md" | "markdown" => Some(Self::Markdown),
@@ -47,6 +53,7 @@ impl NoteKind {
         match self {
             Self::Markdown => "Markdown",
             Self::PlainText => "Plain Text",
+            Self::Todo => "Todo",
         }
     }
 }
@@ -361,7 +368,7 @@ impl Vault {
         let abs = self.notes[idx].abs_path.clone();
         let kind = self.notes[idx].kind;
         let content = fs::read_to_string(&abs).unwrap_or_default();
-        let (fm, _) = if kind == NoteKind::Markdown {
+        let (fm, _) = if kind != NoteKind::PlainText {
             split_frontmatter(&content)
         } else {
             (None, content.as_str())
@@ -396,7 +403,7 @@ impl Vault {
 
         fs::write(&abs_path, &new_content).map_err(|e| format!("Failed to save: {}", e))?;
 
-        let (fm, _) = if self.notes[idx].kind == NoteKind::Markdown {
+        let (fm, _) = if self.notes[idx].kind != NoteKind::PlainText {
             split_frontmatter(&new_content)
         } else {
             (None, new_content.as_str())
@@ -424,6 +431,39 @@ impl Vault {
 
         self.update_note_tags_incremental(rel_path, &old_tags, &new_tags);
         Ok(())
+    }
+
+    /// Register an existing file on disk (e.g. newly created `MiD.todo.md`) into the vault index.
+    pub fn ensure_file_registered(&mut self, abs_path: &Path, order: FileSortOrder) -> Option<String> {
+        let rel = abs_path.strip_prefix(&self.root).ok()?;
+        let rel_path = normalize_rel_path(rel);
+        if self.note_index.contains_key(&rel_path) {
+            return Some(rel_path);
+        }
+        let content = fs::read_to_string(abs_path).unwrap_or_default();
+        self.create_note_with_order(&rel_path, &content, order).ok()
+    }
+
+    /// Return all `*.todo.md` relative paths in the vault.
+    pub fn todo_files(&self) -> Vec<String> {
+        self.notes
+            .iter()
+            .filter(|n| n.kind == NoteKind::Todo)
+            .map(|n| n.rel_path.clone())
+            .collect()
+    }
+
+    /// Create a unique `Untitled.todo.md` (or `Untitled 2.todo.md`, ...) in the vault root.
+    pub fn create_untitled_todo(&mut self, order: FileSortOrder) -> Result<String, String> {
+        let mut candidate = "Untitled.todo.md".to_string();
+        let mut n = 2usize;
+        while self.note_index.contains_key(&candidate) || self.root.join(&candidate).exists() {
+            candidate = format!("Untitled {}.todo.md", n);
+            n += 1;
+        }
+        let stem = candidate.trim_end_matches(".todo.md");
+        let initial = format!("---\ntitle: {}\ntags:\n  - todo\n---\n\n# {}\n\n", stem, stem);
+        self.create_note_with_order(&candidate, &initial, order)
     }
 
     /// Create a unique `Untitled.md` (or `Untitled 2.md`, ...) immediately in the vault root.
@@ -469,7 +509,7 @@ impl Vault {
                 .and_then(|s| s.to_str())
                 .unwrap_or(&clean_rel)
                 .to_string();
-            let (fm, _) = if kind == NoteKind::Markdown {
+            let (fm, _) = if kind != NoteKind::PlainText {
                 split_frontmatter(initial_content)
             } else {
                 (None, initial_content)
@@ -794,7 +834,7 @@ pub fn index_notes_batch(jobs: &[(String, PathBuf, NoteKind)]) -> Vec<NoteIndexU
         let Ok(content) = fs::read_to_string(abs_path) else {
             continue;
         };
-        let (frontmatter, _) = if *kind == NoteKind::Markdown {
+        let (frontmatter, _) = if *kind != NoteKind::PlainText {
             split_frontmatter(&content)
         } else {
             (None, content.as_str())

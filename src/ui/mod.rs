@@ -19,7 +19,10 @@ use crate::search::{
 };
 use crate::text_input::TextInputState;
 use crate::theme::{Theme, ThemeMode};
-use crate::todo::{TimelineZoom, TodoColor, TodoItem, TodoSort, TodoStore, parse_start_time_input};
+use crate::todo::{
+    DEFAULT_TODO_FILENAME, TimelineZoom, TodoColor, TodoItem, TodoSort, TodoStore,
+    parse_start_time_input,
+};
 use crate::vault::{FileSortOrder, FolderNode, NoteKind, Vault, index_notes_batch};
 use crate::vim::{VimBuffer, VimCommandResult, VimMode};
 use chrono::Local;
@@ -446,7 +449,8 @@ pub struct MiDWorkspace {
     pub search_selected_file: Option<String>,
     pub search_selected_idx: usize,
 
-    // Todo & Timeline state
+    // Todo & Timeline state (backed by any selected `xxx.todo.md` file)
+    pub active_todo_rel: Option<String>,
     pub todo_layout: TodoLayout,
     pub todo_sort: TodoSort,
     pub todo_zoom: TimelineZoom,
@@ -493,9 +497,10 @@ impl MiDWorkspace {
             theme: Theme::for_mode(theme_mode),
             vault: Vault::empty(vault_path.clone(), assets_folder),
             todos: TodoStore {
-                file_path: vault_path.join("MiD-Todos.md"),
+                file_path: vault_path.join(DEFAULT_TODO_FILENAME),
                 items: Vec::new(),
             },
+            active_todo_rel: None,
             vault_load_gen: 0,
             vault_loading: true,
             index_progress: None,
@@ -566,6 +571,75 @@ impl MiDWorkspace {
         match kind {
             NoteKind::Markdown => self.tr("editor.markdown"),
             NoteKind::PlainText => self.tr("editor.plain_text"),
+            NoteKind::Todo => self.tr("editor.todo"),
+        }
+    }
+
+    pub fn is_viewing_todos(&self) -> bool {
+        self.nav == ActiveNav::Todos
+            || (self.nav == ActiveNav::Notes
+                && self
+                    .active_tab_ref()
+                    .is_some_and(|t| t.kind == NoteKind::Todo))
+    }
+
+    pub fn activate_todo_file(&mut self, rel_path: &str) {
+        let Some(abs_path) = self.vault.note(rel_path).map(|n| n.abs_path.clone()) else {
+            return;
+        };
+        if self.active_todo_rel.as_deref() != Some(rel_path) {
+            self.todos = TodoStore::load_from_file(abs_path);
+            self.active_todo_rel = Some(rel_path.to_string());
+            self.todo_category_filter = None;
+            self.todo_tag_filter = None;
+        }
+    }
+
+    pub fn sync_active_todo_to_vault(&mut self) {
+        if let Some(rel) = self.active_todo_rel.clone() {
+            let md = self.todos.render_markdown();
+            let _ = self.vault.update_note_content(&rel, md);
+        }
+    }
+
+    pub fn select_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.nav = ActiveNav::Notes;
+        self.active_tab = Some(idx);
+        if self.tabs[idx].kind == NoteKind::Todo {
+            let rel = self.tabs[idx].rel_path.clone();
+            self.activate_todo_file(&rel);
+            self.input_focus = InputFocus::TodoTitle;
+        } else {
+            self.input_focus = InputFocus::Editor;
+            if self.editor_mode != EditorMode::Edit {
+                let vault = &self.vault;
+                self.tabs[idx].ensure_preview_cache(vault);
+            }
+        }
+    }
+
+    pub fn create_and_rename_todo_file(&mut self, cx: &mut Context<Self>) {
+        self.nav = ActiveNav::Notes;
+        self.sidebar_visible = true;
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_filter.clear();
+
+        match self.vault.create_untitled_todo(self.file_sort) {
+            Ok(created_rel) => {
+                self.rebuild_sidebar_rows();
+                self.open_note(&created_rel, None);
+                self.start_renaming(&created_rel);
+                if let Some(row_idx) = self.sidebar_rows.iter().position(|r| {
+                    matches!(r, SidebarRow::File { rel_path, .. } if rel_path == &created_rel)
+                }) {
+                    self.sidebar_scroll_handle
+                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                }
+            }
+            Err(err) => self.notify_toast(err, cx),
         }
     }
 
@@ -810,14 +884,14 @@ impl MiDWorkspace {
         self.set_toast(format!("Scanning {}...", self.vault.name));
 
         cx.spawn(async move |this, cx| {
-            // Phase 1: Directory structure + bookmarks + todos on background thread
+            // Phase 1: Ensure `MiD.todo.md` exists, then fast directory structure + bookmarks scan
             let path_bg = path.clone();
             let assets_bg = assets.clone();
             let (scanned_vault, loaded_todos) = cx
                 .background_executor()
                 .spawn(async move {
-                    let v = Vault::scan_structure(path_bg.clone(), assets_bg);
                     let todos = TodoStore::load_for_vault(&path_bg);
+                    let v = Vault::scan_structure(path_bg.clone(), assets_bg);
                     (v, todos)
                 })
                 .await;
@@ -833,6 +907,9 @@ impl MiDWorkspace {
                     }
                     ws.vault = scanned_vault;
                     ws.todos = loaded_todos;
+                    ws.active_todo_rel = ws
+                        .vault
+                        .ensure_file_registered(&ws.todos.file_path, ws.file_sort);
                     ws.vault_loading = false;
 
                     // Collapse subfolders by default in larger vaults
@@ -843,12 +920,13 @@ impl MiDWorkspace {
                     }
                     ws.rebuild_sidebar_rows();
 
-                    // Open Welcome.md or first note on demand
+                    // Open Welcome.md or first non-todo note on demand (or first note if only todo exists)
                     if let Some(first) = ws
                         .vault
                         .notes
                         .iter()
                         .find(|n| n.file_name.eq_ignore_ascii_case("Welcome.md"))
+                        .or_else(|| ws.vault.notes.iter().find(|n| n.kind != NoteKind::Todo))
                         .or_else(|| ws.vault.notes.first())
                         .map(|n| n.rel_path.clone())
                     {
@@ -917,6 +995,27 @@ impl MiDWorkspace {
 
     pub fn open_note(&mut self, rel_path: &str, jump_line: Option<usize>) {
         self.nav = ActiveNav::Notes;
+
+        let Some(kind) = self.vault.note(rel_path).map(|n| n.kind) else {
+            return;
+        };
+
+        // Any `xxx.todo.md` file opens directly in the interactive Todo & Timeline renderer/editor!
+        if kind == NoteKind::Todo {
+            self.activate_todo_file(rel_path);
+            if let Some(idx) = self.tabs.iter().position(|t| t.rel_path == rel_path) {
+                self.tabs[idx].kind = NoteKind::Todo;
+                self.active_tab = Some(idx);
+            } else {
+                let buf = VimBuffer::from_text("", self.config.vim_enabled);
+                let tab = OpenTab::new(rel_path.to_string(), NoteKind::Todo, buf, &self.vault);
+                self.tabs.push(tab);
+                self.active_tab = Some(self.tabs.len() - 1);
+            }
+            self.input_focus = InputFocus::TodoTitle;
+            return;
+        }
+
         self.input_focus = InputFocus::Editor;
 
         if let Some(idx) = self.tabs.iter().position(|t| t.rel_path == rel_path) {
@@ -932,9 +1031,6 @@ impl MiDWorkspace {
             return;
         }
 
-        let Some(kind) = self.vault.note(rel_path).map(|n| n.kind) else {
-            return;
-        };
         // Read this single note immediately on demand even while background indexing runs
         let Some(content) = self.vault.ensure_note_loaded(rel_path) else {
             return;
@@ -990,6 +1086,16 @@ impl MiDWorkspace {
     }
 
     pub fn save_active_note(&mut self, cx: &mut Context<Self>) {
+        if self.is_viewing_todos() {
+            self.todos.save();
+            self.sync_active_todo_to_vault();
+            let name = self
+                .active_todo_rel
+                .clone()
+                .unwrap_or_else(|| DEFAULT_TODO_FILENAME.to_string());
+            self.notify_toast(format!("Saved {}", name), cx);
+            return;
+        }
         let Some(idx) = self.active_tab else {
             return;
         };
@@ -1162,16 +1268,20 @@ impl MiDWorkspace {
     }
 
     /// Enter inline rename mode for an existing sidebar note, pre-selecting the stem while
-    /// keeping the extension (`.md`, `.txt`, etc.) fully editable.
+    /// keeping the extension (`.md`, `.todo.md`, `.txt`, etc.) fully editable.
     pub fn start_renaming(&mut self, rel_path: &str) {
         self.nav = ActiveNav::Notes;
         self.sidebar_visible = true;
         self.sidebar_tab = SidebarTab::Files;
         let fname = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
-        let stem_chars = fname
-            .rfind('.')
-            .map(|dot_byte| fname[..dot_byte].chars().count())
-            .unwrap_or_else(|| fname.chars().count());
+        let stem_chars = if fname.to_ascii_lowercase().ends_with(".todo.md") && fname.len() > 8 {
+            fname[..fname.len() - 8].chars().count()
+        } else {
+            fname
+                .rfind('.')
+                .map(|dot_byte| fname[..dot_byte].chars().count())
+                .unwrap_or_else(|| fname.chars().count())
+        };
         self.rename_target = Some(rel_path.to_string());
         self.rename_input
             .set_text_with_selection(fname, 0, stem_chars);
@@ -1181,7 +1291,11 @@ impl MiDWorkspace {
     pub fn cancel_rename(&mut self) {
         self.rename_target = None;
         self.rename_input.clear();
-        self.input_focus = InputFocus::Editor;
+        self.input_focus = if self.is_viewing_todos() {
+            InputFocus::TodoTitle
+        } else {
+            InputFocus::Editor
+        };
     }
 
     pub fn commit_rename(&mut self, cx: &mut Context<Self>) {
@@ -1197,18 +1311,35 @@ impl MiDWorkspace {
         }
         match self.vault.rename_note(&old_rel, &new_name, self.file_sort) {
             Ok((new_rel, new_kind)) => {
+                if self.active_todo_rel.as_deref() == Some(old_rel.as_str()) {
+                    if let Some(abs) = self.vault.note(&new_rel).map(|n| n.abs_path.clone()) {
+                        self.todos.file_path = abs;
+                        self.active_todo_rel = Some(new_rel.clone());
+                    }
+                }
                 for tab in &mut self.tabs {
                     if tab.rel_path == old_rel {
                         tab.rel_path = new_rel.clone();
                         tab.kind = new_kind;
                         tab.cached_meta_version = 0;
                         tab.cached_blocks_version = 0;
-                        tab.ensure_meta_cache();
-                        if self.editor_mode != EditorMode::Edit {
-                            let vault = &self.vault;
-                            tab.ensure_preview_cache(vault);
+                        if new_kind != NoteKind::Todo {
+                            tab.ensure_meta_cache();
+                            if self.editor_mode != EditorMode::Edit {
+                                let vault = &self.vault;
+                                tab.ensure_preview_cache(vault);
+                            }
                         }
                     }
+                }
+                if new_kind == NoteKind::Todo
+                    && self
+                        .active_tab_ref()
+                        .is_some_and(|t| t.rel_path == new_rel)
+                {
+                    self.active_todo_rel = None;
+                    self.activate_todo_file(&new_rel);
+                    self.input_focus = InputFocus::TodoTitle;
                 }
                 self.rebuild_sidebar_rows();
                 if new_rel != old_rel {
@@ -1740,6 +1871,7 @@ impl MiDWorkspace {
             start_time,
         );
         self.todos.add(item);
+        self.sync_active_todo_to_vault();
         self.todo_draft.title.clear();
         self.todo_draft.custom_tag.clear();
         self.notify_toast(format!("Added todo: {}", title), cx);
@@ -1863,13 +1995,7 @@ impl MiDWorkspace {
                 if (1..=9).contains(&digit) {
                     let target_idx = (digit - 1) as usize;
                     if target_idx < self.tabs.len() {
-                        self.nav = ActiveNav::Notes;
-                        self.active_tab = Some(target_idx);
-                        self.input_focus = InputFocus::Editor;
-                        if self.editor_mode != EditorMode::Edit {
-                            let vault = &self.vault;
-                            self.tabs[target_idx].ensure_preview_cache(vault);
-                        }
+                        self.select_tab(target_idx);
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -2302,16 +2428,13 @@ impl MiDWorkspace {
                                             })
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.nav = ActiveNav::Notes;
-                                        this.active_tab = Some(i);
-                                        this.input_focus = InputFocus::Editor;
-                                        if this.editor_mode != EditorMode::Edit {
-                                            let vault = &this.vault;
-                                            this.tabs[i].ensure_preview_cache(vault);
-                                        }
+                                        this.select_tab(i);
                                         cx.notify();
                                     }))
-                                    .when(dirty, |el| {
+                                    .when(tab.kind == NoteKind::Todo, |el| {
+                                        el.child(icon(Icon::Todos, px(11.5), t.success))
+                                    })
+                                    .when(dirty && tab.kind != NoteKind::Todo, |el| {
                                         el.child(
                                             div()
                                                 .w(px(6.0))
@@ -2993,8 +3116,26 @@ impl MiDWorkspace {
 
     fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let (mode_label, mode_bg, cursor_info, metrics_info, cmd_line) =
-            if let Some(tab) = self.active_tab_ref() {
+        let (mode_label, mode_bg, cursor_info, metrics_info, cmd_line) = if self.is_viewing_todos() {
+            let (active_cnt, done_cnt) = self.todos.completion_stats();
+            let todo_name = self
+                .active_todo_rel
+                .clone()
+                .unwrap_or_else(|| DEFAULT_TODO_FILENAME.to_string());
+            (
+                "TODO",
+                t.success,
+                todo_name,
+                format!(
+                    "{} {} · {} {}",
+                    active_cnt,
+                    self.tr("todo.active"),
+                    done_cnt,
+                    self.tr("todo.done")
+                ),
+                None,
+            )
+        } else if let Some(tab) = self.active_tab_ref() {
                 let (lbl, bg) = if !tab.buffer.vim_enabled {
                     ("STD", t.text_muted)
                 } else {
@@ -3592,7 +3733,14 @@ impl Render for MiDWorkspace {
                                     .shadow(t.card_shadow())
                                     .child(match self.nav {
                                         ActiveNav::Notes => {
-                                            self.render_editor_workspace(cx).into_any_element()
+                                            if self
+                                                .active_tab_ref()
+                                                .is_some_and(|t| t.kind == NoteKind::Todo)
+                                            {
+                                                self.render_todo_workspace(cx).into_any_element()
+                                            } else {
+                                                self.render_editor_workspace(cx).into_any_element()
+                                            }
                                         }
                                         ActiveNav::Todos => {
                                             self.render_todo_workspace(cx).into_any_element()
