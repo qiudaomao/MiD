@@ -23,7 +23,7 @@ impl MiDWorkspace {
             .pb(px(10.0))
             .px(px(10.0))
             .gap(px(6.0))
-            // 1. Top of sidebar: Primary navigation switcher (Notes | Todos | Search)
+            // 1. Top of sidebar: Icon-only primary navigation switcher (Notes | Todos | Search)
             .child(
                 div()
                     .flex()
@@ -37,7 +37,6 @@ impl MiDWorkspace {
                     .child(self.sidebar_nav_pill(
                         "nav-notes",
                         Icon::Notes,
-                        self.tr("nav.notes"),
                         ActiveNav::Notes,
                         None,
                         cx,
@@ -45,7 +44,6 @@ impl MiDWorkspace {
                     .child(self.sidebar_nav_pill(
                         "nav-todos",
                         Icon::Todos,
-                        self.tr("nav.todos"),
                         ActiveNav::Todos,
                         if active_todos > 0 {
                             Some(active_todos)
@@ -57,7 +55,6 @@ impl MiDWorkspace {
                     .child(self.sidebar_nav_pill(
                         "nav-search",
                         Icon::Search,
-                        self.tr("nav.search"),
                         ActiveNav::Search,
                         None,
                         cx,
@@ -296,7 +293,6 @@ impl MiDWorkspace {
         &self,
         id: &'static str,
         ic: Icon,
-        label: &'static str,
         target: ActiveNav,
         badge: Option<usize>,
         cx: &mut Context<Self>,
@@ -305,25 +301,16 @@ impl MiDWorkspace {
         let active = self.nav == target;
         div()
             .id(id)
+            .relative()
             .flex()
             .items_center()
             .justify_center()
             .flex_1()
-            .gap(px(5.0))
-            .py(px(5.0))
-            .px(px(6.0))
+            .h(px(28.0))
             .rounded(px(6.5))
             .cursor_pointer()
-            .text_xs()
-            .when(active, |el| {
-                el.bg(t.bg_glass_selected)
-                    .text_color(t.accent_primary)
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(!active, |el| {
-                el.text_color(t.text_secondary)
-                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-            })
+            .when(active, |el| el.bg(t.bg_glass_selected))
+            .when(!active, |el| el.hover(|s| s.bg(t.bg_hover)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.nav = target;
                 this.input_focus = match target {
@@ -338,22 +325,24 @@ impl MiDWorkspace {
             }))
             .child(icon(
                 ic,
-                px(13.5),
+                px(15.5),
                 if active {
                     t.accent_primary
                 } else {
-                    t.text_muted
+                    t.text_secondary
                 },
             ))
-            .child(label)
             .when_some(badge, |el, count| {
                 el.child(
                     div()
-                        .px(px(4.5))
+                        .absolute()
+                        .top(px(2.0))
+                        .right(px(14.0))
+                        .px(px(4.0))
                         .rounded(px(99.0))
                         .bg(t.accent_primary)
                         .text_color(rgb(0xffffff))
-                        .text_size(px(9.0))
+                        .text_size(px(8.5))
                         .font_weight(FontWeight::BOLD)
                         .child(if count > 99 {
                             "99+".to_string()

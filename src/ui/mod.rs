@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const INDEX_BATCH_SIZE: usize = 64;
 const PREVIEW_DEBOUNCE_LINES: usize = 120;
@@ -411,6 +411,8 @@ pub struct MiDWorkspace {
     pub nav: ActiveNav,
     pub sidebar_tab: SidebarTab,
     pub sidebar_visible: bool,
+    pub sidebar_anim_progress: f32,
+    pub sidebar_anim_gen: u64,
     pub sidebar_filter: TextInputState,
     pub file_sort: FileSortOrder,
     pub sidebar_rows: Vec<SidebarRow>,
@@ -507,6 +509,8 @@ impl MiDWorkspace {
             nav: ActiveNav::Notes,
             sidebar_tab: SidebarTab::Files,
             sidebar_visible: true,
+            sidebar_anim_progress: 1.0,
+            sidebar_anim_gen: 0,
             sidebar_filter: TextInputState::default(),
             file_sort: FileSortOrder::ModifiedDesc,
             sidebar_rows: Vec::new(),
@@ -621,9 +625,15 @@ impl MiDWorkspace {
         }
     }
 
+    pub fn ensure_sidebar_open(&mut self) {
+        self.sidebar_visible = true;
+        self.sidebar_anim_gen = self.sidebar_anim_gen.wrapping_add(1);
+        self.sidebar_anim_progress = 1.0;
+    }
+
     pub fn create_and_rename_todo_file(&mut self, cx: &mut Context<Self>) {
         self.nav = ActiveNav::Notes;
-        self.sidebar_visible = true;
+        self.ensure_sidebar_open();
         self.sidebar_tab = SidebarTab::Files;
         self.sidebar_filter.clear();
 
@@ -1064,7 +1074,7 @@ impl MiDWorkspace {
     pub fn open_tag_in_sidebar(&mut self, tag: &str) {
         let clean = tag.trim_start_matches('#').to_string();
         self.nav = ActiveNav::Notes;
-        self.sidebar_visible = true;
+        self.ensure_sidebar_open();
         self.sidebar_tab = SidebarTab::Tags;
         self.selected_tag = Some(clean);
     }
@@ -1130,14 +1140,54 @@ impl MiDWorkspace {
         );
     }
 
-    pub fn toggle_theme(&mut self) {
-        self.config.dark_mode = !self.config.dark_mode;
+    pub fn set_dark_mode(&mut self, dark: bool) {
+        if self.config.dark_mode == dark {
+            return;
+        }
+        self.config.dark_mode = dark;
         self.config.save();
-        self.theme = if self.config.dark_mode {
-            Theme::dark()
-        } else {
-            Theme::light()
-        };
+        self.theme = if dark { Theme::dark() } else { Theme::light() };
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.set_dark_mode(!self.config.dark_mode);
+    }
+
+    /// Smoothly animate sidebar hide/show (220ms ease-out cubic, reverses seamlessly mid-flight).
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        self.sidebar_anim_gen = self.sidebar_anim_gen.wrapping_add(1);
+        let gen_id = self.sidebar_anim_gen;
+        let start_val = self.sidebar_anim_progress;
+        let target_val = if self.sidebar_visible { 1.0_f32 } else { 0.0_f32 };
+        let start_time = Instant::now();
+        let total_ms = 220.0_f32;
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let t = (start_time.elapsed().as_secs_f32() * 1000.0 / total_ms).clamp(0.0, 1.0);
+                // Ease-out cubic for silky macOS-like deceleration
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let val = start_val + (target_val - start_val) * eased;
+                let keep_going = this
+                    .update(cx, |ws, cx| {
+                        if ws.sidebar_anim_gen != gen_id {
+                            return false;
+                        }
+                        ws.sidebar_anim_progress = if t >= 1.0 { target_val } else { val };
+                        cx.notify();
+                        t < 1.0
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn open_palette(&mut self) {
@@ -1247,7 +1297,7 @@ impl MiDWorkspace {
     /// in the sidebar so the user can edit both filename and extension (no popup dialog!).
     pub fn create_and_rename_note(&mut self, cx: &mut Context<Self>) {
         self.nav = ActiveNav::Notes;
-        self.sidebar_visible = true;
+        self.ensure_sidebar_open();
         self.sidebar_tab = SidebarTab::Files;
         self.sidebar_filter.clear();
 
@@ -1271,7 +1321,7 @@ impl MiDWorkspace {
     /// keeping the extension (`.md`, `.todo.md`, `.txt`, etc.) fully editable.
     pub fn start_renaming(&mut self, rel_path: &str) {
         self.nav = ActiveNav::Notes;
-        self.sidebar_visible = true;
+        self.ensure_sidebar_open();
         self.sidebar_tab = SidebarTab::Files;
         let fname = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
         let stem_chars = if fname.to_ascii_lowercase().ends_with(".todo.md") && fname.len() > 8 {
@@ -2290,6 +2340,19 @@ impl MiDWorkspace {
             px(12.0)
         };
         let active_idx = self.active_tab;
+        let p = self.sidebar_anim_progress.clamp(0.0, 1.0);
+        let min_left_w = if cfg!(target_os = "macos") {
+            116.0_f32
+        } else {
+            48.0_f32
+        };
+        let topbar_left_w = min_left_w + (272.0 - min_left_w) * p;
+        let active_tab_shadow = vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, if self.config.dark_mode { 0.30 } else { 0.07 }),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(3.0),
+            spread_radius: px(0.0),
+        }];
 
         div()
             .flex()
@@ -2298,15 +2361,15 @@ impl MiDWorkspace {
             .when(!cfg!(target_os = "windows"), |el| el.pr(px(10.0)))
             // Transparent over native macOS NSVisualEffectView(Sidebar) vibrancy!
             .child(
-                // Left zone (aligned cleanly over the sidebar when open): traffic lights + toggle + vault
+                // Left zone (smoothly animates width with sidebar): traffic lights + sidebar toggle
                 div()
                     .flex()
                     .items_center()
                     .flex_shrink_0()
-                    .when(self.sidebar_visible, |el| el.w(px(272.0)))
+                    .w(px(topbar_left_w))
                     .h_full()
                     .pl(left_pad)
-                    .pr(px(8.0))
+                    .pr(px(6.0))
                     .gap(px(6.0))
                     .child(
                         div()
@@ -2321,7 +2384,7 @@ impl MiDWorkspace {
                             .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar_visible = !this.sidebar_visible;
+                                this.toggle_sidebar(cx);
                                 cx.notify();
                             }))
                             .child(icon(
@@ -2336,45 +2399,13 @@ impl MiDWorkspace {
                     )
                     .child(
                         div()
-                            .id("open-vault-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .max_w(px(148.0))
-                            .px(px(8.5))
-                            .py(px(4.5))
-                            .rounded(px(7.0))
-                            .bg(t.bg_glass_control)
-                            .border_1()
-                            .border_color(t.border_glass)
-                            .hover(|s| s.bg(t.bg_hover))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_vault_dialog(cx);
-                            }))
-                            .child(icon(Icon::Vault, px(13.0), t.accent_primary))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .whitespace_nowrap()
-                                    .child(self.vault.name.clone()),
-                            )
-                            .child(icon(Icon::ChevronDown, px(11.5), t.text_muted)),
-                    )
-                    .child(
-                        div()
                             .flex_1()
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     ),
             )
             .child(
-                // Center Retty-style Top Tabs Strip (aligned directly above the lifted card!)
+                // Center Retty-style macOS Pill Tabs Strip (aligned smoothly above the lifted card!)
                 div()
                     .flex()
                     .items_center()
@@ -2383,17 +2414,22 @@ impl MiDWorkspace {
                     .h_full()
                     .pl(px(2.0))
                     .pr(px(8.0))
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .flex_1()
                             .min_w_0()
+                            .h(px(30.0))
                             .overflow_hidden()
                             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                                 let is_active =
                                     self.nav == ActiveNav::Notes && active_idx == Some(i);
+                                let prev_is_active = self.nav == ActiveNav::Notes
+                                    && i > 0
+                                    && active_idx == Some(i - 1);
+                                let show_left_sep = i > 0 && !is_active && !prev_is_active;
                                 let name = tab
                                     .rel_path
                                     .rsplit('/')
@@ -2401,74 +2437,123 @@ impl MiDWorkspace {
                                     .unwrap_or(&tab.rel_path)
                                     .to_string();
                                 let dirty = tab.buffer.dirty;
+                                let (tab_ic, tab_ic_col) = match tab.kind {
+                                    NoteKind::Todo => (Icon::Todos, t.success),
+                                    NoteKind::PlainText => (Icon::FileCode, t.tag_easy),
+                                    NoteKind::Markdown => (
+                                        Icon::FileText,
+                                        if is_active {
+                                            t.accent_primary
+                                        } else {
+                                            t.text_muted
+                                        },
+                                    ),
+                                };
+                                let shadow = active_tab_shadow.clone();
 
                                 div()
-                                    .id(SharedString::from(format!("tab-{}", i)))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .max_w(px(172.0))
-                                    .min_w(px(64.0))
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .when(is_active, |el| {
-                                        el.bg(t.bg_canvas)
-                                            .text_color(t.text_primary)
-                                            .border_1()
-                                            .border_color(t.card_border)
-                                            .font_weight(FontWeight::MEDIUM)
-                                    })
-                                    .when(!is_active, |el| {
-                                        el.text_color(t.text_secondary)
-                                            .hover(|s| {
-                                                s.bg(t.bg_glass_hover).text_color(t.text_primary)
-                                            })
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_tab(i);
-                                        cx.notify();
-                                    }))
-                                    .when(tab.kind == NoteKind::Todo, |el| {
-                                        el.child(icon(Icon::Todos, px(11.5), t.success))
-                                    })
-                                    .when(dirty && tab.kind != NoteKind::Todo, |el| {
+                                    .flex_1()
+                                    .min_w(px(86.0))
+                                    .max_w(px(210.0))
+                                    .h(px(28.0))
+                                    .when(show_left_sep, |el| {
                                         el.child(
                                             div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
+                                                .w(px(1.0))
+                                                .h(px(14.0))
                                                 .flex_shrink_0()
-                                                .rounded(px(99.0))
-                                                .bg(t.tag_important),
+                                                .mr(px(2.0))
+                                                .bg(t.border_glass),
                                         )
                                     })
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .whitespace_nowrap()
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("tab-close-{}", i)))
+                                            .id(SharedString::from(format!("tab-{}", i)))
                                             .flex()
                                             .items_center()
-                                            .justify_center()
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(4.0))
-                                            .hover(|s| s.bg(t.bg_hover))
+                                            .justify_between()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .gap(px(6.0))
+                                            .px(px(10.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .when(is_active, |el| {
+                                                el.bg(t.bg_canvas)
+                                                    .text_color(t.text_primary)
+                                                    .border_1()
+                                                    .border_color(t.card_border)
+                                                    .shadow(shadow)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                            })
+                                            .when(!is_active, |el| {
+                                                el.text_color(t.text_secondary).hover(|s| {
+                                                    s.bg(t.bg_glass_hover)
+                                                        .text_color(t.text_primary)
+                                                })
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.close_tab(i);
+                                                this.select_tab(i);
                                                 cx.notify();
                                             }))
-                                            .child(icon(Icon::Close, px(10.5), t.text_muted)),
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(icon(tab_ic, px(12.0), tab_ic_col))
+                                                    .when(dirty && tab.kind != NoteKind::Todo, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .w(px(5.5))
+                                                                .h(px(5.5))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(99.0))
+                                                                .bg(t.tag_important),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .whitespace_nowrap()
+                                                            .child(name),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "tab-close-{}",
+                                                        i
+                                                    )))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(4.5))
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.close_tab(i);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(icon(
+                                                        Icon::Close,
+                                                        px(10.0),
+                                                        t.text_muted,
+                                                    )),
+                                            ),
                                     )
                             })),
                     )
@@ -2478,10 +2563,10 @@ impl MiDWorkspace {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .w(px(28.0))
+                            .h(px(28.0))
                             .flex_shrink_0()
-                            .rounded(px(7.0))
+                            .rounded(px(8.0))
                             .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2493,14 +2578,14 @@ impl MiDWorkspace {
                     // Draggable empty space to the right of tabs
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(24.0))
+                            .w(px(24.0))
+                            .flex_shrink_0()
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     ),
             )
             .child(
-                // Right: Mode segmented control + Assets folder + Theme + Windows Controls
+                // Right: Mode segmented control (+ Windows Controls on Windows). Vault/Assets/Theme live in Settings!
                 div()
                     .flex()
                     .items_center()
@@ -2519,53 +2604,6 @@ impl MiDWorkspace {
                             .child(self.mode_pill("edit", self.tr("mode.edit"), EditorMode::Edit, cx))
                             .child(self.mode_pill("dual", self.tr("mode.dual"), EditorMode::Dual, cx))
                             .child(self.mode_pill("view", self.tr("mode.view"), EditorMode::View, cx)),
-                    )
-                    .child(
-                        div()
-                            .id("assets-folder-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(8.0))
-                            .py(px(4.5))
-                            .rounded(px(7.0))
-                            .bg(t.bg_glass_control)
-                            .border_1()
-                            .border_color(t.border_glass)
-                            .hover(|s| s.bg(t.bg_hover))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(t.text_secondary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pick_assets_folder_dialog(cx);
-                            }))
-                            .child(icon(Icon::Image, px(13.0), t.text_muted))
-                            .child(self.vault.assets_folder.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("theme-toggle-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(7.0))
-                            .hover(|s| s.bg(t.bg_glass_hover))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_theme();
-                                cx.notify();
-                            }))
-                            .child(icon(
-                                if self.config.dark_mode {
-                                    Icon::Sun
-                                } else {
-                                    Icon::Moon
-                                },
-                                px(15.0),
-                                t.text_secondary,
-                            )),
                     )
                     .when(cfg!(target_os = "windows"), |el| {
                         el.child(self.render_windows_controls(is_maximized))
@@ -2871,10 +2909,17 @@ impl MiDWorkspace {
                                     .border_color(t.border_subtle)
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.text_primary)
-                                            .child(self.tr("settings.vault_section")),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(icon(Icon::Vault, px(14.0), t.accent_primary))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child(self.tr("settings.vault_section")),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -2942,12 +2987,12 @@ impl MiDWorkspace {
                                             ),
                                     ),
                             )
-                            // Editor & Appearance
+                            // Editor & Appearance (Theme Light/Dark segmented switcher + Vim mode)
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(8.0))
+                                    .gap(px(10.0))
                                     .p(px(14.0))
                                     .rounded(px(10.0))
                                     .bg(t.bg_elevated)
@@ -2959,6 +3004,109 @@ impl MiDWorkspace {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.text_primary)
                                             .child(self.tr("settings.editor_section")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_secondary)
+                                                    .child(self.tr("settings.theme_label")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .p(px(2.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(t.bg_sidebar)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                                    .child(
+                                                        div()
+                                                            .id("settings-theme-light")
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .px(px(10.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .when(!self.config.dark_mode, |el| {
+                                                                el.bg(t.accent_soft)
+                                                                    .text_color(t.accent_primary)
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                            })
+                                                            .when(self.config.dark_mode, |el| {
+                                                                el.text_color(t.text_muted).hover(
+                                                                    |s| s.text_color(t.text_primary),
+                                                                )
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.set_dark_mode(false);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon(
+                                                                Icon::Sun,
+                                                                px(12.5),
+                                                                if !self.config.dark_mode {
+                                                                    t.accent_primary
+                                                                } else {
+                                                                    t.text_muted
+                                                                },
+                                                            ))
+                                                            .child(self.tr("settings.light")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("settings-theme-dark")
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .px(px(10.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .when(self.config.dark_mode, |el| {
+                                                                el.bg(t.accent_soft)
+                                                                    .text_color(t.accent_primary)
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                            })
+                                                            .when(!self.config.dark_mode, |el| {
+                                                                el.text_color(t.text_muted).hover(
+                                                                    |s| s.text_color(t.text_primary),
+                                                                )
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.set_dark_mode(true);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon(
+                                                                Icon::Moon,
+                                                                px(12.5),
+                                                                if self.config.dark_mode {
+                                                                    t.accent_primary
+                                                                } else {
+                                                                    t.text_muted
+                                                                },
+                                                            ))
+                                                            .child(self.tr("settings.dark")),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -2993,29 +3141,6 @@ impl MiDWorkspace {
                                                         self.tr("settings.vim_on")
                                                     } else {
                                                         self.tr("settings.vim_off")
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("settings-theme-toggle")
-                                                    .px(px(12.0))
-                                                    .py(px(6.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(t.bg_sidebar)
-                                                    .border_1()
-                                                    .border_color(t.border_subtle)
-                                                    .hover(|s| s.bg(t.bg_hover))
-                                                    .text_color(t.text_primary)
-                                                    .text_xs()
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.toggle_theme();
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if self.config.dark_mode {
-                                                        self.tr("settings.theme_dark")
-                                                    } else {
-                                                        self.tr("settings.theme_light")
                                                     }),
                                             ),
                                     ),
@@ -3489,7 +3614,6 @@ impl Render for MiDWorkspace {
             crate::macos_vibrancy::update_vibrancy_appearance(window, self.config.dark_mode);
         }
         let t = self.theme;
-        let show_sidebar = self.sidebar_visible;
         let focus_for_ime = self.focus_handle.clone();
         let entity_for_ime = cx.entity().clone();
 
@@ -3603,7 +3727,7 @@ impl Render for MiDWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleSidebar, _, cx| {
-                this.sidebar_visible = !this.sidebar_visible;
+                this.toggle_sidebar(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::ModeEdit, _, cx| {
@@ -3699,13 +3823,34 @@ impl Render for MiDWorkspace {
                 }),
             )
             .child(self.render_topbar(window, cx))
-            .child(
+            .child({
+                let p = self.sidebar_anim_progress.clamp(0.0, 1.0);
+                let sidebar_w = 272.0 * p;
+                let slide_x = -272.0 * (1.0 - p) * 0.35;
+                let card_pl = 10.0 - 8.0 * p;
+
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(show_sidebar, |el| el.child(self.render_sidebar(cx)))
+                    .when(sidebar_w > 0.5, |el| {
+                        el.child(
+                            div()
+                                .w(px(sidebar_w))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .opacity(p)
+                                .child(
+                                    div()
+                                        .w(px(272.0))
+                                        .h_full()
+                                        .ml(px(slide_x))
+                                        .child(self.render_sidebar(cx)),
+                                ),
+                        )
+                    })
                     .child(
                         // Retty-style lifted floating content card over frosted macOS vibrancy
                         div()
@@ -3717,7 +3862,7 @@ impl Render for MiDWorkspace {
                             .pt(px(2.0))
                             .pr(px(10.0))
                             .pb(px(10.0))
-                            .pl(if show_sidebar { px(2.0) } else { px(10.0) })
+                            .pl(px(card_pl))
                             .child(
                                 div()
                                     .flex()
@@ -3751,8 +3896,8 @@ impl Render for MiDWorkspace {
                                     })
                                     .child(self.render_statusbar(cx)),
                             ),
-                    ),
-            )
+                    )
+            })
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
             })
