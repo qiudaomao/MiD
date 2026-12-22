@@ -22,8 +22,11 @@ fn main() {
     Application::new()
         .with_assets(icons::IconAssets)
         .run(|cx: &mut App| {
-            // Register standard macOS menus & keybindings (localized from saved language)
-            let initial_lang = config::AppConfig::load().language;
+            // Apply MiD's custom Dock / App Switcher icon on macOS
+            macos_vibrancy::install_app_icon();
+
+            // Register standard macOS menus & keybindings (auto-synced to system or saved preference)
+            let initial_lang = config::AppConfig::load().language_pref.resolve();
             cx.bind_keys(actions::build_keybindings());
             cx.set_menus(actions::build_app_menus(initial_lang));
 

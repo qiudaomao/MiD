@@ -1,10 +1,35 @@
 use gpui::Window;
 
+/// Set the macOS Dock & App Switcher icon directly from our embedded 1024×1024 PNG asset.
+#[cfg(target_os = "macos")]
+pub fn install_app_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    static ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(ICON_PNG);
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe {
+            app.setApplicationIconImage(Some(&image));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_app_icon() {}
+
 /// Install a genuine, unmodified macOS `NSVisualEffectView` (`NSVisualEffectMaterial::Sidebar`,
 /// `BehindWindow` blending) PLUS a native AppKit tint layer right above it (and below GPUI's
 /// pure-clear Metal view) to increase frosted opacity cleanly with zero Metal alpha-halo!
+/// Pass `override_dark = None` when following system appearance so macOS delivers live Light/Dark updates.
 #[cfg(target_os = "macos")]
-pub fn install_vibrancy(window: &Window, dark_mode: bool) {
+pub fn install_vibrancy(window: &Window, dark_mode: bool, override_dark: Option<bool>) {
     use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
@@ -32,13 +57,20 @@ pub fn install_vibrancy(window: &Window, dark_mode: bool) {
             return;
         };
 
-        let appearance_name = if dark_mode {
-            NSAppearanceNameDarkAqua
-        } else {
-            NSAppearanceNameAqua
-        };
-        if let Some(appearance) = NSAppearance::appearanceNamed(appearance_name) {
-            ns_window.setAppearance(Some(&appearance));
+        match override_dark {
+            Some(dark) => {
+                let appearance_name = if dark {
+                    NSAppearanceNameDarkAqua
+                } else {
+                    NSAppearanceNameAqua
+                };
+                if let Some(appearance) = NSAppearance::appearanceNamed(appearance_name) {
+                    ns_window.setAppearance(Some(&appearance));
+                }
+            }
+            None => {
+                ns_window.setAppearance(None);
+            }
         }
 
         let bounds = content_view.bounds();
@@ -84,9 +116,9 @@ unsafe fn apply_tint_color(view: &objc2_app_kit::NSView, dark_mode: bool) {
     }
 }
 
-/// Update the macOS window's `NSAppearance` and vibrancy tint layer when toggling Light/Dark mode.
+/// Update the macOS window's `NSAppearance` and vibrancy tint layer when switching ThemePref or OS Light/Dark.
 #[cfg(target_os = "macos")]
-pub fn update_vibrancy_appearance(window: &Window, dark_mode: bool) {
+pub fn update_vibrancy_appearance(window: &Window, dark_mode: bool, override_dark: Option<bool>) {
     use objc2::ClassType;
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
@@ -107,13 +139,20 @@ pub fn update_vibrancy_appearance(window: &Window, dark_mode: bool) {
         let Some(ns_window) = metal_view.window() else {
             return;
         };
-        let appearance_name = if dark_mode {
-            NSAppearanceNameDarkAqua
-        } else {
-            NSAppearanceNameAqua
-        };
-        if let Some(appearance) = NSAppearance::appearanceNamed(appearance_name) {
-            ns_window.setAppearance(Some(&appearance));
+        match override_dark {
+            Some(dark) => {
+                let appearance_name = if dark {
+                    NSAppearanceNameDarkAqua
+                } else {
+                    NSAppearanceNameAqua
+                };
+                if let Some(appearance) = NSAppearance::appearanceNamed(appearance_name) {
+                    ns_window.setAppearance(Some(&appearance));
+                }
+            }
+            None => {
+                ns_window.setAppearance(None);
+            }
         }
 
         if let Some(content_view) = ns_window.contentView() {
@@ -129,7 +168,12 @@ pub fn update_vibrancy_appearance(window: &Window, dark_mode: bool) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn install_vibrancy(_window: &Window, _dark_mode: bool) {}
+pub fn install_vibrancy(_window: &Window, _dark_mode: bool, _override_dark: Option<bool>) {}
 
 #[cfg(not(target_os = "macos"))]
-pub fn update_vibrancy_appearance(_window: &Window, _dark_mode: bool) {}
+pub fn update_vibrancy_appearance(
+    _window: &Window,
+    _dark_mode: bool,
+    _override_dark: Option<bool>,
+) {
+}

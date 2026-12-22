@@ -6,7 +6,7 @@ pub mod todo_view;
 
 use crate::actions;
 use crate::config::AppConfig;
-use crate::i18n::Language;
+use crate::i18n::{Language, LanguagePref};
 use crate::icons::{Icon, icon};
 use crate::macos_menu::{NativeMenuEntry, reveal_in_file_manager, show_native_context_menu};
 use crate::parser::{
@@ -18,7 +18,7 @@ use crate::search::{
     build_search_snapshot, fuzzy_score_lower, global_search_snapshot, query_palette,
 };
 use crate::text_input::TextInputState;
-use crate::theme::{Theme, ThemeMode};
+use crate::theme::{Theme, ThemeMode, ThemePref};
 use crate::todo::{
     DEFAULT_TODO_FILENAME, TimelineZoom, TodoColor, TodoItem, TodoSort, TodoStore,
     parse_start_time_input,
@@ -531,19 +531,42 @@ pub struct MiDWorkspace {
     pub toast: Option<String>,
     pub toast_gen: u64,
     pub applied_dark_mode: bool,
+    pub applied_theme_pref: ThemePref,
 }
 
 impl MiDWorkspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut config = AppConfig::load();
-        let theme_mode = if config.dark_mode {
+        let system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let effective_dark = config.theme_pref.resolve_dark(system_dark);
+        config.dark_mode = effective_dark;
+        let theme_mode = if effective_dark {
             ThemeMode::Dark
         } else {
             ThemeMode::Light
         };
 
         // Install native macOS NSVisualEffectView(Sidebar) vibrancy behind GPUI's Metal view
-        crate::macos_vibrancy::install_vibrancy(window, config.dark_mode);
+        let override_dark = match config.theme_pref {
+            ThemePref::System => None,
+            ThemePref::Light => Some(false),
+            ThemePref::Dark => Some(true),
+        };
+        crate::macos_vibrancy::install_vibrancy(window, effective_dark, override_dark);
+
+        // Live-sync theme & vibrancy whenever macOS/Windows system appearance switches Light <-> Dark!
+        let weak = cx.entity().downgrade();
+        window
+            .observe_window_appearance(move |window, cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    ws.sync_theme_with_system(window);
+                    cx.notify();
+                });
+            })
+            .detach();
 
         let vault_path = config
             .last_vault
@@ -554,6 +577,7 @@ impl MiDWorkspace {
         config.set_last_vault(vault_path.clone());
         let assets_folder = config.assets_folder_for(&vault_path);
 
+        let initial_theme_pref = config.theme_pref;
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
@@ -622,14 +646,19 @@ impl MiDWorkspace {
             toast: Some("Loading vault in background...".to_string()),
             toast_gen: 0,
             applied_dark_mode: theme_mode == ThemeMode::Dark,
+            applied_theme_pref: initial_theme_pref,
         };
 
         ws.start_vault_load(vault_path, cx);
         ws
     }
 
+    pub fn effective_language(&self) -> Language {
+        self.config.language_pref.resolve()
+    }
+
     pub fn tr(&self, key: &str) -> &'static str {
-        self.config.language.tr(key)
+        self.effective_language().tr(key)
     }
 
     pub fn sort_label(&self, order: FileSortOrder) -> &'static str {
@@ -942,26 +971,58 @@ impl MiDWorkspace {
         }
     }
 
-    pub fn set_language(&mut self, lang: Language, cx: &mut Context<Self>) {
-        if self.config.language == lang {
+    pub fn set_language_pref(&mut self, pref: LanguagePref, cx: &mut Context<Self>) {
+        if self.config.language_pref == pref {
             return;
         }
-        self.config.language = lang;
+        self.config.language_pref = pref;
         self.config.save();
-        cx.set_menus(actions::build_app_menus(lang));
+        let resolved = pref.resolve();
+        cx.set_menus(actions::build_app_menus(resolved));
         if self.palette_open {
             self.refresh_palette_results();
         }
-        let msg = match lang {
-            Language::En => "Language switched to English",
-            Language::Zh => "语言已切换为简体中文",
+        let msg = match (pref, resolved) {
+            (LanguagePref::System, Language::Zh) => "语言：跟随系统（简体中文）",
+            (LanguagePref::System, Language::En) => "Language: System (English)",
+            (_, Language::En) => "Language switched to English",
+            (_, Language::Zh) => "语言已切换为简体中文",
         };
         self.notify_toast(msg, cx);
     }
 
     pub fn toggle_language(&mut self, cx: &mut Context<Self>) {
-        let next = self.config.language.toggle();
-        self.set_language(next, cx);
+        let next = match self.effective_language() {
+            Language::En => LanguagePref::Zh,
+            Language::Zh => LanguagePref::En,
+        };
+        self.set_language_pref(next, cx);
+    }
+
+    pub fn set_theme_pref(&mut self, pref: ThemePref, window: &Window) {
+        self.config.theme_pref = pref;
+        self.sync_theme_with_system(window);
+        self.config.save();
+    }
+
+    pub fn sync_theme_with_system(&mut self, window: &Window) {
+        let system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let dark = self.config.theme_pref.resolve_dark(system_dark);
+        let override_dark = match self.config.theme_pref {
+            ThemePref::System => None,
+            ThemePref::Light => Some(false),
+            ThemePref::Dark => Some(true),
+        };
+        self.config.dark_mode = dark;
+        self.theme = if dark { Theme::dark() } else { Theme::light() };
+        if self.applied_dark_mode != dark || self.applied_theme_pref != self.config.theme_pref {
+            self.applied_dark_mode = dark;
+            self.applied_theme_pref = self.config.theme_pref;
+            crate::macos_vibrancy::update_vibrancy_appearance(window, dark, override_dark);
+        }
     }
 
     pub fn toggle_settings(&mut self) {
@@ -1047,7 +1108,7 @@ impl MiDWorkspace {
         self.vault.resort(order);
         self.rebuild_sidebar_rows();
         let lbl = self.sort_label(order);
-        let msg = match self.config.language {
+        let msg = match self.effective_language() {
             Language::En => format!("Sorted by {}", lbl),
             Language::Zh => format!("排序方式：{}", lbl),
         };
@@ -1098,7 +1159,7 @@ impl MiDWorkspace {
             &self.vault,
             &self.todos,
             &self.palette_query.text,
-            self.config.language,
+            self.effective_language(),
         );
         if self.palette_results.is_empty() {
             self.palette_selected = 0;
@@ -1446,9 +1507,11 @@ impl MiDWorkspace {
     }
 
     pub fn set_dark_mode(&mut self, dark: bool) {
-        if self.config.dark_mode == dark {
-            return;
-        }
+        self.config.theme_pref = if dark {
+            ThemePref::Dark
+        } else {
+            ThemePref::Light
+        };
         self.config.dark_mode = dark;
         self.config.save();
         self.theme = if dark { Theme::dark() } else { Theme::light() };
@@ -2045,7 +2108,7 @@ impl MiDWorkspace {
                 if self.palette_open {
                     self.refresh_palette_results();
                 }
-                let msg = match self.config.language {
+                let msg = match self.effective_language() {
                     Language::En => format!("Deleted {}", rel_path),
                     Language::Zh => format!("已删除 {}", rel_path),
                 };
@@ -2109,7 +2172,7 @@ impl MiDWorkspace {
                 if self.palette_open {
                     self.refresh_palette_results();
                 }
-                let msg = match self.config.language {
+                let msg = match self.effective_language() {
                     Language::En => format!("Deleted folder {}", folder_rel),
                     Language::Zh => format!("已删除文件夹 {}", folder_rel),
                 };
@@ -3131,7 +3194,7 @@ impl MiDWorkspace {
                     ),
             )
             .child(
-                // Center Retty-style Big Pill Tab Track + Distinct Focused Pill Tab
+                // Center Retty-style Big Pill Tab Track (shrink-wrapped cleanly to exact combined tab width!)
                 div()
                     .flex()
                     .items_center()
@@ -3143,12 +3206,12 @@ impl MiDWorkspace {
                     .gap(px(6.0))
                     .when(!self.tabs.is_empty(), |el| {
                         el.child(
-                            // Big outer capsule pill container holding all open tabs
+                            // Big outer capsule pill container matching the exact width of all open tabs
                             div()
                                 .flex()
                                 .items_center()
-                                .flex_1()
                                 .min_w_0()
+                                .max_w_full()
                                 .h(px(32.0))
                                 .p(px(2.5))
                                 .rounded_full()
@@ -3187,9 +3250,8 @@ impl MiDWorkspace {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .flex_1()
-                                        .min_w(px(88.0))
-                                        .max_w(px(210.0))
+                                        .min_w(px(84.0))
+                                        .max_w(px(196.0))
                                         .h_full()
                                         .when(show_sep, |d| {
                                             d.child(
@@ -3294,34 +3356,11 @@ impl MiDWorkspace {
                                 })),
                         )
                     })
+                    // Draggable empty space filling remaining titlebar width to the right of the tab pill
                     .child(
                         div()
-                            .id("topbar-new-tab-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(t.tab_track_bg)
-                            .border_1()
-                            .border_color(t.border_glass)
-                            .hover(|s| s.bg(t.bg_glass_hover))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                    this.show_add_menu(event.position, window, cx);
-                                }),
-                            )
-                            .child(icon(Icon::Plus, px(13.5), t.text_secondary)),
-                    )
-                    // Draggable empty space to the right of tabs
-                    .child(
-                        div()
-                            .w(px(20.0))
-                            .flex_shrink_0()
+                            .flex_1()
+                            .min_w(px(20.0))
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     ),
@@ -3499,7 +3538,9 @@ impl MiDWorkspace {
     fn render_settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let recent = self.config.recent_vaults.clone();
-        let lang = self.config.language;
+        let lang = self.effective_language();
+        let lang_pref = self.config.language_pref;
+        let theme_pref = self.config.theme_pref;
         let mod_key = if cfg!(target_os = "macos") {
             "Cmd"
         } else {
@@ -3659,38 +3700,42 @@ impl MiDWorkspace {
                                             .border_1()
                                             .border_color(t.border_subtle)
                                             .children(
-                                                [Language::En, Language::Zh].into_iter().map(
-                                                    |choice| {
-                                                        let active = lang == choice;
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "lang-{:?}",
-                                                                choice
-                                                            )))
-                                                            .px(px(11.0))
-                                                            .py(px(4.0))
-                                                            .rounded(px(5.0))
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .when(active, |el| {
-                                                                el.bg(t.accent_soft)
-                                                                    .text_color(t.accent_primary)
-                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                [
+                                                    (LanguagePref::System, self.tr("settings.system")),
+                                                    (LanguagePref::En, "English"),
+                                                    (LanguagePref::Zh, "简体中文"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(choice, lbl)| {
+                                                    let active = lang_pref == choice;
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "lang-{:?}",
+                                                            choice
+                                                        )))
+                                                        .px(px(10.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .when(active, |el| {
+                                                            el.bg(t.accent_soft)
+                                                                .text_color(t.accent_primary)
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                        })
+                                                        .when(!active, |el| {
+                                                            el.text_color(t.text_muted).hover(|s| {
+                                                                s.text_color(t.text_primary)
                                                             })
-                                                            .when(!active, |el| {
-                                                                el.text_color(t.text_muted).hover(
-                                                                    |s| s.text_color(t.text_primary),
-                                                                )
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.set_language(choice, cx);
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(choice.display_name())
-                                                    },
-                                                ),
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_language_pref(choice, cx);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(lbl)
+                                                }),
                                             ),
                                     ),
                             )
@@ -3826,6 +3871,40 @@ impl MiDWorkspace {
                                                     .border_color(t.border_subtle)
                                                     .child(
                                                         div()
+                                                            .id("settings-theme-system")
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .px(px(10.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .when(theme_pref == ThemePref::System, |el| {
+                                                                el.bg(t.accent_soft)
+                                                                    .text_color(t.accent_primary)
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                            })
+                                                            .when(theme_pref != ThemePref::System, |el| {
+                                                                el.text_color(t.text_muted).hover(
+                                                                    |s| s.text_color(t.text_primary),
+                                                                )
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.set_theme_pref(
+                                                                        ThemePref::System,
+                                                                        window,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(self.tr("settings.system")),
+                                                    )
+                                                    .child(
+                                                        div()
                                                             .id("settings-theme-light")
                                                             .flex()
                                                             .items_center()
@@ -3835,28 +3914,31 @@ impl MiDWorkspace {
                                                             .rounded(px(5.0))
                                                             .cursor_pointer()
                                                             .text_xs()
-                                                            .when(!self.config.dark_mode, |el| {
+                                                            .when(theme_pref == ThemePref::Light, |el| {
                                                                 el.bg(t.accent_soft)
                                                                     .text_color(t.accent_primary)
                                                                     .font_weight(
                                                                         FontWeight::SEMIBOLD,
                                                                     )
                                                             })
-                                                            .when(self.config.dark_mode, |el| {
+                                                            .when(theme_pref != ThemePref::Light, |el| {
                                                                 el.text_color(t.text_muted).hover(
                                                                     |s| s.text_color(t.text_primary),
                                                                 )
                                                             })
                                                             .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.set_dark_mode(false);
+                                                                |this, _, window, cx| {
+                                                                    this.set_theme_pref(
+                                                                        ThemePref::Light,
+                                                                        window,
+                                                                    );
                                                                     cx.notify();
                                                                 },
                                                             ))
                                                             .child(icon(
                                                                 Icon::Sun,
                                                                 px(12.5),
-                                                                if !self.config.dark_mode {
+                                                                if theme_pref == ThemePref::Light {
                                                                     t.accent_primary
                                                                 } else {
                                                                     t.text_muted
@@ -3875,28 +3957,31 @@ impl MiDWorkspace {
                                                             .rounded(px(5.0))
                                                             .cursor_pointer()
                                                             .text_xs()
-                                                            .when(self.config.dark_mode, |el| {
+                                                            .when(theme_pref == ThemePref::Dark, |el| {
                                                                 el.bg(t.accent_soft)
                                                                     .text_color(t.accent_primary)
                                                                     .font_weight(
                                                                         FontWeight::SEMIBOLD,
                                                                     )
                                                             })
-                                                            .when(!self.config.dark_mode, |el| {
+                                                            .when(theme_pref != ThemePref::Dark, |el| {
                                                                 el.text_color(t.text_muted).hover(
                                                                     |s| s.text_color(t.text_primary),
                                                                 )
                                                             })
                                                             .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.set_dark_mode(true);
+                                                                |this, _, window, cx| {
+                                                                    this.set_theme_pref(
+                                                                        ThemePref::Dark,
+                                                                        window,
+                                                                    );
                                                                     cx.notify();
                                                                 },
                                                             ))
                                                             .child(icon(
                                                                 Icon::Moon,
                                                                 px(12.5),
-                                                                if self.config.dark_mode {
+                                                                if theme_pref == ThemePref::Dark {
                                                                     t.accent_primary
                                                                 } else {
                                                                     t.text_muted
@@ -4424,10 +4509,7 @@ pub fn track_ime_bounds(anchor: Rc<RefCell<Bounds<Pixels>>>) -> impl IntoElement
 
 impl Render for MiDWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.applied_dark_mode != self.config.dark_mode {
-            self.applied_dark_mode = self.config.dark_mode;
-            crate::macos_vibrancy::update_vibrancy_appearance(window, self.config.dark_mode);
-        }
+        self.sync_theme_with_system(window);
         let t = self.theme;
         let focus_for_ime = self.focus_handle.clone();
         let entity_for_ime = cx.entity().clone();

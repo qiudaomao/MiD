@@ -1,6 +1,72 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LanguagePref {
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "zh")]
+    Zh,
+}
+
+impl LanguagePref {
+    pub fn resolve(self) -> Language {
+        match self {
+            Self::System => detect_system_language(),
+            Self::En => Language::En,
+            Self::Zh => Language::Zh,
+        }
+    }
+}
+
+/// Detect the operating system's preferred UI language (macOS `NSLocale`, Windows UI lang, or `LANG`/`LC_ALL`).
+pub fn detect_system_language() -> Language {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::NSLocale;
+        let langs = NSLocale::preferredLanguages();
+        if !langs.is_empty() {
+            let first = langs.objectAtIndex(0).to_string().to_ascii_lowercase();
+            if first.starts_with("zh") {
+                return Language::Zh;
+            }
+            return Language::En;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // Primary language ID 0x04 is LANG_CHINESE (Simplified & Traditional)
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        if (lang_id & 0x03ff) == 0x04 {
+            return Language::Zh;
+        }
+        return Language::En;
+    }
+
+    #[allow(unreachable_code)]
+    {
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
+            if let Ok(val) = std::env::var(var) {
+                let lower = val.to_ascii_lowercase();
+                if lower.starts_with("zh") {
+                    return Language::Zh;
+                }
+                if !lower.is_empty() && lower != "c" && lower != "posix" {
+                    return Language::En;
+                }
+            }
+        }
+        Language::En
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Language {
     #[default]
     #[serde(rename = "en")]
@@ -10,20 +76,6 @@ pub enum Language {
 }
 
 impl Language {
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::En => "English",
-            Self::Zh => "简体中文",
-        }
-    }
-
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::En => Self::Zh,
-            Self::Zh => Self::En,
-        }
-    }
-
     pub fn tr(self, key: &str) -> &'static str {
         match self {
             Self::En => tr_en(key),
@@ -137,6 +189,7 @@ fn tr_en(key: &str) -> &'static str {
         "settings.vim_on" => "✓ Vim Keybindings: ON",
         "settings.vim_off" => "○ Vim Keybindings: OFF",
         "settings.theme_label" => "Appearance",
+        "settings.system" => "System",
         "settings.light" => "Light",
         "settings.dark" => "Dark",
         "settings.theme_dark" => "Theme: Dark (Switch to Light)",
@@ -331,6 +384,7 @@ fn tr_zh(key: &str) -> &'static str {
         "settings.vim_on" => "✓ Vim 快捷键：已开启",
         "settings.vim_off" => "○ Vim 快捷键：已关闭",
         "settings.theme_label" => "外观主题",
+        "settings.system" => "跟随系统",
         "settings.light" => "浅色",
         "settings.dark" => "深色",
         "settings.theme_dark" => "主题：深色（点击切换浅色）",

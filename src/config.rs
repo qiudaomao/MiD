@@ -1,4 +1,5 @@
-use crate::i18n::Language;
+use crate::i18n::LanguagePref;
+use crate::theme::ThemePref;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -11,12 +12,14 @@ pub struct AppConfig {
     pub recent_vaults: Vec<PathBuf>,
     #[serde(default)]
     pub assets_folders: HashMap<String, String>,
+    #[serde(default)]
+    pub theme_pref: ThemePref,
     #[serde(default = "default_true")]
     pub dark_mode: bool,
     #[serde(default = "default_true")]
     pub vim_enabled: bool,
     #[serde(default)]
-    pub language: Language,
+    pub language_pref: LanguagePref,
 }
 
 fn default_true() -> bool {
@@ -29,9 +32,10 @@ impl Default for AppConfig {
             last_vault: None,
             recent_vaults: Vec::new(),
             assets_folders: HashMap::new(),
+            theme_pref: ThemePref::System,
             dark_mode: true,
             vim_enabled: true,
-            language: Language::En,
+            language_pref: LanguagePref::System,
         }
     }
 }

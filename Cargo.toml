@@ -22,7 +22,7 @@ regex = "1"
 raw-window-handle = "0.6"
 objc2 = "0.6"
 objc2-foundation = "0.3"
-objc2-app-kit = { version = "0.3", features = ["NSVisualEffectView", "NSAppearance", "NSView", "NSWindow", "NSGraphics", "NSMenu", "NSMenuItem", "NSColor", "NSControl"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSVisualEffectView", "NSAppearance", "NSView", "NSWindow", "NSGraphics", "NSMenu", "NSMenuItem", "NSColor", "NSControl"] }
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
 [profile.release]
