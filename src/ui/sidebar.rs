@@ -1,3 +1,4 @@
+use crate::config::SyncMode;
 use crate::icons::{Icon, icon};
 use crate::ui::{InputFocus, MiDWorkspace, SidebarRow, SidebarTab, track_ime_bounds};
 use crate::vault::NoteKind;
@@ -198,7 +199,7 @@ impl MiDWorkspace {
                         }
                     }),
             )
-            // 5. Bottom footer: Note count on left + Settings popup toggle on bottom-right!
+            // 5. Bottom footer: Note count on left + Sync Now (when connected) & Settings toggle on bottom-right!
             .child(
                 div()
                     .flex()
@@ -220,35 +221,73 @@ impl MiDWorkspace {
                     )
                     .child(
                         div()
-                            .id("sidebar-settings-btn")
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .when(self.settings_open, |el| {
-                                el.bg(t.bg_glass_selected)
-                                    .border_1()
-                                    .border_color(t.border_glass)
+                            .gap(px(3.0))
+                            .when(self.config.sync.mode != SyncMode::Off, |el| {
+                                el.child(
+                                    div()
+                                        .id("sidebar-sync-now-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .when(self.sync_in_progress, |d| {
+                                            d.bg(t.accent_soft)
+                                        })
+                                        .when(!self.sync_in_progress, |d| {
+                                            d.hover(|s| s.bg(t.bg_glass_hover))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_sync(cx);
+                                            cx.notify();
+                                        }))
+                                        .child(icon(
+                                            Icon::Refresh,
+                                            px(14.5),
+                                            if self.sync_in_progress {
+                                                t.accent_primary
+                                            } else {
+                                                t.text_secondary
+                                            },
+                                        )),
+                                )
                             })
-                            .when(!self.settings_open, |el| {
-                                el.hover(|s| s.bg(t.bg_glass_hover))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_settings();
-                                cx.notify();
-                            }))
-                            .child(icon(
-                                Icon::Settings,
-                                px(15.0),
-                                if self.settings_open {
-                                    t.accent_primary
-                                } else {
-                                    t.text_secondary
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .id("sidebar-settings-btn")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .when(self.settings_open, |el| {
+                                        el.bg(t.bg_glass_selected)
+                                            .border_1()
+                                            .border_color(t.border_glass)
+                                    })
+                                    .when(!self.settings_open, |el| {
+                                        el.hover(|s| s.bg(t.bg_glass_hover))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        Icon::Settings,
+                                        px(15.0),
+                                        if self.settings_open {
+                                            t.accent_primary
+                                        } else {
+                                            t.text_secondary
+                                        },
+                                    )),
+                            ),
                     ),
             )
     }
@@ -461,9 +500,11 @@ impl MiDWorkspace {
                                 !this.rename_is_folder && rename_rel == Some(rel_path.as_str());
                             let is_active = active_rel == Some(rel_path.as_str());
                             let is_bookmarked = this.vault.bookmarks.contains(rel_path);
+                            let is_pinned = this.vault.pins.contains(rel_path);
                             let rel_open = rel_path.clone();
                             let rel_ctx = rel_path.clone();
                             let rel_star = rel_path.clone();
+                            let rel_pin = rel_path.clone();
                             let fname = file_name.clone();
                             let pad_left = px(8.0 + *depth as f32 * 13.0);
                             let (file_ic, icon_color) = match kind {
@@ -579,40 +620,72 @@ impl MiDWorkspace {
                                     )
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!("star-{}", idx)))
                                             .flex()
                                             .items_center()
-                                            .justify_center()
-                                            .w(px(20.0))
-                                            .h(px(20.0))
-                                            .rounded(px(4.0))
-                                            .hover(|s| s.bg(t.bg_glass_hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let added = this.vault.toggle_bookmark(&rel_star);
-                                                this.notify_toast(
-                                                    if added {
-                                                        format!("Bookmarked {}", rel_star)
-                                                    } else {
-                                                        format!("Unbookmarked {}", rel_star)
-                                                    },
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            }))
-                                            .child(icon(
-                                                if is_bookmarked {
-                                                    Icon::StarFilled
-                                                } else {
-                                                    Icon::Star
-                                                },
-                                                px(11.5),
-                                                if is_bookmarked {
-                                                    t.tag_important
-                                                } else {
-                                                    t.border_strong
-                                                },
-                                            )),
+                                            .gap(px(1.0))
+                                            .when(is_pinned, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("pin-{}", idx)))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .w(px(18.0))
+                                                        .h(px(20.0))
+                                                        .rounded(px(4.0))
+                                                        .hover(|s| s.bg(t.bg_glass_hover))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_pin_note(&rel_pin, cx);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(icon(
+                                                            Icon::Pin,
+                                                            px(11.0),
+                                                            t.accent_primary,
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("star-{}", idx)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(t.bg_glass_hover))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let added =
+                                                            this.vault.toggle_bookmark(&rel_star);
+                                                        this.notify_toast(
+                                                            if added {
+                                                                format!("Bookmarked {}", rel_star)
+                                                            } else {
+                                                                format!("Unbookmarked {}", rel_star)
+                                                            },
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon(
+                                                        if is_bookmarked {
+                                                            Icon::StarFilled
+                                                        } else {
+                                                            Icon::Star
+                                                        },
+                                                        px(11.5),
+                                                        if is_bookmarked {
+                                                            t.tag_important
+                                                        } else {
+                                                            t.border_strong
+                                                        },
+                                                    )),
+                                            ),
                                     )
                                     .into_any_element()
                             }

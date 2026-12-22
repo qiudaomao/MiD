@@ -28,7 +28,9 @@ actions!(
         SelectAll,
         OpenGlobalSearch,
         ToggleSidebar,
+        ToggleAiSidebar,
         ModeEdit,
+        ModeMerged,
         ModeDual,
         ModeView,
         CycleEditorMode,
@@ -71,6 +73,7 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-shift-f", OpenGlobalSearch, None),
         // View
         KeyBinding::new("secondary-b", ToggleSidebar, None),
+        KeyBinding::new("secondary-shift-l", ToggleAiSidebar, None),
         KeyBinding::new("secondary-e", CycleEditorMode, None),
         KeyBinding::new("secondary-d", ToggleBookmark, None),
         KeyBinding::new("secondary-t", OpenTodos, None),
@@ -103,6 +106,7 @@ pub fn build_app_menus(lang: Language) -> Vec<Menu> {
             name: lang.tr("menu.file").into(),
             items: vec![
                 MenuItem::action(lang.tr("menu.new_note"), NewMarkdownNote),
+                MenuItem::action(lang.tr("ctx.new_txt_note"), NewPlainTextNote),
                 MenuItem::separator(),
                 MenuItem::action(lang.tr("menu.open_vault"), OpenVault),
                 MenuItem::action(lang.tr("menu.pick_assets"), PickAssetsFolder),
@@ -134,8 +138,10 @@ pub fn build_app_menus(lang: Language) -> Vec<Menu> {
             name: lang.tr("menu.view").into(),
             items: vec![
                 MenuItem::action(lang.tr("menu.toggle_sidebar"), ToggleSidebar),
+                MenuItem::action(lang.tr("menu.toggle_ai"), ToggleAiSidebar),
                 MenuItem::separator(),
                 MenuItem::action(lang.tr("menu.mode_edit"), ModeEdit),
+                MenuItem::action(lang.tr("menu.mode_merged"), ModeMerged),
                 MenuItem::action(lang.tr("menu.mode_dual"), ModeDual),
                 MenuItem::action(lang.tr("menu.mode_view"), ModeView),
                 MenuItem::action(lang.tr("menu.cycle_mode"), CycleEditorMode),

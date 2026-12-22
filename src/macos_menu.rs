@@ -83,11 +83,36 @@ pub fn reveal_in_file_manager(path: &Path) {
     }
 }
 
-/// Show a genuine native macOS `NSMenu` context popup at the given GPUI window position.
+/// Extract the raw `NSView*` address from a GPUI `Window` so a native `NSMenu` can be
+/// displayed asynchronously *outside* any active GPUI `AppCell` / entity borrow.
+///
+/// Why this matters: `-[NSMenu popUpMenuPositioningItem:atLocation:inView:]` spins a nested
+/// AppKit run loop (`NSMenuTrackingSession`). While that run loop is running, macOS drains
+/// `dispatch_main_queue`, allowing GPUI background timers (like toast dismissals or auto-save)
+/// to wake up and borrow `MiDWorkspace`. If `popUpMenuPositioningItem` was called synchronously
+/// inside a `cx.listener`, that re-entrant borrow panics with `RefCell already borrowed` (SIGABRT).
+#[cfg(target_os = "macos")]
+pub fn extract_ns_view_addr(window: &Window) -> Option<usize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::AppKit(appkit) => Some(appkit.ns_view.as_ptr() as usize),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn extract_ns_view_addr(_window: &Window) -> Option<usize> {
+    None
+}
+
+/// Show a genuine native macOS `NSMenu` context popup at the given GPUI window position,
+/// **must be called outside any GPUI `update` / `cx.listener` borrow** (e.g., from an async
+/// `cx.spawn` task right before `cx.update_window(...)`).
 /// Returns the selected `id` if the user clicked an item, or `None` if dismissed.
 #[cfg(target_os = "macos")]
-pub fn show_native_context_menu(
-    window: &Window,
+pub fn popup_native_menu_unborrowed(
+    ns_view_addr: usize,
     gpui_pos: Point<Pixels>,
     entries: &[NativeMenuEntry],
 ) -> Option<usize> {
@@ -95,8 +120,28 @@ pub fn show_native_context_menu(
     use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{NSMenu, NSMenuItem, NSView};
     use objc2_foundation::{NSObject, NSPoint, NSString};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+    if MENU_OPEN
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+
+    struct MenuGuard;
+    impl Drop for MenuGuard {
+        fn drop(&mut self) {
+            MENU_OPEN.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = MenuGuard;
+
+    if ns_view_addr == 0 {
+        return None;
+    }
 
     thread_local! {
         static CLICKED_TAG: Cell<Option<isize>> = const { Cell::new(None) };
@@ -116,16 +161,9 @@ pub fn show_native_context_menu(
         }
     );
 
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return None;
-    };
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return None;
-    };
-
     unsafe {
         let mtm = MainThreadMarker::new()?;
-        let metal_view: &NSView = &*(appkit.ns_view.as_ptr() as *const NSView);
+        let metal_view: &NSView = &*(ns_view_addr as *const NSView);
 
         let target: objc2::rc::Retained<MenuTarget> =
             msg_send![MenuTarget::alloc(), init];
@@ -192,8 +230,8 @@ pub fn show_native_context_menu(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn show_native_context_menu(
-    _window: &Window,
+pub fn popup_native_menu_unborrowed(
+    _ns_view_addr: usize,
     _gpui_pos: Point<Pixels>,
     _entries: &[NativeMenuEntry],
 ) -> Option<usize> {

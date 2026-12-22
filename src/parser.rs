@@ -33,6 +33,7 @@ pub enum MdInline {
     Emphasis(String),
     Strikethrough(String),
     Code(String),
+    Math(String),
     Link { text: String, url: String },
     WikiLink { target: String, alias: String },
     Tag(String),
@@ -56,6 +57,7 @@ pub enum MdBlock {
         language: String,
         code: String,
     },
+    MathBlock(String),
     BlockQuote(String),
     Table {
         headers: Vec<String>,
@@ -74,6 +76,7 @@ pub enum LineSyntaxKind {
     Heading(u8),
     CodeFence,
     CodeBody,
+    MathBlock,
     FrontmatterFence,
     FrontmatterKey,
     BlockQuote,
@@ -94,6 +97,7 @@ pub fn compute_line_syntax(lines: &[String], is_markdown: bool) -> Vec<LineSynta
 
     let mut in_frontmatter = lines.first().is_some_and(|l| l.trim() == "---");
     let mut in_code_block = false;
+    let mut in_math_block = false;
 
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
@@ -118,6 +122,18 @@ pub fn compute_line_syntax(lines: &[String], is_markdown: bool) -> Vec<LineSynta
         }
         if in_code_block {
             out.push(LineSyntaxKind::CodeBody);
+            continue;
+        }
+
+        if trimmed == "$$" || (trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4) {
+            if trimmed == "$$" {
+                in_math_block = !in_math_block;
+            }
+            out.push(LineSyntaxKind::MathBlock);
+            continue;
+        }
+        if in_math_block {
+            out.push(LineSyntaxKind::MathBlock);
             continue;
         }
 
@@ -360,11 +376,12 @@ pub fn extract_all_tags(content: &str) -> Vec<String> {
     tags.into_iter().collect()
 }
 
-/// Parse markdown body into renderable blocks (including Obsidian `![[image.png]]` embeds).
+/// Parse markdown body into renderable blocks (including Obsidian `![[image.png]]` embeds
+/// and `$$ ... $$` display math blocks).
 pub fn parse_markdown_blocks(body: &str) -> Vec<MdBlock> {
-    // Expand Obsidian wikilink image embeds `![[path|alt]]` into standard markdown images
-    // on their own paragraph so pulldown-cmark parses them cleanly.
-    let expanded = preprocess_obsidian_embeds(body);
+    // Expand Obsidian wikilink image embeds `![[path|alt]]` and `$$ ... $$` math fences
+    let expanded_embeds = preprocess_obsidian_embeds(body);
+    let expanded = preprocess_math_blocks(&expanded_embeds);
 
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -506,10 +523,16 @@ pub fn parse_markdown_blocks(body: &str) -> Vec<MdBlock> {
             }
             Event::End(TagEnd::CodeBlock) => {
                 in_code_block = false;
-                blocks.push(MdBlock::CodeBlock {
-                    language: std::mem::take(&mut code_lang),
-                    code: std::mem::take(&mut code_buf),
-                });
+                let lang = std::mem::take(&mut code_lang);
+                let code = std::mem::take(&mut code_buf);
+                if lang == "__mid_math__" {
+                    blocks.push(MdBlock::MathBlock(code.trim().to_string()));
+                } else {
+                    blocks.push(MdBlock::CodeBlock {
+                        language: lang,
+                        code,
+                    });
+                }
             }
             Event::Start(Tag::BlockQuote(_)) => {
                 in_blockquote = true;
@@ -698,7 +721,62 @@ pub fn parse_markdown_blocks(body: &str) -> Vec<MdBlock> {
 }
 
 fn push_text_with_tags_and_wikilinks(target: &mut Vec<MdInline>, s: &str) {
-    // Fast-path: no `#` and no `[[` means plain text with zero regex work!
+    // Fast-path: no `#`, no `[[`, and no `$` means plain text with zero regex work!
+    if !s.contains('#') && !s.contains("[[") && !s.contains('$') {
+        target.push(MdInline::Text(s.to_string()));
+        return;
+    }
+
+    if s.contains('$') {
+        push_text_with_math(target, s);
+        return;
+    }
+
+    push_text_with_wikilinks(target, s);
+}
+
+fn push_text_with_math(target: &mut Vec<MdInline>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+
+    while i < len {
+        if bytes[i] == b'$' {
+            // Skip escaped \$ or $$
+            if i > 0 && bytes[i - 1] == b'\\' {
+                i += 1;
+                continue;
+            }
+            if i + 1 < len && bytes[i + 1] == b'$' {
+                i += 2;
+                continue;
+            }
+            // Look for closing `$` (non-empty, not starting with space unless closing)
+            if let Some(rel_end) = s[i + 1..].find('$') {
+                let close = i + 1 + rel_end;
+                let inner = &s[i + 1..close];
+                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    if i > plain_start {
+                        push_text_with_wikilinks(target, &s[plain_start..i]);
+                    }
+                    target.push(MdInline::Math(inner.to_string()));
+                    i = close + 1;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+        let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+
+    if plain_start < len {
+        push_text_with_wikilinks(target, &s[plain_start..]);
+    }
+}
+
+fn push_text_with_wikilinks(target: &mut Vec<MdInline>, s: &str) {
     if !s.contains('#') && !s.contains("[[") {
         target.push(MdInline::Text(s.to_string()));
         return;
@@ -728,6 +806,301 @@ fn push_text_with_tags_and_wikilinks(target: &mut Vec<MdInline>, s: &str) {
     }
 
     push_text_with_tags(target, s);
+}
+
+/// Convert `$$ ... $$` display math blocks into synthetic `__mid_math__` fenced code blocks
+/// outside normal code fences so pulldown-cmark preserves raw TeX verbatim.
+fn preprocess_math_blocks(body: &str) -> Cow<'_, str> {
+    if !body.contains("$$") {
+        return Cow::Borrowed(body);
+    }
+    let mut out = String::with_capacity(body.len() + 32);
+    let mut in_code = false;
+    let mut in_math = false;
+
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !in_math && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            in_code = !in_code;
+            out.push_str(line);
+            continue;
+        }
+        if in_code {
+            out.push_str(line);
+            continue;
+        }
+        if !in_math && trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() > 4 {
+            let inner = trimmed[2..trimmed.len() - 2].trim();
+            out.push_str("\n```__mid_math__\n");
+            out.push_str(inner);
+            out.push_str("\n```\n");
+            continue;
+        }
+        if trimmed == "$$" {
+            if !in_math {
+                in_math = true;
+                out.push_str("\n```__mid_math__\n");
+            } else {
+                in_math = false;
+                out.push_str("```\n");
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    if in_math {
+        out.push_str("\n```\n");
+    }
+    Cow::Owned(out)
+}
+
+/// Render common LaTeX math symbols & expressions into crisp readable Unicode typography.
+pub fn pretty_math_text(tex: &str) -> String {
+    let mut s = tex.trim().to_string();
+
+    // Handle simple \frac{a}{b} -> (a)/(b)
+    static FRAC_RE: OnceLock<Regex> = OnceLock::new();
+    let frac_re = FRAC_RE.get_or_init(|| Regex::new(r"\\frac\{([^{}]+)\}\{([^{}]+)\}").unwrap());
+    for _ in 0..4 {
+        let next = frac_re.replace_all(&s, "($1)/($2)").to_string();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+
+    // Handle \sqrt{x} -> √(x)
+    static SQRT_RE: OnceLock<Regex> = OnceLock::new();
+    let sqrt_re = SQRT_RE.get_or_init(|| Regex::new(r"\\sqrt\{([^{}]+)\}").unwrap());
+    s = sqrt_re.replace_all(&s, "√($1)").to_string();
+
+    const REPLACEMENTS: &[(&str, &str)] = &[
+        ("\\alpha", "α"),
+        ("\\beta", "β"),
+        ("\\gamma", "γ"),
+        ("\\delta", "δ"),
+        ("\\epsilon", "ε"),
+        ("\\varepsilon", "ε"),
+        ("\\zeta", "ζ"),
+        ("\\eta", "η"),
+        ("\\theta", "θ"),
+        ("\\lambda", "λ"),
+        ("\\mu", "μ"),
+        ("\\nu", "ν"),
+        ("\\xi", "ξ"),
+        ("\\pi", "π"),
+        ("\\rho", "ρ"),
+        ("\\sigma", "σ"),
+        ("\\tau", "τ"),
+        ("\\phi", "φ"),
+        ("\\varphi", "φ"),
+        ("\\chi", "χ"),
+        ("\\psi", "ψ"),
+        ("\\omega", "ω"),
+        ("\\Gamma", "Γ"),
+        ("\\Delta", "Δ"),
+        ("\\Theta", "Θ"),
+        ("\\Lambda", "Λ"),
+        ("\\Pi", "Π"),
+        ("\\Sigma", "Σ"),
+        ("\\Phi", "Φ"),
+        ("\\Psi", "Ψ"),
+        ("\\Omega", "Ω"),
+        ("\\sum", "∑"),
+        ("\\prod", "∏"),
+        ("\\int", "∫"),
+        ("\\oint", "∮"),
+        ("\\partial", "∂"),
+        ("\\nabla", "∇"),
+        ("\\infty", "∞"),
+        ("\\pm", "±"),
+        ("\\mp", "∓"),
+        ("\\times", "×"),
+        ("\\cdot", "·"),
+        ("\\div", "÷"),
+        ("\\neq", "≠"),
+        ("\\ne", "≠"),
+        ("\\leq", "≤"),
+        ("\\le", "≤"),
+        ("\\geq", "≥"),
+        ("\\ge", "≥"),
+        ("\\approx", "≈"),
+        ("\\equiv", "≡"),
+        ("\\sim", "∼"),
+        ("\\propto", "∝"),
+        ("\\rightarrow", "→"),
+        ("\\leftarrow", "←"),
+        ("\\leftrightarrow", "↔"),
+        ("\\Rightarrow", "⇒"),
+        ("\\Leftarrow", "⇐"),
+        ("\\Leftrightarrow", "⇔"),
+        ("\\to", "→"),
+        ("\\in", "∈"),
+        ("\\notin", "∉"),
+        ("\\subset", "⊂"),
+        ("\\subseteq", "⊆"),
+        ("\\cup", "∪"),
+        ("\\cap", "∩"),
+        ("\\forall", "∀"),
+        ("\\exists", "∃"),
+        ("\\emptyset", "∅"),
+        ("\\ldots", "…"),
+        ("\\cdots", "⋯"),
+        ("\\left", ""),
+        ("\\right", ""),
+        ("^0", "⁰"),
+        ("^1", "¹"),
+        ("^2", "²"),
+        ("^3", "³"),
+        ("^4", "⁴"),
+        ("^5", "⁵"),
+        ("^6", "⁶"),
+        ("^7", "⁷"),
+        ("^8", "⁸"),
+        ("^9", "⁹"),
+        ("^n", "ⁿ"),
+        ("^i", "ⁱ"),
+        ("_0", "₀"),
+        ("_1", "₁"),
+        ("_2", "₂"),
+        ("_3", "₃"),
+        ("_i", "ᵢ"),
+        ("_n", "ₙ"),
+    ];
+
+    for (from, to) in REPLACEMENTS {
+        if s.contains(from) {
+            s = s.replace(from, to);
+        }
+    }
+    s
+}
+
+/// Parsed Markdown table span inside raw editor lines (for interactive visual table editing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownTableBlock {
+    pub start_row: usize,
+    pub end_row: usize, // inclusive
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+fn parse_pipe_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let cells: Vec<String> = stripped.split('|').map(|c| c.trim().to_string()).collect();
+    if cells.is_empty() {
+        None
+    } else {
+        Some(cells)
+    }
+}
+
+fn is_table_separator_line(line: &str) -> bool {
+    let Some(cells) = parse_pipe_row(line) else {
+        return false;
+    };
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty()
+                && t.contains('-')
+                && t.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+        })
+}
+
+/// Locate all Markdown GFM tables in `lines` along with their exact line ranges.
+pub fn find_table_blocks(lines: &[String]) -> Vec<MarkdownTableBlock> {
+    let mut tables = Vec::new();
+    let mut i = 0usize;
+    let mut in_code = false;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if in_code {
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < lines.len() && is_table_separator_line(&lines[i + 1]) {
+            if let Some(headers) = parse_pipe_row(&lines[i]) {
+                let col_count = headers.len().max(1);
+                let start_row = i;
+                let mut end_row = i + 1;
+                let mut rows = Vec::new();
+                let mut j = i + 2;
+                while j < lines.len() {
+                    if lines[j].trim().is_empty() || !lines[j].contains('|') {
+                        break;
+                    }
+                    if let Some(mut cells) = parse_pipe_row(&lines[j]) {
+                        cells.resize(col_count, String::new());
+                        rows.push(cells);
+                        end_row = j;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                tables.push(MarkdownTableBlock {
+                    start_row,
+                    end_row,
+                    headers,
+                    rows,
+                });
+                i = end_row + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    tables
+}
+
+/// Serialize table headers and data rows back into clean aligned Markdown pipe lines.
+pub fn serialize_markdown_table(headers: &[String], rows: &[Vec<String>]) -> Vec<String> {
+    let cols = headers
+        .len()
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .max(1);
+    let format_row = |cells: &[String]| -> String {
+        let mut out = String::from("|");
+        for c in 0..cols {
+            let val = cells
+                .get(c)
+                .map(|s| s.replace('|', "\\|").replace('\n', " "))
+                .unwrap_or_default();
+            out.push(' ');
+            out.push_str(val.trim());
+            out.push_str(" |");
+        }
+        out
+    };
+
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(format_row(headers));
+    let mut sep = String::from("|");
+    for _ in 0..cols {
+        sep.push_str(" --- |");
+    }
+    lines.push(sep);
+    for row in rows {
+        lines.push(format_row(row));
+    }
+    lines
 }
 
 fn push_text_with_tags(target: &mut Vec<MdInline>, s: &str) {
@@ -829,6 +1202,7 @@ pub enum InlineTokenKind {
     Italic,
     Strike,
     Code,
+    Math,
     Link,
     Tag,
 }
@@ -915,6 +1289,20 @@ pub fn parse_inline_syntax_spans(line: &str) -> Vec<(std::ops::Range<usize>, Inl
                 spans.push((close..close + 1, InlineTokenKind::SyntaxDim));
                 i = close + 1;
                 continue;
+            }
+        }
+
+        // 1b. Inline math: $expr$
+        if bytes[i] == b'$' && (i + 1 < len && bytes[i + 1] != b'$' && bytes[i + 1] != b' ') {
+            if let Some(rel_end) = line[i + 1..].find('$') {
+                let close = i + 1 + rel_end;
+                if rel_end > 0 && !line[i + 1..close].ends_with(' ') {
+                    spans.push((i..i + 1, InlineTokenKind::SyntaxDim));
+                    spans.push((i + 1..close, InlineTokenKind::Math));
+                    spans.push((close..close + 1, InlineTokenKind::SyntaxDim));
+                    i = close + 1;
+                    continue;
+                }
             }
         }
 
@@ -1148,5 +1536,35 @@ mod tests {
         let cleared = update_frontmatter_fields(&updated, &[]);
         assert!(split_frontmatter(&cleared).0.is_none());
         assert!(cleared.starts_with("# Hello"));
+    }
+
+    #[test]
+    fn parses_inline_and_block_math_and_visual_tables() {
+        let md = "Euler: $e^{i\\pi} + 1 = 0$\n\n$$\n\\sum_{i=1}^n x_i = \\frac{a}{b}\n$$\n\n| Name | Score |\n| --- | --- |\n| Alice | 98 |\n";
+        let blocks = parse_markdown_blocks(md);
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::MathBlock(t) if t.contains("\\sum"))));
+        assert!(blocks.iter().any(|b| match b {
+            MdBlock::Paragraph(inlines) => inlines
+                .iter()
+                .any(|i| matches!(i, MdInline::Math(m) if m == "e^{i\\pi} + 1 = 0")),
+            _ => false,
+        }));
+        assert!(pretty_math_text("\\alpha + \\beta = \\frac{1}{2}").contains("α + β = (1)/(2)"));
+
+        let lines: Vec<String> = md.lines().map(|l| l.to_string()).collect();
+        let tables = find_table_blocks(&lines);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].headers, vec!["Name", "Score"]);
+        assert_eq!(tables[0].rows, vec![vec!["Alice", "98"]]);
+
+        let serialized = serialize_markdown_table(&tables[0].headers, &tables[0].rows);
+        assert_eq!(
+            serialized,
+            vec![
+                "| Name | Score |",
+                "| --- | --- |",
+                "| Alice | 98 |",
+            ]
+        );
     }
 }

@@ -5,6 +5,59 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SyncMode {
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "webdav")]
+    WebDav,
+    #[serde(rename = "git")]
+    Git,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SyncConfig {
+    #[serde(default)]
+    pub mode: SyncMode,
+    #[serde(default)]
+    pub webdav_url: String,
+    #[serde(default)]
+    pub webdav_user: String,
+    #[serde(default)]
+    pub webdav_password: String,
+    #[serde(default)]
+    pub git_remote: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiConfig {
+    #[serde(default = "default_ai_base_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_ai_model")]
+    pub model: String,
+}
+
+fn default_ai_base_url() -> String {
+    "https://api.openai.com/v1".to_string()
+}
+
+fn default_ai_model() -> String {
+    "gpt-4o-mini".to_string()
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_ai_base_url(),
+            api_key: String::new(),
+            model: default_ai_model(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub last_vault: Option<PathBuf>,
@@ -20,6 +73,13 @@ pub struct AppConfig {
     pub vim_enabled: bool,
     #[serde(default)]
     pub language_pref: LanguagePref,
+    /// Comma-separated wildcard patterns (e.g. `*.tmp, assets, _*`) hidden from the sidebar tree.
+    #[serde(default)]
+    pub hidden_patterns: Vec<String>,
+    #[serde(default)]
+    pub sync: SyncConfig,
+    #[serde(default)]
+    pub ai: AiConfig,
 }
 
 fn default_true() -> bool {
@@ -36,6 +96,9 @@ impl Default for AppConfig {
             dark_mode: true,
             vim_enabled: true,
             language_pref: LanguagePref::System,
+            hidden_patterns: Vec::new(),
+            sync: SyncConfig::default(),
+            ai: AiConfig::default(),
         }
     }
 }

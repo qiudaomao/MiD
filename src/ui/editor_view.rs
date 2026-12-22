@@ -1,7 +1,8 @@
 use crate::icons::{Icon, icon};
 use crate::parser::{
-    InlineTokenKind, LineSyntaxKind, MdBlock, MdInline, ParsedFrontmatter, YamlDisplayValue,
-    extract_line_image_ref, parse_inline_syntax_spans, toggle_checkbox_at,
+    InlineTokenKind, LineSyntaxKind, MarkdownTableBlock, MdBlock, MdInline, ParsedFrontmatter,
+    YamlDisplayValue, extract_line_image_ref, find_table_blocks, parse_inline_syntax_spans,
+    pretty_math_text, toggle_checkbox_at,
 };
 use crate::theme::Theme;
 use crate::ui::{
@@ -128,7 +129,9 @@ impl MiDWorkspace {
         let image_paths = &tab.cached_image_paths;
 
         let effective_mode =
-            if note_kind == NoteKind::PlainText && self.editor_mode == EditorMode::Dual {
+            if note_kind == NoteKind::PlainText
+                && matches!(self.editor_mode, EditorMode::Dual | EditorMode::Merged)
+            {
                 EditorMode::Edit
             } else {
                 self.editor_mode
@@ -151,17 +154,22 @@ impl MiDWorkspace {
             .child(self.render_note_header_bar(&active_rel, note_kind, frontmatter.is_some(), cx))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .when(
-                        effective_mode == EditorMode::Edit || effective_mode == EditorMode::Dual,
+                        matches!(
+                            effective_mode,
+                            EditorMode::Edit | EditorMode::Merged | EditorMode::Dual
+                        ),
                         |el| {
                             el.child(self.render_editor_pane(
                                 active_idx,
                                 frontmatter,
                                 effective_mode == EditorMode::Dual,
+                                effective_mode == EditorMode::Merged,
                                 cx,
                             ))
                         },
@@ -180,7 +188,10 @@ impl MiDWorkspace {
                                 cx,
                             ))
                         },
-                    ),
+                    )
+                    .when(self.slash_open, |el| {
+                        el.child(self.render_slash_menu(cx))
+                    }),
             )
             .into_any_element()
     }
@@ -196,7 +207,10 @@ impl MiDWorkspace {
         let t = self.theme;
         let segments: Vec<&str> = rel_path.split('/').collect();
         let is_bookmarked = self.vault.bookmarks.contains(rel_path);
+        let is_pinned = self.vault.pins.contains(rel_path);
         let rel_bm = rel_path.to_string();
+        let rel_pin = rel_path.to_string();
+        let is_dirty = self.active_tab_ref().is_some_and(|tab| tab.buffer.dirty);
 
         div()
             .flex()
@@ -306,6 +320,32 @@ impl MiDWorkspace {
                     )
                     .child(
                         div()
+                            .id("tab-pin-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(26.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .when(is_pinned, |el| el.bg(t.accent_soft))
+                            .hover(|s| s.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_pin_note(&rel_pin, cx);
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                Icon::Pin,
+                                px(12.5),
+                                if is_pinned {
+                                    t.accent_primary
+                                } else {
+                                    t.text_muted
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
                             .id("tab-bookmark-btn")
                             .flex()
                             .items_center()
@@ -362,26 +402,37 @@ impl MiDWorkspace {
                             .child(self.tr("editor.paste")),
                     )
                     .child(
+                        // Subtle auto-save status indicator (Cmd+S saves & syncs!)
                         div()
-                            .id("save-note-btn")
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .px(px(8.0))
-                            .py(px(3.5))
-                            .rounded(px(6.0))
-                            .bg(t.accent_soft)
-                            .hover(|s| s.bg(t.bg_selected))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(t.accent_primary)
-                            .font_weight(FontWeight::MEDIUM)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_active_note(cx);
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Save, px(12.0), t.accent_primary))
-                            .child(self.tr("editor.save")),
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(5.0))
+                            .bg(t.bg_elevated)
+                            .text_size(px(10.5))
+                            .text_color(if is_dirty {
+                                t.tag_important
+                            } else {
+                                t.text_muted
+                            })
+                            .child(
+                                div()
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(if is_dirty {
+                                        t.tag_important
+                                    } else {
+                                        t.success
+                                    }),
+                            )
+                            .child(if is_dirty {
+                                self.tr("editor.modified")
+                            } else {
+                                self.tr("editor.autosaved")
+                            }),
                     ),
             )
     }
@@ -391,6 +442,7 @@ impl MiDWorkspace {
         tab_idx: usize,
         frontmatter: Option<&ParsedFrontmatter>,
         has_right_border: bool,
+        is_merged: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
@@ -411,6 +463,100 @@ impl MiDWorkspace {
                 VimMode::Visual => t.vim_visual,
                 VimMode::Command => t.vim_command,
             };
+
+            // Detect GFM tables for visual interactive editing (no raw pipe wrestling!)
+            let tables = find_table_blocks(&buf.lines);
+            let mut row_items: Vec<AnyElement> = Vec::with_capacity(total_lines);
+            let mut r = 0usize;
+            while r < total_lines {
+                // Hide raw YAML frontmatter lines while Property Editor card is open
+                let syn = tab
+                    .cached_line_syntax
+                    .get(r)
+                    .copied()
+                    .unwrap_or(LineSyntaxKind::Normal);
+                if !self.yaml_collapsed
+                    && matches!(
+                        syn,
+                        LineSyntaxKind::FrontmatterFence | LineSyntaxKind::FrontmatterKey
+                    )
+                    && r != buf.row
+                {
+                    r += 1;
+                    continue;
+                }
+
+                // Render Markdown tables using our visual interactive Table Editor
+                if let Some(tbl) = tables.iter().find(|tb| tb.start_row == r) {
+                    let editing_this_table = self
+                        .table_edit_cell
+                        .is_some_and(|(s, _, _)| s == tbl.start_row);
+                    let cursor_inside_raw =
+                        !is_merged && !editing_this_table && buf.row >= tbl.start_row && buf.row <= tbl.end_row;
+                    if !cursor_inside_raw {
+                        row_items.push(self.render_visual_table_editor(tab_idx, tbl, cx));
+                        r = tbl.end_row + 1;
+                        continue;
+                    }
+                }
+
+                // In Merged Live mode, group multi-line `$$ ... $$` math blocks when cursor is outside
+                if is_merged && buf.lines[r].trim() == "$$" {
+                    if let Some(close_r) = ((r + 1)..total_lines)
+                        .find(|&j| buf.lines[j].trim() == "$$")
+                    {
+                        if buf.row < r || buf.row > close_r {
+                            let tex = buf.lines[r + 1..close_r].join("\n");
+                            let jump_r = r + 1;
+                            row_items.push(
+                                div()
+                                    .id(SharedString::from(format!("merged-math-{}", r)))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .w_full()
+                                    .my(px(4.0))
+                                    .px(px(16.0))
+                                    .py(px(12.0))
+                                    .rounded(px(9.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .hover(|s| s.border_color(t.accent_primary))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.focus_handle.focus(window);
+                                        this.input_focus = InputFocus::Editor;
+                                        if let Some(tab) = this.tabs.get_mut(tab_idx) {
+                                            tab.buffer.set_cursor(jump_r, 0);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_base()
+                                            .text_color(t.accent_primary)
+                                            .child(pretty_math_text(&tex)),
+                                    )
+                                    .into_any_element(),
+                            );
+                            r = close_r + 1;
+                            continue;
+                        }
+                    }
+                }
+
+                row_items.push(self.render_rich_editor_line(
+                    tab_idx,
+                    r,
+                    is_focused,
+                    is_merged,
+                    cursor_color,
+                    cx,
+                ));
+                r += 1;
+            }
 
             div()
                 .id("editor-rich-scroll")
@@ -438,32 +584,8 @@ impl MiDWorkspace {
                         .w_full()
                         .min_w_0()
                         .when(!is_dual, |el| el.max_w(px(820.0)).mx_auto())
-                        .gap(px(2.0))
-                        .children((0..total_lines).filter_map(|row_idx| {
-                            // Hide raw YAML frontmatter lines in merged rich editor while Property Editor card is visible
-                            let syn = tab
-                                .cached_line_syntax
-                                .get(row_idx)
-                                .copied()
-                                .unwrap_or(LineSyntaxKind::Normal);
-                            if !self.yaml_collapsed
-                                && matches!(
-                                    syn,
-                                    LineSyntaxKind::FrontmatterFence
-                                        | LineSyntaxKind::FrontmatterKey
-                                )
-                                && row_idx != buf.row
-                            {
-                                return None;
-                            }
-                            Some(self.render_rich_editor_line(
-                                tab_idx,
-                                row_idx,
-                                is_focused,
-                                cursor_color,
-                                cx,
-                            ))
-                        })),
+                        .gap(px(if is_merged { 4.0 } else { 2.0 }))
+                        .children(row_items),
                 )
                 .into_any_element()
         } else {
@@ -502,6 +624,7 @@ impl MiDWorkspace {
                         let base_text_color = match syntax {
                             LineSyntaxKind::Heading(_) => t.syntax_heading,
                             LineSyntaxKind::CodeFence | LineSyntaxKind::CodeBody => t.syntax_code,
+                            LineSyntaxKind::MathBlock => t.accent_primary,
                             LineSyntaxKind::FrontmatterFence => t.text_muted,
                             LineSyntaxKind::FrontmatterKey => t.syntax_meta,
                             LineSyntaxKind::BlockQuote => t.syntax_quote,
@@ -671,14 +794,400 @@ impl MiDWorkspace {
             .child(editor_body)
     }
 
-    /// Render a single line of the Merged Live-Styled Markdown Editor:
-    /// real heading sizes, inline bold/italic/code/strike/links/#tags, blockquote styling,
-    /// inline image thumbnails, exact click-to-cursor placement, and live CJK IME composition!
+    /// Interactive Visual Table Editor: click any header or cell to edit with CJK IME,
+    /// press Tab/Enter to move/commit, and click `+ Row` / `+ Col` or delete icons — writes
+    /// clean aligned Markdown pipe tables back to the buffer automatically!
+    fn render_visual_table_editor(
+        &self,
+        _tab_idx: usize,
+        table: &MarkdownTableBlock,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let start_row = table.start_row;
+        let end_row = table.end_row;
+        let col_count = table.headers.len().max(1);
+        let cell_focused = self.input_focus == InputFocus::TableCell;
+
+        div()
+            .id(SharedString::from(format!("vtbl-{}", start_row)))
+            .flex()
+            .flex_col()
+            .w_full()
+            .my(px(6.0))
+            .rounded(px(9.0))
+            .bg(t.bg_canvas)
+            .border_1()
+            .border_color(t.border_strong)
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            // Compact toolbar
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .bg(t.bg_elevated)
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(icon(Icon::Table, px(12.5), t.accent_primary))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_muted)
+                                    .child(format!(
+                                        "{} × {}",
+                                        table.rows.len() + 1,
+                                        col_count
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("vtbl-add-row-{}", start_row)))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.accent_soft)
+                                    .hover(|s| s.bg(t.bg_selected))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.accent_primary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.add_table_row(start_row, end_row, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("editor.add_row")),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("vtbl-add-col-{}", start_row)))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.accent_soft)
+                                    .hover(|s| s.bg(t.bg_selected))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.accent_primary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.add_table_col(start_row, end_row, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("editor.add_col")),
+                            ),
+                    ),
+            )
+            // Header row (row_in_table = 0)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .bg(t.bg_elevated)
+                    .border_b_1()
+                    .border_color(t.border_strong)
+                    .children((0..col_count).map(|ci| {
+                        let text = table.headers.get(ci).cloned().unwrap_or_default();
+                        let is_editing = self.table_edit_cell == Some((start_row, 0, ci));
+                        div()
+                            .id(SharedString::from(format!("vtbl-h-{}-{}", start_row, ci)))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .when(ci > 0, |d| d.border_l_1().border_color(t.border_subtle))
+                            .when(is_editing, |d| {
+                                d.bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(t.accent_primary)
+                                    .when(cell_focused, |dd| {
+                                        dd.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+                                    })
+                            })
+                            .when(!is_editing, |d| {
+                                d.hover(|s| s.bg(t.bg_hover)).cursor_text()
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_handle.focus(window);
+                                this.start_edit_table_cell(start_row, 0, ci, cx);
+                                cx.notify();
+                            }))
+                            .child(if is_editing {
+                                self.table_cell_input
+                                    .render_content("Header", cell_focused, t, px(13.0))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(if text.is_empty() { " ".to_string() } else { text })
+                                    .into_any_element()
+                            })
+                            .when(!is_editing && col_count > 1, |d| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "vtbl-del-col-{}-{}",
+                                            start_row, ci
+                                        )))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .rounded(px(3.0))
+                                        .hover(|s| s.bg(t.bg_hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_table_col(start_row, end_row, ci, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Close, px(9.5), t.text_muted)),
+                                )
+                            })
+                    }))
+                    .child(div().w(px(24.0)).flex_shrink_0()),
+            )
+            // Body rows (row_in_table = 1..=rows.len())
+            .children(table.rows.iter().enumerate().map(|(ri, row)| {
+                let row_in_table = ri + 1;
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .when(ri % 2 == 1, |d| d.bg(t.bg_sidebar))
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .children((0..col_count).map(|ci| {
+                        let text = row.get(ci).cloned().unwrap_or_default();
+                        let is_editing =
+                            self.table_edit_cell == Some((start_row, row_in_table, ci));
+                        div()
+                            .id(SharedString::from(format!(
+                                "vtbl-c-{}-{}-{}",
+                                start_row, ri, ci
+                            )))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .when(ci > 0, |d| d.border_l_1().border_color(t.border_subtle))
+                            .when(is_editing, |d| {
+                                d.bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(t.accent_primary)
+                                    .when(cell_focused, |dd| {
+                                        dd.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+                                    })
+                            })
+                            .when(!is_editing, |d| {
+                                d.hover(|s| s.bg(t.bg_hover)).cursor_text()
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_handle.focus(window);
+                                this.start_edit_table_cell(start_row, row_in_table, ci, cx);
+                                cx.notify();
+                            }))
+                            .child(if is_editing {
+                                self.table_cell_input
+                                    .render_content("...", cell_focused, t, px(13.0))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(if text.is_empty() { " ".to_string() } else { text })
+                                    .into_any_element()
+                            })
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "vtbl-del-row-{}-{}",
+                                start_row, ri
+                            )))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(24.0))
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_table_row(start_row, end_row, ri, cx);
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Close, px(10.0), t.text_muted)),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    /// Floating Slash (`/`) Quick-Insert Command Menu inside the editor.
+    fn render_slash_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let items = self.filtered_slash_commands();
+
+        div()
+            .id("slash-command-popup")
+            .absolute()
+            .left(px(40.0))
+            .bottom(px(16.0))
+            .w(px(292.0))
+            .max_h(px(310.0))
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(t.bg_canvas)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow_lg()
+            .occlude()
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded_t(px(9.0))
+                    .bg(t.bg_elevated)
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent_primary)
+                            .child(if self.slash_query.is_empty() {
+                                "/ Insert Block".to_string()
+                            } else {
+                                format!("/{}", self.slash_query)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(t.text_muted)
+                            .child("↑↓ ↵ Esc"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("slash-items-scroll")
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .p(px(4.0))
+                    .gap(px(2.0))
+                    .children(items.into_iter().enumerate().map(|(idx, cmd)| {
+                        let active = idx == self.slash_selected;
+                        let cmd_id = cmd.id;
+                        div()
+                            .id(SharedString::from(format!("slash-cmd-{}", cmd.id)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .when(active, |el| el.bg(t.accent_soft))
+                            .when(!active, |el| el.hover(|s| s.bg(t.bg_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.apply_slash_command(cmd_id, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(22.0))
+                                            .h(px(20.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(4.0))
+                                            .bg(t.bg_elevated)
+                                            .font_family("monospace")
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.accent_primary)
+                                            .child(cmd.badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_primary)
+                                            .child(cmd.label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_muted)
+                                    .child(cmd.hint),
+                            )
+                    })),
+            )
+    }
+
+    /// Render a single line of the Rich / Merged Live-Styled Markdown Editor:
+    /// - In `Merged` mode: non-cursor lines render preview-formatted typography (headings without `#`,
+    ///   rendered inline math `$xx$`, clickable checkboxes, clean quotes/lists) and reveal raw editable
+    ///   syntax immediately when clicked!
+    /// - In `Edit`/`Dual` mode: live inline syntax highlighting with exact click-to-cursor placement and CJK IME!
     fn render_rich_editor_line(
         &self,
         tab_idx: usize,
         row_idx: usize,
         is_focused: bool,
+        is_merged: bool,
         cursor_color: Rgba,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -699,6 +1208,7 @@ impl MiDWorkspace {
         let is_vis = buf.is_line_visually_selected(row_idx);
 
         let is_code = matches!(syntax, LineSyntaxKind::CodeFence | LineSyntaxKind::CodeBody);
+        let is_math = syntax == LineSyntaxKind::MathBlock;
         let is_fm = matches!(
             syntax,
             LineSyntaxKind::FrontmatterFence | LineSyntaxKind::FrontmatterKey
@@ -716,6 +1226,7 @@ impl MiDWorkspace {
         let base_color = match syntax {
             LineSyntaxKind::Heading(_) => t.text_primary,
             LineSyntaxKind::CodeFence | LineSyntaxKind::CodeBody => t.syntax_code,
+            LineSyntaxKind::MathBlock => t.accent_primary,
             LineSyntaxKind::FrontmatterFence => t.text_muted,
             LineSyntaxKind::FrontmatterKey => t.syntax_meta,
             LineSyntaxKind::BlockQuote => t.syntax_quote,
@@ -737,7 +1248,11 @@ impl MiDWorkspace {
             None
         };
 
-        // Render text content (either active cursor line with caret/IME, or clickable rich StyledText)
+        // Render text content:
+        // 1) Active cursor line with caret/IME
+        // 2) Horizontal rule
+        // 3) In Merged Live mode: clean rendered preview line (stripped markers, pretty math, clickable checkboxes!)
+        // 4) In Edit/Dual mode: rich StyledText with inline Markdown syntax highlights
         let line_el: AnyElement = if is_cur && is_focused {
             render_active_line_with_inline_styles(
                 line,
@@ -757,6 +1272,8 @@ impl MiDWorkspace {
                 .h(px(18.0))
                 .child(div().w_full().h(px(1.0)).bg(t.border_strong))
                 .into_any_element()
+        } else if is_merged && !is_cur && !is_code && !is_fm {
+            self.render_merged_preview_line(tab_idx, row_idx, line, syntax, cx)
         } else {
             let hl = build_editor_inline_highlights(line, syntax, true, t);
             let display = if line.is_empty() {
@@ -830,6 +1347,9 @@ impl MiDWorkspace {
             .when(!is_cur && !is_vis && is_code, |el| {
                 el.bg(t.bg_code).rounded(px(3.0))
             })
+            .when(!is_cur && !is_vis && is_math, |el| {
+                el.bg(t.bg_elevated).rounded(px(5.0)).font_family("monospace")
+            })
             .when(is_code || is_fm, |el| {
                 el.font_family("monospace").text_xs()
             })
@@ -898,6 +1418,154 @@ impl MiDWorkspace {
         }
 
         row_div.into_any_element()
+    }
+
+    /// Render a non-active line in `Merged` (Live Preview) mode with syntax markers cleanly hidden,
+    /// interactive checkboxes, rendered `$xx$` math, and click-anywhere-to-edit-in-place!
+    fn render_merged_preview_line(
+        &self,
+        tab_idx: usize,
+        row_idx: usize,
+        line: &str,
+        syntax: LineSyntaxKind,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let trimmed = line.trim();
+
+        // Single-line display math `$$ ... $$`
+        if trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() > 4 {
+            let inner = &trimmed[2..trimmed.len() - 2];
+            return div()
+                .flex()
+                .justify_center()
+                .w_full()
+                .py(px(6.0))
+                .px(px(12.0))
+                .rounded(px(7.0))
+                .bg(t.bg_elevated)
+                .font_family("monospace")
+                .text_base()
+                .text_color(t.accent_primary)
+                .child(pretty_math_text(inner))
+                .into_any_element();
+        }
+
+        // Interactive checkbox row (`- [ ] ` / `- [x] `)
+        if matches!(
+            syntax,
+            LineSyntaxKind::CheckboxOpen | LineSyntaxKind::CheckboxDone
+        ) {
+            let is_done = syntax == LineSyntaxKind::CheckboxDone;
+            let body_text = line
+                .trim_start()
+                .strip_prefix("- [x] ")
+                .or_else(|| line.trim_start().strip_prefix("- [X] "))
+                .or_else(|| line.trim_start().strip_prefix("- [ ] "))
+                .unwrap_or(line);
+            let (clean, hl) = build_merged_clean_text(body_text, t);
+            let styled = if hl.is_empty() {
+                StyledText::new(clean)
+            } else {
+                StyledText::new(clean).with_highlights(hl)
+            };
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("merged-cb-{}", row_idx)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .flex_shrink_0()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(if is_done {
+                            t.success
+                        } else {
+                            t.border_strong
+                        })
+                        .when(is_done, |d| d.bg(t.success))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_checkbox_on_line(tab_idx, row_idx, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .when(is_done, |d| {
+                            d.text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xffffff))
+                                .child("✓")
+                        }),
+                )
+                .child(div().flex_1().min_w_0().child(styled))
+                .into_any_element();
+        }
+
+        // Strip leading heading `# `, blockquote `> `, or bullet `- ` markers cleanly
+        let content_src = match syntax {
+            LineSyntaxKind::Heading(_) => {
+                let s = line.trim_start();
+                let hashes = s.bytes().take_while(|&b| b == b'#').count();
+                s.get(hashes..).unwrap_or(s).trim_start()
+            }
+            LineSyntaxKind::BlockQuote => {
+                let s = line.trim_start();
+                s.strip_prefix("> ").or_else(|| s.strip_prefix('>')).unwrap_or(s)
+            }
+            LineSyntaxKind::ListItem => {
+                let s = line.trim_start();
+                s.strip_prefix("- ")
+                    .or_else(|| s.strip_prefix("* "))
+                    .or_else(|| s.strip_prefix("+ "))
+                    .unwrap_or(s)
+            }
+            _ => line,
+        };
+
+        let (clean, hl) = build_merged_clean_text(content_src, t);
+        let display = if clean.is_empty() {
+            " ".to_string()
+        } else {
+            clean
+        };
+        let styled = if hl.is_empty() {
+            StyledText::new(display)
+        } else {
+            StyledText::new(display).with_highlights(hl)
+        };
+
+        if syntax == LineSyntaxKind::ListItem {
+            return div()
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .w_full()
+                .child(
+                    div()
+                        .text_color(t.accent_primary)
+                        .font_weight(FontWeight::BOLD)
+                        .child("•"),
+                )
+                .child(div().flex_1().min_w_0().child(styled))
+                .into_any_element();
+        }
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .cursor_text()
+            .child(styled)
+            .into_any_element()
     }
 
     /// Structured interactive YAML Property Editor (add, edit, remove properties & list tags — no raw YAML needed!)
@@ -1755,6 +2423,28 @@ impl MiDWorkspace {
                     )
                     .into_any_element()
             }
+            MdBlock::MathBlock(tex) => div()
+                .flex()
+                .justify_center()
+                .w_full()
+                .min_w_0()
+                .px(px(16.0))
+                .py(px(12.0))
+                .rounded(px(9.0))
+                .bg(t.bg_elevated)
+                .border_1()
+                .border_color(t.border_subtle)
+                .font_family("monospace")
+                .text_base()
+                .text_color(t.accent_primary)
+                .child(self.render_selectable_text(
+                    tab_idx,
+                    block_idx,
+                    pretty_math_text(tex),
+                    Vec::new(),
+                    cx,
+                ))
+                .into_any_element(),
             MdBlock::BlockQuote(text) => div()
                 .w_full()
                 .min_w_0()
@@ -1940,6 +2630,20 @@ impl MiDWorkspace {
                             },
                         ));
                     }
+                    MdInline::Math(tex) => {
+                        full_text.push(' ');
+                        full_text.push_str(&pretty_math_text(tex));
+                        full_text.push(' ');
+                        highlights.push((
+                            start..full_text.len(),
+                            HighlightStyle {
+                                color: Some(t.accent_primary.into()),
+                                background_color: Some(t.accent_soft.into()),
+                                font_style: Some(FontStyle::Italic),
+                                ..Default::default()
+                            },
+                        ));
+                    }
                     MdInline::Link { text, .. } => {
                         full_text.push_str(text);
                         highlights.push((
@@ -2024,6 +2728,17 @@ impl MiDWorkspace {
                     .text_xs()
                     .text_color(t.accent_primary)
                     .child(s.clone())
+                    .into_any_element(),
+                MdInline::Math(tex) => div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(5.0))
+                    .bg(t.accent_soft)
+                    .font_family("monospace")
+                    .italic()
+                    .text_xs()
+                    .text_color(t.accent_primary)
+                    .child(pretty_math_text(tex))
                     .into_any_element(),
                 MdInline::Link { text, .. } => div()
                     .text_color(t.accent_primary)
@@ -2188,6 +2903,12 @@ fn build_editor_inline_highlights(
                 background_color: Some(t.bg_code.into()),
                 ..Default::default()
             },
+            InlineTokenKind::Math => HighlightStyle {
+                color: Some(t.accent_primary.into()),
+                background_color: Some(t.accent_soft.into()),
+                font_style: Some(FontStyle::Italic),
+                ..Default::default()
+            },
             InlineTokenKind::Link => HighlightStyle {
                 color: Some(t.accent_primary.into()),
                 underline: Some(UnderlineStyle {
@@ -2210,6 +2931,134 @@ fn build_editor_inline_highlights(
         out.push((range, style));
     }
     out
+}
+
+/// Convert a Markdown line into clean preview text (stripping inline `**`, `*`, `` ` ``, `~~`,
+/// `$...$`) with corresponding `HighlightStyle` spans for `Merged` Live Preview mode.
+fn build_merged_clean_text(line: &str, t: Theme) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let spans = parse_inline_syntax_spans(line);
+    if spans.is_empty() {
+        return (line.to_string(), Vec::new());
+    }
+
+    let mut out = String::with_capacity(line.len());
+    let mut hl = Vec::new();
+    let mut cursor = 0usize;
+
+    for (range, kind) in spans {
+        if range.start > cursor {
+            out.push_str(&line[cursor..range.start]);
+        }
+        let slice = &line[range.clone()];
+        match kind {
+            InlineTokenKind::SyntaxDim => {
+                // Hide raw syntax markers in Merged Live mode!
+            }
+            InlineTokenKind::Bold => {
+                let s = out.len();
+                out.push_str(slice);
+                hl.push((
+                    s..out.len(),
+                    HighlightStyle {
+                        color: Some(t.text_primary.into()),
+                        font_weight: Some(FontWeight::BOLD),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineTokenKind::Italic => {
+                let s = out.len();
+                out.push_str(slice);
+                hl.push((
+                    s..out.len(),
+                    HighlightStyle {
+                        color: Some(t.text_primary.into()),
+                        font_style: Some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineTokenKind::Strike => {
+                let s = out.len();
+                out.push_str(slice);
+                hl.push((
+                    s..out.len(),
+                    HighlightStyle {
+                        color: Some(t.text_muted.into()),
+                        strikethrough: Some(StrikethroughStyle {
+                            thickness: px(1.0),
+                            color: Some(t.text_muted.into()),
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineTokenKind::Code => {
+                let s = out.len();
+                out.push(' ');
+                out.push_str(slice);
+                out.push(' ');
+                hl.push((
+                    s..out.len(),
+                    HighlightStyle {
+                        color: Some(t.syntax_code.into()),
+                        background_color: Some(t.bg_code.into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineTokenKind::Math => {
+                let s = out.len();
+                out.push(' ');
+                out.push_str(&pretty_math_text(slice));
+                out.push(' ');
+                hl.push((
+                    s..out.len(),
+                    HighlightStyle {
+                        color: Some(t.accent_primary.into()),
+                        background_color: Some(t.accent_soft.into()),
+                        font_style: Some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineTokenKind::Link => {
+                let s = out.len();
+                out.push_str(slice);
+                hl.push((
+                    s..out.len(),
+                    HighlightStyle {
+                        color: Some(t.accent_primary.into()),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(t.accent_primary.into()),
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineTokenKind::Tag => {
+                let s = out.len();
+                out.push_str(slice);
+                let col = t.tag_color(slice.trim_start_matches('#'));
+                hl.push((
+                    s..out.len(),
+                    HighlightStyle {
+                        color: Some(col.into()),
+                        background_color: Some(t.soft_bg(col).into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        cursor = range.end;
+    }
+
+    if cursor < line.len() {
+        out.push_str(&line[cursor..]);
+    }
+    (out, hl)
 }
 
 /// Split strictly sorted, non-overlapping highlight ranges around a UTF-8 byte boundary `split`.

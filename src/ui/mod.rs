@@ -1,3 +1,4 @@
+pub mod ai_sidebar;
 pub mod editor_view;
 pub mod palette;
 pub mod search_view;
@@ -5,25 +6,32 @@ pub mod sidebar;
 pub mod todo_view;
 
 use crate::actions;
-use crate::config::AppConfig;
+use crate::ai::{ActiveNoteSnapshot, AiChatMessage, AiRole, run_agent_turn};
+use crate::config::{AppConfig, SyncMode};
 use crate::i18n::{Language, LanguagePref};
 use crate::icons::{Icon, icon};
-use crate::macos_menu::{NativeMenuEntry, reveal_in_file_manager, show_native_context_menu};
+use crate::macos_menu::{
+    NativeMenuEntry, extract_ns_view_addr, popup_native_menu_unborrowed, reveal_in_file_manager,
+};
 use crate::parser::{
     LineSyntaxKind, MdBlock, ParsedFrontmatter, YamlDisplayValue, YamlField, compute_line_syntax,
-    parse_markdown_blocks, split_frontmatter, update_frontmatter_fields,
+    find_table_blocks, parse_markdown_blocks, serialize_markdown_table, split_frontmatter,
+    update_frontmatter_fields,
 };
 use crate::search::{
     FileSearchHit, PaletteAction, PaletteItem, PaletteItemKind, SearchOptions,
     build_search_snapshot, fuzzy_score_lower, global_search_snapshot, query_palette,
 };
+use crate::sync::{ConflictChoice, SyncConflict, resolve_conflict, run_sync};
 use crate::text_input::TextInputState;
 use crate::theme::{Theme, ThemeMode, ThemePref};
 use crate::todo::{
     DEFAULT_TODO_FILENAME, TimelineZoom, TodoColor, TodoItem, TodoSort, TodoStore,
     parse_start_time_input,
 };
-use crate::vault::{FileSortOrder, FolderNode, NoteKind, Vault, index_notes_batch};
+use crate::vault::{
+    FileSortOrder, FolderNode, NoteKind, Vault, index_notes_batch, is_hidden_by_patterns,
+};
 use crate::vim::{VimBuffer, VimCommandResult, VimMode};
 use chrono::Local;
 use gpui::prelude::FluentBuilder;
@@ -38,6 +46,7 @@ use std::time::{Duration, Instant};
 const INDEX_BATCH_SIZE: usize = 64;
 const PREVIEW_DEBOUNCE_LINES: usize = 120;
 const PREVIEW_DEBOUNCE_MS: u64 = 75;
+const AUTO_SAVE_DEBOUNCE_MS: u64 = 600;
 const SEARCH_DEBOUNCE_MS: u64 = 110;
 const TOAST_TTL_MS: u64 = 3500;
 
@@ -57,6 +66,7 @@ pub enum SidebarTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorMode {
     Edit,
+    Merged,
     Dual,
     View,
 }
@@ -64,11 +74,104 @@ pub enum EditorMode {
 impl EditorMode {
     pub fn cycle(&self) -> Self {
         match self {
-            Self::Edit => Self::Dual,
+            Self::Edit => Self::Merged,
+            Self::Merged => Self::Dual,
             Self::Dual => Self::View,
             Self::View => Self::Edit,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SlashCommandItem {
+    pub id: &'static str,
+    pub badge: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub keywords: &'static str,
+}
+
+pub fn slash_command_items(lang: Language) -> Vec<SlashCommandItem> {
+    let zh = lang == Language::Zh;
+    vec![
+        SlashCommandItem {
+            id: "h1",
+            badge: "H1",
+            label: if zh { "一级标题" } else { "Heading 1" },
+            hint: "# ",
+            keywords: "h1 heading 1 title 标题",
+        },
+        SlashCommandItem {
+            id: "h2",
+            badge: "H2",
+            label: if zh { "二级标题" } else { "Heading 2" },
+            hint: "## ",
+            keywords: "h2 heading 2 title 标题",
+        },
+        SlashCommandItem {
+            id: "h3",
+            badge: "H3",
+            label: if zh { "三级标题" } else { "Heading 3" },
+            hint: "### ",
+            keywords: "h3 heading 3 title 标题",
+        },
+        SlashCommandItem {
+            id: "quote",
+            badge: "❝",
+            label: if zh { "引用块" } else { "Blockquote" },
+            hint: "> ",
+            keywords: "quote blockquote 引用",
+        },
+        SlashCommandItem {
+            id: "table",
+            badge: "⊞",
+            label: if zh { "表格（可视化编辑）" } else { "Table (Visual)" },
+            hint: "| Col |",
+            keywords: "table grid 表格",
+        },
+        SlashCommandItem {
+            id: "code",
+            badge: "</>",
+            label: if zh { "代码块" } else { "Code Block" },
+            hint: "```",
+            keywords: "code fence 代码",
+        },
+        SlashCommandItem {
+            id: "math",
+            badge: "$x$",
+            label: if zh { "行内数学公式" } else { "Inline Math" },
+            hint: "$...$",
+            keywords: "math inline formula latex 数学 公式",
+        },
+        SlashCommandItem {
+            id: "math_block",
+            badge: "∑",
+            label: if zh { "块级数学公式" } else { "Math Block" },
+            hint: "$$...$$",
+            keywords: "math block equation latex 数学 公式",
+        },
+        SlashCommandItem {
+            id: "todo",
+            badge: "☑",
+            label: if zh { "待办勾选框" } else { "Checklist" },
+            hint: "- [ ] ",
+            keywords: "todo task checkbox 待办 勾选",
+        },
+        SlashCommandItem {
+            id: "bullet",
+            badge: "•",
+            label: if zh { "无序列表" } else { "Bullet List" },
+            hint: "- ",
+            keywords: "list bullet 列表",
+        },
+        SlashCommandItem {
+            id: "hr",
+            badge: "—",
+            label: if zh { "分割线" } else { "Divider" },
+            hint: "---",
+            keywords: "hr divider line 分割线",
+        },
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +195,16 @@ pub enum InputFocus {
     PropNewKey,
     PropNewVal,
     PropEditVal,
+    TableCell,
+    AiChat,
+    SettingsHidden,
+    SettingsWebDavUrl,
+    SettingsWebDavUser,
+    SettingsWebDavPass,
+    SettingsGitRemote,
+    SettingsAiBaseUrl,
+    SettingsAiApiKey,
+    SettingsAiModel,
 }
 
 #[derive(Clone, Debug)]
@@ -491,7 +604,28 @@ pub struct MiDWorkspace {
     pub tabs: Vec<OpenTab>,
     pub active_tab: Option<usize>,
     pub preview_parse_gen: u64,
+    pub auto_save_gen: u64,
     pub preview_dragging: bool,
+
+    // Slash (`/`) quick-insert command popup
+    pub slash_open: bool,
+    pub slash_query: String,
+    pub slash_selected: usize,
+    pub slash_start_col: usize,
+
+    // Interactive Visual Table Editor active cell: (table_start_row, row_in_table [0=header], col_idx)
+    pub table_edit_cell: Option<(usize, usize, usize)>,
+    pub table_cell_input: TextInputState,
+
+    // WebDAV / Git Sync & Conflict Resolution
+    pub sync_in_progress: bool,
+    pub pending_conflicts: Vec<SyncConflict>,
+
+    // Right-side AI Chat Sidebar (native OpenAI-compatible tool-calling, zero vectorization)
+    pub ai_sidebar_open: bool,
+    pub ai_messages: Vec<AiChatMessage>,
+    pub ai_input: TextInputState,
+    pub ai_loading: bool,
 
     // Command Palette (Cmd+Shift+P)
     pub palette_open: bool,
@@ -500,8 +634,16 @@ pub struct MiDWorkspace {
     pub palette_results: Vec<PaletteItem>,
     pub palette_scroll_handle: ScrollHandle,
 
-    // Settings Popup Modal (bottom-right gear / Cmd+,)
+    // Settings Popup Modal (bottom-right gear / Cmd+,) + live-editable inputs
     pub settings_open: bool,
+    pub settings_hidden_input: TextInputState,
+    pub settings_webdav_url: TextInputState,
+    pub settings_webdav_user: TextInputState,
+    pub settings_webdav_pass: TextInputState,
+    pub settings_git_remote: TextInputState,
+    pub settings_ai_base_url: TextInputState,
+    pub settings_ai_api_key: TextInputState,
+    pub settings_ai_model: TextInputState,
 
     // Global Search Popup Dialog (Cmd+Shift+F / Search icon)
     pub search_open: bool,
@@ -578,6 +720,14 @@ impl MiDWorkspace {
         let assets_folder = config.assets_folder_for(&vault_path);
 
         let initial_theme_pref = config.theme_pref;
+        let initial_hidden = config.hidden_patterns.join(", ");
+        let initial_dav_url = config.sync.webdav_url.clone();
+        let initial_dav_user = config.sync.webdav_user.clone();
+        let initial_dav_pass = config.sync.webdav_password.clone();
+        let initial_git_remote = config.sync.git_remote.clone();
+        let initial_ai_url = config.ai.base_url.clone();
+        let initial_ai_key = config.ai.api_key.clone();
+        let initial_ai_model = config.ai.model.clone();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
@@ -602,7 +752,7 @@ impl MiDWorkspace {
             file_sort: FileSortOrder::ModifiedDesc,
             sidebar_rows: Vec::new(),
             sidebar_scroll_handle: UniformListScrollHandle::new(),
-            editor_mode: EditorMode::Dual,
+            editor_mode: EditorMode::Merged,
             yaml_collapsed: false,
             prop_adding: false,
             prop_new_key: TextInputState::default(),
@@ -617,13 +767,34 @@ impl MiDWorkspace {
             tabs: Vec::new(),
             active_tab: None,
             preview_parse_gen: 0,
+            auto_save_gen: 0,
             preview_dragging: false,
+            slash_open: false,
+            slash_query: String::new(),
+            slash_selected: 0,
+            slash_start_col: 0,
+            table_edit_cell: None,
+            table_cell_input: TextInputState::default(),
+            sync_in_progress: false,
+            pending_conflicts: Vec::new(),
+            ai_sidebar_open: false,
+            ai_messages: Vec::new(),
+            ai_input: TextInputState::default(),
+            ai_loading: false,
             palette_open: false,
             palette_query: TextInputState::default(),
             palette_selected: 0,
             palette_results: Vec::new(),
             palette_scroll_handle: ScrollHandle::new(),
             settings_open: false,
+            settings_hidden_input: TextInputState::new(initial_hidden),
+            settings_webdav_url: TextInputState::new(initial_dav_url),
+            settings_webdav_user: TextInputState::new(initial_dav_user),
+            settings_webdav_pass: TextInputState::new(initial_dav_pass),
+            settings_git_remote: TextInputState::new(initial_git_remote),
+            settings_ai_base_url: TextInputState::new(initial_ai_url),
+            settings_ai_api_key: TextInputState::new(initial_ai_key),
+            settings_ai_model: TextInputState::new(initial_ai_model),
             search_open: false,
             search_gen: 0,
             search_loading: false,
@@ -708,6 +879,9 @@ impl MiDWorkspace {
         if idx >= self.tabs.len() {
             return;
         }
+        self.flush_dirty_tabs_silently();
+        self.slash_open = false;
+        self.table_edit_cell = None;
         self.nav = ActiveNav::Notes;
         self.active_tab = Some(idx);
         if self.tabs[idx].kind == NoteKind::Todo {
@@ -716,7 +890,7 @@ impl MiDWorkspace {
             self.input_focus = InputFocus::TodoTitle;
         } else {
             self.input_focus = InputFocus::Editor;
-            if self.editor_mode != EditorMode::Edit {
+            if matches!(self.editor_mode, EditorMode::Dual | EditorMode::View) {
                 let vault = &self.vault;
                 self.tabs[idx].ensure_preview_cache(vault);
             }
@@ -781,28 +955,44 @@ impl MiDWorkspace {
         }
     }
 
-    /// Native popup menu for the `+` (Add) button: Note, Todo Note, or Folder.
+    /// Native popup menu for the `+` (Add) button: Note (.md), Plain Text (.txt), Todo Note, or Folder.
+    /// Runs outside any GPUI entity borrow to prevent re-entrant `RefCell already borrowed` panics!
     pub fn show_add_menu(
         &mut self,
         pos: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = [
+        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
+            return;
+        };
+        let win_handle = window.window_handle();
+        let entries = vec![
             NativeMenuEntry::item(1, self.tr("ctx.new_note"), "n", true),
-            NativeMenuEntry::item(2, self.tr("ctx.new_todo_note"), "", true),
+            NativeMenuEntry::item(2, self.tr("ctx.new_txt_note"), "", true),
+            NativeMenuEntry::item(3, self.tr("ctx.new_todo_note"), "", true),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(3, self.tr("ctx.new_folder"), "", true),
+            NativeMenuEntry::item(4, self.tr("ctx.new_folder"), "", true),
         ];
-        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
-            match chosen {
-                1 => self.create_note_in_folder(None, cx),
-                2 => self.create_todo_in_folder(None, cx),
-                3 => self.create_and_rename_folder(None, cx),
-                _ => {}
-            }
-            cx.notify();
-        }
+        cx.spawn(async move |this, cx| {
+            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
+            let Some(chosen) = chosen else {
+                return;
+            };
+            let _ = cx.update_window(win_handle, |_, _window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    match chosen {
+                        1 => ws.create_note_in_folder(None, cx),
+                        2 => ws.create_txt_in_folder(None, cx),
+                        3 => ws.create_todo_in_folder(None, cx),
+                        4 => ws.create_and_rename_folder(None, cx),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     /// Apply structured YAML property changes to the active Markdown note and save.
@@ -1065,16 +1255,19 @@ impl MiDWorkspace {
         self.active_tab.and_then(|i| self.tabs.get_mut(i))
     }
 
-    /// Rebuild cached flattened sidebar rows for O(visible) `uniform_list` rendering.
+    /// Rebuild cached flattened sidebar rows for O(visible) `uniform_list` rendering,
+    /// respecting user-configured wildcard hidden patterns.
     pub fn rebuild_sidebar_rows(&mut self) {
         self.sidebar_rows.clear();
         let filter = self.sidebar_filter.text.trim().to_lowercase();
+        let hidden = &self.config.hidden_patterns;
         if filter.is_empty() {
             flatten_folder_node(
                 &self.vault.tree,
                 0,
                 &self.collapsed_folders,
                 &self.vault,
+                hidden,
                 &mut self.sidebar_rows,
             );
         } else {
@@ -1084,6 +1277,7 @@ impl MiDWorkspace {
                 .notes
                 .iter()
                 .enumerate()
+                .filter(|(_, note)| !is_hidden_by_patterns(&note.rel_path, &note.file_name, hidden))
                 .filter_map(|(idx, note)| {
                     let s1 = fuzzy_score_lower(&filter, &note.rel_path);
                     let s2 = fuzzy_score_lower(&filter, &note.title);
@@ -1116,7 +1310,11 @@ impl MiDWorkspace {
     }
 
     pub fn show_sort_menu(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        let entries = [
+        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
+            return;
+        };
+        let win_handle = window.window_handle();
+        let entries = vec![
             NativeMenuEntry::checked_item(
                 1,
                 self.tr("sort.modified"),
@@ -1133,16 +1331,25 @@ impl MiDWorkspace {
                 self.file_sort == FileSortOrder::NameAsc,
             ),
         ];
-        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
-            let next = match chosen {
-                1 => FileSortOrder::ModifiedDesc,
-                2 => FileSortOrder::CreatedDesc,
-                3 => FileSortOrder::NameAsc,
-                _ => return,
+        cx.spawn(async move |this, cx| {
+            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
+            let Some(chosen) = chosen else {
+                return;
             };
-            self.set_file_sort(next, cx);
-            cx.notify();
-        }
+            let _ = cx.update_window(win_handle, |_, _window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    let next = match chosen {
+                        1 => FileSortOrder::ModifiedDesc,
+                        2 => FileSortOrder::CreatedDesc,
+                        3 => FileSortOrder::NameAsc,
+                        _ => return,
+                    };
+                    ws.set_file_sort(next, cx);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_folder_collapsed(&mut self, rel: &str) {
@@ -1181,15 +1388,17 @@ impl MiDWorkspace {
         }
     }
 
-    /// Update tab metadata immediately; update preview immediately for small docs or debounced for large docs.
+    /// Update tab metadata immediately, schedule debounced silent auto-save (prevents data loss on crash/power loss),
+    /// and update preview immediately for small docs or debounced for large docs.
     pub fn sync_active_tab_after_edit(&mut self, cx: &mut Context<Self>) {
         let Some(idx) = self.active_tab else {
             return;
         };
         self.tabs[idx].ensure_meta_cache();
         self.tabs[idx].scroll_cursor_into_view();
+        self.schedule_auto_save(cx);
 
-        if self.editor_mode == EditorMode::Edit {
+        if matches!(self.editor_mode, EditorMode::Edit | EditorMode::Merged) {
             return;
         }
 
@@ -1217,6 +1426,670 @@ impl MiDWorkspace {
             });
         })
         .detach();
+    }
+
+    /// Silently flush all dirty open tabs to disk (called by auto-save timer, tab switch, close, and sync).
+    pub fn flush_dirty_tabs_silently(&mut self) {
+        for tab in &mut self.tabs {
+            if tab.kind == NoteKind::Todo || !tab.buffer.dirty {
+                continue;
+            }
+            let content = tab.buffer.to_text();
+            if self.vault.update_note_content(&tab.rel_path, content).is_ok() {
+                tab.buffer.dirty = false;
+            }
+        }
+    }
+
+    /// Debounced 600ms silent auto-save so edits are persisted continuously without manual Cmd+S.
+    pub fn schedule_auto_save(&mut self, cx: &mut Context<Self>) {
+        self.auto_save_gen = self.auto_save_gen.wrapping_add(1);
+        let gen_id = self.auto_save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(AUTO_SAVE_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.auto_save_gen != gen_id {
+                    return;
+                }
+                ws.flush_dirty_tabs_silently();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Bound to `Cmd+S` / `Ctrl+S`: immediately flushes any unsaved edits and triggers WebDAV/Git Sync!
+    pub fn save_and_sync(&mut self, cx: &mut Context<Self>) {
+        self.flush_dirty_tabs_silently();
+        if self.is_viewing_todos() {
+            self.todos.save();
+            self.sync_active_todo_to_vault();
+        }
+        if self.config.sync.mode != SyncMode::Off {
+            self.trigger_sync(cx);
+        } else {
+            self.notify_toast(self.tr("editor.autosaved"), cx);
+        }
+    }
+
+    /// Run WebDAV or Git sync on the background executor, auto-merging non-overlapping edits and
+    /// popping up the manual Conflict Resolution Modal if overlapping edits cannot be auto-merged.
+    pub fn trigger_sync(&mut self, cx: &mut Context<Self>) {
+        if self.sync_in_progress {
+            return;
+        }
+        if self.config.sync.mode == SyncMode::Off {
+            self.notify_toast("Configure WebDAV or Git in Settings first", cx);
+            return;
+        }
+        self.flush_dirty_tabs_silently();
+        if self.is_viewing_todos() {
+            self.todos.save();
+            self.sync_active_todo_to_vault();
+        }
+        self.sync_in_progress = true;
+        self.set_toast(self.tr("editor.syncing"));
+        let vault_root = self.vault.root.clone();
+        let sync_cfg = self.config.sync.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { run_sync(&vault_root, &sync_cfg) })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                ws.sync_in_progress = false;
+                match res {
+                    Ok(report) => {
+                        if !report.changed_files.is_empty() {
+                            ws.reload_external_changes(&report.changed_files);
+                        }
+                        if !report.conflicts.is_empty() {
+                            ws.pending_conflicts = report.conflicts;
+                            ws.notify_toast(
+                                format!(
+                                    "{} — {} conflict(s) require resolution",
+                                    report.summary,
+                                    ws.pending_conflicts.len()
+                                ),
+                                cx,
+                            );
+                        } else {
+                            ws.notify_toast(report.summary, cx);
+                        }
+                    }
+                    Err(err) => ws.notify_toast(err, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn resolve_active_conflict(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
+        if self.pending_conflicts.is_empty() {
+            return;
+        }
+        let conflict = self.pending_conflicts.remove(0);
+        let rel = conflict.rel_path.clone();
+        let vault_root = self.vault.root.clone();
+        let cfg = self.config.sync.clone();
+        match resolve_conflict(&vault_root, &cfg, &conflict, choice) {
+            Ok(_) => {
+                self.reload_external_changes(&[rel.clone()]);
+                self.notify_toast(format!("Resolved conflict: {}", rel), cx);
+            }
+            Err(err) => {
+                self.pending_conflicts.insert(0, conflict);
+                self.notify_toast(err, cx);
+            }
+        }
+    }
+
+    /// Hot-reload vault entries and any open tabs whose files were modified by Sync or AI tools.
+    pub fn reload_external_changes(&mut self, changed_files: &[String]) {
+        let mut need_sidebar_rebuild = false;
+        for rel in changed_files {
+            let abs = self.vault.root.join(rel);
+            if !abs.exists() {
+                continue;
+            }
+            if self.vault.note(rel).is_none() {
+                if self.vault.ensure_file_registered(&abs, self.file_sort).is_some() {
+                    need_sidebar_rebuild = true;
+                }
+            } else if let Ok(content) = std::fs::read_to_string(&abs) {
+                let _ = self.vault.update_note_content(rel, content.clone());
+                if self.active_todo_rel.as_deref() == Some(rel.as_str()) {
+                    self.todos = TodoStore::load_from_file(abs.clone());
+                }
+                for tab in &mut self.tabs {
+                    if tab.rel_path == *rel {
+                        tab.buffer.replace_all_text(&content);
+                        tab.buffer.dirty = false;
+                        tab.cached_meta_version = 0;
+                        tab.cached_blocks_version = 0;
+                        tab.ensure_meta_cache();
+                        let vault_ref = &self.vault;
+                        tab.ensure_preview_cache(vault_ref);
+                    }
+                }
+            }
+        }
+        if need_sidebar_rebuild {
+            self.rebuild_sidebar_rows();
+        }
+    }
+
+    pub fn toggle_pin_note(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let pinned = self.vault.toggle_pin(rel_path, self.file_sort);
+        self.rebuild_sidebar_rows();
+        let msg = match (self.effective_language(), pinned) {
+            (Language::Zh, true) => format!("已置顶 {}", rel_path),
+            (Language::Zh, false) => format!("已取消置顶 {}", rel_path),
+            (Language::En, true) => format!("Pinned {}", rel_path),
+            (Language::En, false) => format!("Unpinned {}", rel_path),
+        };
+        self.notify_toast(msg, cx);
+    }
+
+    pub fn create_txt_in_folder(&mut self, folder_rel: Option<&str>, cx: &mut Context<Self>) {
+        self.nav = ActiveNav::Notes;
+        self.ensure_sidebar_open();
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_filter.clear();
+        if let Some(dir) = folder_rel {
+            self.collapsed_folders.remove(dir);
+        }
+
+        match self.vault.create_txt_in_folder(folder_rel, self.file_sort) {
+            Ok(created_rel) => {
+                self.rebuild_sidebar_rows();
+                self.open_note(&created_rel, None);
+                self.start_renaming(&created_rel);
+                if let Some(row_idx) = self.sidebar_rows.iter().position(|r| {
+                    matches!(r, SidebarRow::File { rel_path, .. } if rel_path == &created_rel)
+                }) {
+                    self.sidebar_scroll_handle
+                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                }
+            }
+            Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
+    // --- Slash (`/`) Quick-Insert Menu ---
+
+    pub fn filtered_slash_commands(&self) -> Vec<SlashCommandItem> {
+        let all = slash_command_items(self.effective_language());
+        let q = self.slash_query.trim().to_lowercase();
+        if q.is_empty() {
+            return all;
+        }
+        all.into_iter()
+            .filter(|item| {
+                item.id.contains(&q)
+                    || item.label.to_lowercase().contains(&q)
+                    || item.keywords.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    pub fn close_slash_menu(&mut self) {
+        self.slash_open = false;
+        self.slash_query.clear();
+        self.slash_selected = 0;
+    }
+
+    pub fn sync_slash_query_from_buffer(&mut self) {
+        if !self.slash_open {
+            return;
+        }
+        let Some(tab) = self.active_tab_ref() else {
+            self.close_slash_menu();
+            return;
+        };
+        let line = tab
+            .buffer
+            .lines
+            .get(tab.buffer.row)
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let chars: Vec<char> = line.chars().collect();
+        if tab.buffer.col <= self.slash_start_col
+            || chars.get(self.slash_start_col) != Some(&'/')
+        {
+            self.close_slash_menu();
+            return;
+        }
+        let query: String = chars[self.slash_start_col + 1..tab.buffer.col.min(chars.len())]
+            .iter()
+            .collect();
+        if query.contains(' ') {
+            self.close_slash_menu();
+            return;
+        }
+        self.slash_query = query;
+        let len = self.filtered_slash_commands().len();
+        if len == 0 {
+            self.slash_selected = 0;
+        } else {
+            self.slash_selected = self.slash_selected.min(len - 1);
+        }
+    }
+
+    pub fn apply_slash_command(&mut self, cmd_id: &str, cx: &mut Context<Self>) {
+        let start_col = self.slash_start_col;
+        self.close_slash_menu();
+
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let row = self.tabs[idx].buffer.row;
+        let cur_col = self.tabs[idx].buffer.col;
+        let line = self.tabs[idx]
+            .buffer
+            .lines
+            .get(row)
+            .cloned()
+            .unwrap_or_default();
+        let chars: Vec<char> = line.chars().collect();
+        let s = start_col.min(chars.len());
+        let e = cur_col.min(chars.len()).max(s);
+        let prefix: String = chars[..s].iter().collect();
+        let suffix: String = chars[e..].iter().collect();
+
+        let (replacement, cursor_back_chars, new_rows): (&str, usize, Option<Vec<String>>) =
+            match cmd_id {
+                "h1" => ("# ", 0, None),
+                "h2" => ("## ", 0, None),
+                "h3" => ("### ", 0, None),
+                "quote" => ("> ", 0, None),
+                "todo" => ("- [ ] ", 0, None),
+                "bullet" => ("- ", 0, None),
+                "hr" => ("---", 0, None),
+                "math" => ("$x$", 1, None),
+                "code" => ("", 0, Some(vec!["```".into(), String::new(), "```".into()])),
+                "math_block" => ("", 0, Some(vec!["$$".into(), String::new(), "$$".into()])),
+                "table" => (
+                    "",
+                    0,
+                    Some(vec![
+                        "| Column 1 | Column 2 | Column 3 |".into(),
+                        "| --- | --- | --- |".into(),
+                        "|  |  |  |".into(),
+                        "|  |  |  |".into(),
+                    ]),
+                ),
+                _ => return,
+            };
+
+        if let Some(block_lines) = new_rows {
+            let mut full_lines = self.tabs[idx].buffer.lines.clone();
+            let trimmed_prefix = prefix.trim().to_string();
+            let mut insert_at = row;
+            if trimmed_prefix.is_empty() && suffix.trim().is_empty() {
+                full_lines.remove(row);
+            } else {
+                full_lines[row] = format!("{}{}", prefix, suffix);
+                insert_at = row + 1;
+            }
+            for (offset, bl) in block_lines.iter().enumerate() {
+                full_lines.insert(insert_at + offset, bl.clone());
+            }
+            let next_doc = full_lines.join("\n");
+            self.tabs[idx].buffer.replace_all_text(&next_doc);
+            let target_row = (insert_at + 1).min(self.tabs[idx].buffer.lines.len().saturating_sub(1));
+            self.tabs[idx].buffer.set_cursor(target_row, 0);
+            if cmd_id == "table" {
+                self.sync_active_tab_after_edit(cx);
+                self.start_edit_table_cell(insert_at, 1, 0, cx);
+                return;
+            }
+        } else {
+            let mut full_lines = self.tabs[idx].buffer.lines.clone();
+            full_lines[row] = format!("{}{}{}", prefix, replacement, suffix);
+            let next_doc = full_lines.join("\n");
+            self.tabs[idx].buffer.replace_all_text(&next_doc);
+            let new_col = (prefix.chars().count() + replacement.chars().count())
+                .saturating_sub(cursor_back_chars);
+            self.tabs[idx].buffer.set_cursor(row, new_col);
+        }
+
+        self.sync_active_tab_after_edit(cx);
+    }
+
+    // --- Interactive Visual Table Editor ---
+
+    pub fn toggle_checkbox_on_line(&mut self, tab_idx: usize, row_idx: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let Some(line) = tab.buffer.lines.get(row_idx).cloned() else {
+            return;
+        };
+        let updated = if line.contains("- [ ] ") {
+            line.replacen("- [ ] ", "- [x] ", 1)
+        } else if line.contains("- [x] ") {
+            line.replacen("- [x] ", "- [ ] ", 1)
+        } else if line.contains("- [X] ") {
+            line.replacen("- [X] ", "- [ ] ", 1)
+        } else {
+            return;
+        };
+        let mut lines = tab.buffer.lines.clone();
+        lines[row_idx] = updated;
+        tab.buffer.replace_all_text(&lines.join("\n"));
+        self.sync_active_tab_after_edit(cx);
+    }
+
+    pub fn start_edit_table_cell(
+        &mut self,
+        table_start_row: usize,
+        row_in_table: usize,
+        col_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.table_edit_cell.is_some() {
+            self.commit_table_cell(cx);
+        }
+        let Some(tab) = self.active_tab_ref() else {
+            return;
+        };
+        let tables = find_table_blocks(&tab.buffer.lines);
+        let Some(tbl) = tables.into_iter().find(|t| t.start_row == table_start_row) else {
+            return;
+        };
+        let current_val = if row_in_table == 0 {
+            tbl.headers.get(col_idx).cloned().unwrap_or_default()
+        } else {
+            tbl.rows
+                .get(row_in_table - 1)
+                .and_then(|r| r.get(col_idx))
+                .cloned()
+                .unwrap_or_default()
+        };
+        self.table_edit_cell = Some((table_start_row, row_in_table, col_idx));
+        self.table_cell_input.set_text(current_val);
+        self.input_focus = InputFocus::TableCell;
+    }
+
+    pub fn cancel_table_cell(&mut self) {
+        self.table_edit_cell = None;
+        self.table_cell_input.clear();
+        self.input_focus = InputFocus::Editor;
+    }
+
+    pub fn commit_table_cell(&mut self, cx: &mut Context<Self>) {
+        let Some((start_row, row_in_table, col_idx)) = self.table_edit_cell.take() else {
+            return;
+        };
+        let new_val = self.table_cell_input.text.clone();
+        self.table_cell_input.clear();
+        self.input_focus = InputFocus::Editor;
+
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let tables = find_table_blocks(&self.tabs[idx].buffer.lines);
+        let Some(mut tbl) = tables.into_iter().find(|t| t.start_row == start_row) else {
+            return;
+        };
+        if row_in_table == 0 {
+            if col_idx >= tbl.headers.len() {
+                tbl.headers.resize(col_idx + 1, String::new());
+            }
+            tbl.headers[col_idx] = new_val;
+        } else {
+            let ri = row_in_table - 1;
+            if ri < tbl.rows.len() {
+                if col_idx >= tbl.rows[ri].len() {
+                    tbl.rows[ri].resize(col_idx + 1, String::new());
+                }
+                tbl.rows[ri][col_idx] = new_val;
+            }
+        }
+        self.replace_table_lines(tbl.start_row, tbl.end_row, &tbl.headers, &tbl.rows, cx);
+    }
+
+    pub fn commit_table_cell_and_next(&mut self, cx: &mut Context<Self>) {
+        let Some((start_row, row_in_table, col_idx)) = self.table_edit_cell else {
+            return;
+        };
+        self.commit_table_cell(cx);
+        let Some(tab) = self.active_tab_ref() else {
+            return;
+        };
+        let tables = find_table_blocks(&tab.buffer.lines);
+        let Some(tbl) = tables.into_iter().find(|t| t.start_row == start_row) else {
+            return;
+        };
+        let cols = tbl.headers.len().max(1);
+        let total_rows = tbl.rows.len() + 1;
+        let (next_r, next_c) = if col_idx + 1 < cols {
+            (row_in_table, col_idx + 1)
+        } else if row_in_table + 1 < total_rows {
+            (row_in_table + 1, 0)
+        } else {
+            return;
+        };
+        self.start_edit_table_cell(start_row, next_r, next_c, cx);
+    }
+
+    pub fn add_table_row(&mut self, start_row: usize, _end_row: usize, cx: &mut Context<Self>) {
+        if self.table_edit_cell.is_some() {
+            self.commit_table_cell(cx);
+        }
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let tables = find_table_blocks(&self.tabs[idx].buffer.lines);
+        let Some(mut tbl) = tables.into_iter().find(|t| t.start_row == start_row) else {
+            return;
+        };
+        let cols = tbl.headers.len().max(1);
+        tbl.rows.push(vec![String::new(); cols]);
+        let new_row_in_table = tbl.rows.len();
+        self.replace_table_lines(tbl.start_row, tbl.end_row, &tbl.headers, &tbl.rows, cx);
+        self.start_edit_table_cell(start_row, new_row_in_table, 0, cx);
+    }
+
+    pub fn add_table_col(&mut self, start_row: usize, _end_row: usize, cx: &mut Context<Self>) {
+        if self.table_edit_cell.is_some() {
+            self.commit_table_cell(cx);
+        }
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let tables = find_table_blocks(&self.tabs[idx].buffer.lines);
+        let Some(mut tbl) = tables.into_iter().find(|t| t.start_row == start_row) else {
+            return;
+        };
+        let new_col = tbl.headers.len();
+        tbl.headers.push(format!("Col {}", new_col + 1));
+        for row in &mut tbl.rows {
+            row.push(String::new());
+        }
+        self.replace_table_lines(tbl.start_row, tbl.end_row, &tbl.headers, &tbl.rows, cx);
+        self.start_edit_table_cell(start_row, 0, new_col, cx);
+    }
+
+    pub fn delete_table_row(
+        &mut self,
+        start_row: usize,
+        _end_row: usize,
+        body_row_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_table_cell();
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let tables = find_table_blocks(&self.tabs[idx].buffer.lines);
+        let Some(mut tbl) = tables.into_iter().find(|t| t.start_row == start_row) else {
+            return;
+        };
+        if body_row_idx < tbl.rows.len() {
+            tbl.rows.remove(body_row_idx);
+            self.replace_table_lines(tbl.start_row, tbl.end_row, &tbl.headers, &tbl.rows, cx);
+        }
+    }
+
+    pub fn delete_table_col(
+        &mut self,
+        start_row: usize,
+        _end_row: usize,
+        col_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_table_cell();
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let tables = find_table_blocks(&self.tabs[idx].buffer.lines);
+        let Some(mut tbl) = tables.into_iter().find(|t| t.start_row == start_row) else {
+            return;
+        };
+        if tbl.headers.len() <= 1 || col_idx >= tbl.headers.len() {
+            return;
+        }
+        tbl.headers.remove(col_idx);
+        for row in &mut tbl.rows {
+            if col_idx < row.len() {
+                row.remove(col_idx);
+            }
+        }
+        self.replace_table_lines(tbl.start_row, tbl.end_row, &tbl.headers, &tbl.rows, cx);
+    }
+
+    fn replace_table_lines(
+        &mut self,
+        start_row: usize,
+        end_row: usize,
+        headers: &[String],
+        rows: &[Vec<String>],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let mut lines = self.tabs[idx].buffer.lines.clone();
+        if start_row >= lines.len() || end_row >= lines.len() || start_row > end_row {
+            return;
+        }
+        let replacement = serialize_markdown_table(headers, rows);
+        lines.splice(start_row..=end_row, replacement);
+        self.tabs[idx].buffer.replace_all_text(&lines.join("\n"));
+        self.sync_active_tab_after_edit(cx);
+    }
+
+    // --- Right-Side AI Chat Sidebar ---
+
+    pub fn toggle_ai_sidebar(&mut self, _cx: &mut Context<Self>) {
+        self.ai_sidebar_open = !self.ai_sidebar_open;
+        if self.ai_sidebar_open {
+            self.input_focus = InputFocus::AiChat;
+        } else if self.input_focus == InputFocus::AiChat {
+            self.input_focus = InputFocus::Editor;
+        }
+    }
+
+    pub fn send_ai_message(&mut self, cx: &mut Context<Self>) {
+        if self.ai_loading {
+            return;
+        }
+        let prompt = self.ai_input.text.trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        self.flush_dirty_tabs_silently();
+        self.ai_input.clear();
+        let history = self.ai_messages.clone();
+        self.ai_messages.push(AiChatMessage {
+            role: AiRole::User,
+            content: prompt.clone(),
+            tool_trace: Vec::new(),
+        });
+        self.ai_loading = true;
+
+        let cfg = self.config.ai.clone();
+        let vault_root = self.vault.root.clone();
+        let todo_file = self.todos.file_path.clone();
+        let active_note = self.active_tab_ref().map(|t| ActiveNoteSnapshot {
+            rel_path: t.rel_path.clone(),
+            content: t.buffer.to_text(),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    run_agent_turn(
+                        &cfg,
+                        &vault_root,
+                        &todo_file,
+                        active_note.as_ref(),
+                        &history,
+                        &prompt,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                ws.ai_loading = false;
+                match res {
+                    Ok(run) => {
+                        if !run.modified_files.is_empty() {
+                            ws.reload_external_changes(&run.modified_files);
+                        }
+                        if run.todo_modified {
+                            ws.todos = TodoStore::load_from_file(ws.todos.file_path.clone());
+                        }
+                        let reply = if run.assistant_reply.is_empty() {
+                            "(No text response)".to_string()
+                        } else {
+                            run.assistant_reply
+                        };
+                        ws.ai_messages.push(AiChatMessage {
+                            role: AiRole::Assistant,
+                            content: reply,
+                            tool_trace: run.tool_trace,
+                        });
+                    }
+                    Err(err) => {
+                        ws.ai_messages.push(AiChatMessage {
+                            role: AiRole::Assistant,
+                            content: format!("⚠ {}", err),
+                            tool_trace: Vec::new(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn commit_settings_inputs(&mut self) {
+        self.config.hidden_patterns = self
+            .settings_hidden_input
+            .text
+            .split([',', '，', ';', '\n'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.config.sync.webdav_url = self.settings_webdav_url.text.trim().to_string();
+        self.config.sync.webdav_user = self.settings_webdav_user.text.trim().to_string();
+        self.config.sync.webdav_password = self.settings_webdav_pass.text.clone();
+        self.config.sync.git_remote = self.settings_git_remote.text.trim().to_string();
+        self.config.ai.base_url = self.settings_ai_base_url.text.trim().to_string();
+        self.config.ai.api_key = self.settings_ai_api_key.text.trim().to_string();
+        self.config.ai.model = self.settings_ai_model.text.trim().to_string();
+        self.config.save();
+        self.rebuild_sidebar_rows();
     }
 
     /// Non-blocking two-phase background vault loader:
@@ -1355,6 +2228,9 @@ impl MiDWorkspace {
     }
 
     pub fn open_note(&mut self, rel_path: &str, jump_line: Option<usize>) {
+        self.flush_dirty_tabs_silently();
+        self.slash_open = false;
+        self.table_edit_cell = None;
         self.search_open = false;
         self.nav = ActiveNav::Notes;
 
@@ -1449,6 +2325,7 @@ impl MiDWorkspace {
         if idx >= self.tabs.len() {
             return;
         }
+        self.flush_dirty_tabs_silently();
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.active_tab = None;
@@ -1895,6 +2772,16 @@ impl MiDWorkspace {
             InputFocus::PropNewKey => Some(&mut self.prop_new_key),
             InputFocus::PropNewVal => Some(&mut self.prop_new_val),
             InputFocus::PropEditVal => Some(&mut self.prop_edit_val),
+            InputFocus::TableCell => Some(&mut self.table_cell_input),
+            InputFocus::AiChat => Some(&mut self.ai_input),
+            InputFocus::SettingsHidden => Some(&mut self.settings_hidden_input),
+            InputFocus::SettingsWebDavUrl => Some(&mut self.settings_webdav_url),
+            InputFocus::SettingsWebDavUser => Some(&mut self.settings_webdav_user),
+            InputFocus::SettingsWebDavPass => Some(&mut self.settings_webdav_pass),
+            InputFocus::SettingsGitRemote => Some(&mut self.settings_git_remote),
+            InputFocus::SettingsAiBaseUrl => Some(&mut self.settings_ai_base_url),
+            InputFocus::SettingsAiApiKey => Some(&mut self.settings_ai_api_key),
+            InputFocus::SettingsAiModel => Some(&mut self.settings_ai_model),
             InputFocus::Editor => None,
         }
     }
@@ -2189,32 +3076,48 @@ impl MiDWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = [
+        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
+            return;
+        };
+        let win_handle = window.window_handle();
+        let folder = folder_rel.to_string();
+        let entries = vec![
             NativeMenuEntry::item(1, self.tr("ctx.new_note"), "", true),
-            NativeMenuEntry::item(2, self.tr("ctx.new_todo_note"), "", true),
-            NativeMenuEntry::item(3, self.tr("ctx.new_subfolder"), "", true),
+            NativeMenuEntry::item(2, self.tr("ctx.new_txt_note"), "", true),
+            NativeMenuEntry::item(3, self.tr("ctx.new_todo_note"), "", true),
+            NativeMenuEntry::item(4, self.tr("ctx.new_subfolder"), "", true),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(4, self.tr("ctx.rename_folder"), "", true),
-            NativeMenuEntry::item(5, self.tr("ctx.reveal_finder"), "", true),
+            NativeMenuEntry::item(5, self.tr("ctx.rename_folder"), "", true),
+            NativeMenuEntry::item(6, self.tr("ctx.reveal_finder"), "", true),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(6, self.tr("ctx.delete_folder"), "", true),
+            NativeMenuEntry::item(7, self.tr("ctx.delete_folder"), "", true),
         ];
 
-        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
-            match chosen {
-                1 => self.create_note_in_folder(Some(folder_rel), cx),
-                2 => self.create_todo_in_folder(Some(folder_rel), cx),
-                3 => self.create_and_rename_folder(Some(folder_rel), cx),
-                4 => self.start_renaming_folder(folder_rel),
-                5 => {
-                    let abs = self.vault.root.join(folder_rel);
-                    reveal_in_file_manager(&abs);
-                }
-                6 => self.confirm_delete_folder(folder_rel.to_string(), window, cx),
-                _ => {}
-            }
-            cx.notify();
-        }
+        cx.spawn(async move |this, cx| {
+            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
+            let Some(chosen) = chosen else {
+                return;
+            };
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    match chosen {
+                        1 => ws.create_note_in_folder(Some(&folder), cx),
+                        2 => ws.create_txt_in_folder(Some(&folder), cx),
+                        3 => ws.create_todo_in_folder(Some(&folder), cx),
+                        4 => ws.create_and_rename_folder(Some(&folder), cx),
+                        5 => ws.start_renaming_folder(&folder),
+                        6 => {
+                            let abs = ws.vault.root.join(&folder);
+                            reveal_in_file_manager(&abs);
+                        }
+                        7 => ws.confirm_delete_folder(folder, window, cx),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn reveal_active_in_finder(&mut self, cx: &mut Context<Self>) {
@@ -2234,6 +3137,10 @@ impl MiDWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
+            return;
+        };
+        let win_handle = window.window_handle();
         let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) else {
             return;
         };
@@ -2242,8 +3149,9 @@ impl MiDWorkspace {
             .and_then(|t| t.selected_preview_text())
             .is_some();
         let is_bookmarked = self.vault.bookmarks.contains(&rel);
+        let is_pinned = self.vault.pins.contains(&rel);
 
-        let entries = [
+        let entries = vec![
             NativeMenuEntry::item(1, self.tr("ctx.copy"), "c", has_selection),
             NativeMenuEntry::item(2, self.tr("ctx.copy_all"), "", true),
             NativeMenuEntry::item(3, self.tr("ctx.select_all"), "a", true),
@@ -2261,6 +3169,16 @@ impl MiDWorkspace {
             NativeMenuEntry::item(5, self.tr("ctx.switch_edit"), "", true),
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(
+                10,
+                if is_pinned {
+                    self.tr("ctx.unpin_note")
+                } else {
+                    self.tr("ctx.pin_note")
+                },
+                "",
+                true,
+            ),
+            NativeMenuEntry::item(
                 6,
                 if is_bookmarked {
                     self.tr("ctx.remove_bookmark")
@@ -2276,50 +3194,62 @@ impl MiDWorkspace {
             NativeMenuEntry::item(9, self.tr("ctx.delete_note"), "", true),
         ];
 
-        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
-            match chosen {
-                1 => self.handle_copy(cx),
-                2 => {
-                    if let Some(tab) = self.active_tab_ref() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(tab.cached_raw.clone()));
-                        self.notify_toast("Copied full note", cx);
+        cx.spawn(async move |this, cx| {
+            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
+            let Some(chosen) = chosen else {
+                return;
+            };
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    match chosen {
+                        1 => ws.handle_copy(cx),
+                        2 => {
+                            if let Some(tab) = ws.active_tab_ref() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    tab.cached_raw.clone(),
+                                ));
+                                ws.notify_toast("Copied full note", cx);
+                            }
+                        }
+                        3 => {
+                            if let Some(tab) = ws.active_tab_mut() {
+                                tab.select_all_preview();
+                            }
+                        }
+                        4 => {
+                            let target = if ws.editor_mode == EditorMode::View {
+                                EditorMode::Dual
+                            } else {
+                                EditorMode::View
+                            };
+                            ws.set_editor_mode(target);
+                        }
+                        5 => ws.set_editor_mode(EditorMode::Edit),
+                        10 => ws.toggle_pin_note(&rel, cx),
+                        6 => {
+                            let added = ws.vault.toggle_bookmark(&rel);
+                            ws.notify_toast(
+                                if added {
+                                    format!("Bookmarked {}", rel)
+                                } else {
+                                    format!("Removed bookmark {}", rel)
+                                },
+                                cx,
+                            );
+                        }
+                        7 => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(rel));
+                            ws.notify_toast("Copied note path", cx);
+                        }
+                        8 => ws.reveal_active_in_finder(cx),
+                        9 => ws.confirm_delete_note(rel, window, cx),
+                        _ => {}
                     }
-                }
-                3 => {
-                    if let Some(tab) = self.active_tab_mut() {
-                        tab.select_all_preview();
-                    }
-                }
-                4 => {
-                    let target = if self.editor_mode == EditorMode::View {
-                        EditorMode::Dual
-                    } else {
-                        EditorMode::View
-                    };
-                    self.set_editor_mode(target);
-                }
-                5 => self.set_editor_mode(EditorMode::Edit),
-                6 => {
-                    let added = self.vault.toggle_bookmark(&rel);
-                    self.notify_toast(
-                        if added {
-                            format!("Bookmarked {}", rel)
-                        } else {
-                            format!("Removed bookmark {}", rel)
-                        },
-                        cx,
-                    );
-                }
-                7 => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(rel));
-                    self.notify_toast("Copied note path", cx);
-                }
-                8 => self.reveal_active_in_finder(cx),
-                9 => self.confirm_delete_note(rel, window, cx),
-                _ => {}
-            }
-            cx.notify();
-        }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn show_editor_context_menu(
@@ -2328,11 +3258,16 @@ impl MiDWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
+            return;
+        };
+        let win_handle = window.window_handle();
         let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) else {
             return;
         };
         let is_bookmarked = self.vault.bookmarks.contains(&rel);
-        let entries = [
+        let is_pinned = self.vault.pins.contains(&rel);
+        let entries = vec![
             NativeMenuEntry::item(1, self.tr("ctx.cut_line"), "x", true),
             NativeMenuEntry::item(2, self.tr("ctx.copy_line"), "c", true),
             NativeMenuEntry::item(3, self.tr("ctx.paste"), "v", true),
@@ -2341,7 +3276,17 @@ impl MiDWorkspace {
             NativeMenuEntry::item(5, self.tr("ctx.undo"), "z", true),
             NativeMenuEntry::item(6, self.tr("ctx.redo"), "", true),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(7, self.tr("ctx.save"), "s", true),
+            NativeMenuEntry::item(7, self.tr("menu.save"), "s", true),
+            NativeMenuEntry::item(
+                12,
+                if is_pinned {
+                    self.tr("ctx.unpin_note")
+                } else {
+                    self.tr("ctx.pin_note")
+                },
+                "",
+                true,
+            ),
             NativeMenuEntry::item(
                 8,
                 if is_bookmarked {
@@ -2367,43 +3312,53 @@ impl MiDWorkspace {
             NativeMenuEntry::item(11, self.tr("ctx.delete_note"), "", true),
         ];
 
-        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
-            match chosen {
-                1 => self.handle_cut(cx),
-                2 => self.handle_copy(cx),
-                3 => self.handle_paste(cx),
-                4 => self.paste_image_explicit(cx),
-                5 => {
-                    if let Some(idx) = self.active_tab {
-                        self.tabs[idx].buffer.undo();
-                        self.sync_active_tab_after_edit(cx);
+        cx.spawn(async move |this, cx| {
+            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
+            let Some(chosen) = chosen else {
+                return;
+            };
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    match chosen {
+                        1 => ws.handle_cut(cx),
+                        2 => ws.handle_copy(cx),
+                        3 => ws.handle_paste(cx),
+                        4 => ws.paste_image_explicit(cx),
+                        5 => {
+                            if let Some(idx) = ws.active_tab {
+                                ws.tabs[idx].buffer.undo();
+                                ws.sync_active_tab_after_edit(cx);
+                            }
+                        }
+                        6 => {
+                            if let Some(idx) = ws.active_tab {
+                                ws.tabs[idx].buffer.redo();
+                                ws.sync_active_tab_after_edit(cx);
+                            }
+                        }
+                        7 => ws.save_and_sync(cx),
+                        12 => ws.toggle_pin_note(&rel, cx),
+                        8 => {
+                            let added = ws.vault.toggle_bookmark(&rel);
+                            ws.notify_toast(
+                                if added {
+                                    format!("Bookmarked {}", rel)
+                                } else {
+                                    format!("Removed bookmark {}", rel)
+                                },
+                                cx,
+                            );
+                        }
+                        9 => ws.toggle_vim(cx),
+                        10 => ws.reveal_active_in_finder(cx),
+                        11 => ws.confirm_delete_note(rel, window, cx),
+                        _ => {}
                     }
-                }
-                6 => {
-                    if let Some(idx) = self.active_tab {
-                        self.tabs[idx].buffer.redo();
-                        self.sync_active_tab_after_edit(cx);
-                    }
-                }
-                7 => self.save_active_note(cx),
-                8 => {
-                    let added = self.vault.toggle_bookmark(&rel);
-                    self.notify_toast(
-                        if added {
-                            format!("Bookmarked {}", rel)
-                        } else {
-                            format!("Removed bookmark {}", rel)
-                        },
-                        cx,
-                    );
-                }
-                9 => self.toggle_vim(cx),
-                10 => self.reveal_active_in_finder(cx),
-                11 => self.confirm_delete_note(rel, window, cx),
-                _ => {}
-            }
-            cx.notify();
-        }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn show_sidebar_file_context_menu(
@@ -2413,10 +3368,26 @@ impl MiDWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
+            return;
+        };
+        let win_handle = window.window_handle();
+        let rel = rel_path.to_string();
         let is_bookmarked = self.vault.bookmarks.contains(rel_path);
-        let entries = [
+        let is_pinned = self.vault.pins.contains(rel_path);
+        let entries = vec![
             NativeMenuEntry::item(1, self.tr("ctx.open_note"), "", true),
             NativeMenuEntry::item(2, self.tr("ctx.rename"), "", true),
+            NativeMenuEntry::item(
+                8,
+                if is_pinned {
+                    self.tr("ctx.unpin_note")
+                } else {
+                    self.tr("ctx.pin_note")
+                },
+                "",
+                true,
+            ),
             NativeMenuEntry::item(
                 3,
                 if is_bookmarked {
@@ -2432,39 +3403,51 @@ impl MiDWorkspace {
             NativeMenuEntry::item(5, self.tr("ctx.reveal_finder"), "", true),
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(6, self.tr("ctx.new_note"), "n", true),
+            NativeMenuEntry::item(9, self.tr("ctx.new_txt_note"), "", true),
             NativeMenuEntry::item(7, self.tr("ctx.delete_note"), "", true),
         ];
 
-        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
-            match chosen {
-                1 => self.open_note(rel_path, None),
-                2 => self.start_renaming(rel_path),
-                3 => {
-                    let added = self.vault.toggle_bookmark(rel_path);
-                    self.notify_toast(
-                        if added {
-                            format!("Bookmarked {}", rel_path)
-                        } else {
-                            format!("Unbookmarked {}", rel_path)
-                        },
-                        cx,
-                    );
-                }
-                4 => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(rel_path.to_string()));
-                    self.notify_toast("Copied relative path", cx);
-                }
-                5 => {
-                    if let Some(note) = self.vault.note(rel_path) {
-                        reveal_in_file_manager(&note.abs_path);
+        cx.spawn(async move |this, cx| {
+            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
+            let Some(chosen) = chosen else {
+                return;
+            };
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    match chosen {
+                        1 => ws.open_note(&rel, None),
+                        2 => ws.start_renaming(&rel),
+                        8 => ws.toggle_pin_note(&rel, cx),
+                        3 => {
+                            let added = ws.vault.toggle_bookmark(&rel);
+                            ws.notify_toast(
+                                if added {
+                                    format!("Bookmarked {}", rel)
+                                } else {
+                                    format!("Unbookmarked {}", rel)
+                                },
+                                cx,
+                            );
+                        }
+                        4 => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(rel));
+                            ws.notify_toast("Copied relative path", cx);
+                        }
+                        5 => {
+                            if let Some(note) = ws.vault.note(&rel) {
+                                reveal_in_file_manager(&note.abs_path);
+                            }
+                        }
+                        6 => ws.create_and_rename_note(cx),
+                        9 => ws.create_txt_in_folder(None, cx),
+                        7 => ws.confirm_delete_note(rel, window, cx),
+                        _ => {}
                     }
-                }
-                6 => self.create_and_rename_note(cx),
-                7 => self.confirm_delete_note(rel_path.to_string(), window, cx),
-                _ => {}
-            }
-            cx.notify();
-        }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn handle_paste(&mut self, cx: &mut Context<Self>) {
@@ -2485,6 +3468,9 @@ impl MiDWorkspace {
                     }
                     InputFocus::SidebarFilter => {
                         self.rebuild_sidebar_rows();
+                    }
+                    f if Self::is_settings_input_focus(f) => {
+                        self.commit_settings_inputs();
                     }
                     _ => {}
                 }
@@ -2640,9 +3626,6 @@ impl MiDWorkspace {
     }
 
     fn active_ime_target(&self) -> Option<(&str, Range<usize>, Option<Range<usize>>)> {
-        if self.settings_open {
-            return None;
-        }
         if self.palette_open {
             return Some((
                 &self.palette_query.text,
@@ -2669,6 +3652,16 @@ impl MiDWorkspace {
             InputFocus::PropNewKey => Some(&self.prop_new_key),
             InputFocus::PropNewVal => Some(&self.prop_new_val),
             InputFocus::PropEditVal => Some(&self.prop_edit_val),
+            InputFocus::TableCell => Some(&self.table_cell_input),
+            InputFocus::AiChat => Some(&self.ai_input),
+            InputFocus::SettingsHidden => Some(&self.settings_hidden_input),
+            InputFocus::SettingsWebDavUrl => Some(&self.settings_webdav_url),
+            InputFocus::SettingsWebDavUser => Some(&self.settings_webdav_user),
+            InputFocus::SettingsWebDavPass => Some(&self.settings_webdav_pass),
+            InputFocus::SettingsGitRemote => Some(&self.settings_git_remote),
+            InputFocus::SettingsAiBaseUrl => Some(&self.settings_ai_base_url),
+            InputFocus::SettingsAiApiKey => Some(&self.settings_ai_api_key),
+            InputFocus::SettingsAiModel => Some(&self.settings_ai_model),
             InputFocus::Editor => None,
         };
         if let Some(inp) = inp {
@@ -2677,6 +3670,9 @@ impl MiDWorkspace {
                 inp.selection_byte_range(),
                 inp.marked_range.clone(),
             ));
+        }
+        if self.settings_open {
+            return None;
         }
         if self.nav == ActiveNav::Notes && self.editor_mode != EditorMode::View {
             if let Some(tab) = self.active_tab_ref() {
@@ -2692,6 +3688,20 @@ impl MiDWorkspace {
         None
     }
 
+    fn is_settings_input_focus(focus: InputFocus) -> bool {
+        matches!(
+            focus,
+            InputFocus::SettingsHidden
+                | InputFocus::SettingsWebDavUrl
+                | InputFocus::SettingsWebDavUser
+                | InputFocus::SettingsWebDavPass
+                | InputFocus::SettingsGitRemote
+                | InputFocus::SettingsAiBaseUrl
+                | InputFocus::SettingsAiApiKey
+                | InputFocus::SettingsAiModel
+        )
+    }
+
     fn has_active_ime_marked(&self) -> bool {
         self.active_ime_target()
             .and_then(|(_, _, marked)| marked)
@@ -2705,12 +3715,41 @@ impl MiDWorkspace {
         let key_char = ks.key_char.as_deref();
         let primary = is_primary_mod(mods);
 
-        // Close Settings popup on Escape
+        // Settings popup keyboard handling (allows full editing of Sync / AI / Hidden wildcard inputs!)
         if self.settings_open {
             if key == "escape" {
+                self.commit_settings_inputs();
                 self.settings_open = false;
+                if Self::is_settings_input_focus(self.input_focus) {
+                    self.input_focus = InputFocus::Editor;
+                }
                 cx.stop_propagation();
                 cx.notify();
+                return;
+            }
+            if Self::is_settings_input_focus(self.input_focus) {
+                if primary && !matches!(key, "left" | "right" | "backspace" | "delete" | "home" | "end") {
+                    return;
+                }
+                if self.has_active_ime_marked() {
+                    return;
+                }
+                if key == "enter" {
+                    self.commit_settings_inputs();
+                    self.notify_toast("Settings saved", cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if TextInputState::handles_key(key) {
+                    if let Some(inp) = self.focused_text_input_mut() {
+                        if inp.handle_key(key, key_char, mods) {
+                            self.commit_settings_inputs();
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
             }
             return;
         }
@@ -2974,11 +4013,97 @@ impl MiDWorkspace {
                     cx.notify();
                 }
             }
+            InputFocus::TableCell => {
+                let handled = if key == "enter" {
+                    self.commit_table_cell(cx);
+                    true
+                } else if key == "tab" {
+                    self.commit_table_cell_and_next(cx);
+                    true
+                } else if key == "escape" {
+                    self.cancel_table_cell();
+                    true
+                } else if TextInputState::handles_key(key) {
+                    self.table_cell_input.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            InputFocus::AiChat => {
+                let handled = if key == "enter" && !mods.shift {
+                    self.send_ai_message(cx);
+                    true
+                } else if key == "escape" {
+                    self.input_focus = InputFocus::Editor;
+                    true
+                } else if TextInputState::handles_key(key) {
+                    self.ai_input.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            InputFocus::SettingsHidden
+            | InputFocus::SettingsWebDavUrl
+            | InputFocus::SettingsWebDavUser
+            | InputFocus::SettingsWebDavPass
+            | InputFocus::SettingsGitRemote
+            | InputFocus::SettingsAiBaseUrl
+            | InputFocus::SettingsAiApiKey
+            | InputFocus::SettingsAiModel => {}
             InputFocus::Palette => {}
             InputFocus::Editor => {
                 if self.nav != ActiveNav::Notes || self.editor_mode == EditorMode::View {
                     return;
                 }
+                // Handle active Slash (`/`) Quick-Insert Menu navigation first
+                if self.slash_open {
+                    let cmds = self.filtered_slash_commands();
+                    match key {
+                        "escape" => {
+                            self.close_slash_menu();
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "up" => {
+                            self.slash_selected = self.slash_selected.saturating_sub(1);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "down" => {
+                            if !cmds.is_empty() {
+                                self.slash_selected = (self.slash_selected + 1).min(cmds.len() - 1);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        "enter" | "tab" => {
+                            if let Some(chosen) = cmds.get(self.slash_selected) {
+                                let id = chosen.id;
+                                self.apply_slash_command(id, cx);
+                            } else {
+                                self.close_slash_menu();
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 let Some(idx) = self.active_tab else {
                     return;
                 };
@@ -2997,18 +4122,23 @@ impl MiDWorkspace {
                 }
                 if self.tabs[idx].buffer.version != prev_version {
                     self.sync_active_tab_after_edit(cx);
+                    self.sync_slash_query_from_buffer();
                 } else if self.tabs[idx].buffer.row != prev_row {
+                    self.close_slash_menu();
                     self.tabs[idx].scroll_cursor_into_view();
                 }
                 match res {
                     VimCommandResult::None => {}
-                    VimCommandResult::Save => self.save_active_note(cx),
+                    VimCommandResult::Save => self.save_and_sync(cx),
                     VimCommandResult::QuitTab => self.close_tab(idx),
                     VimCommandResult::SaveAndQuit => {
-                        self.save_active_note(cx);
+                        self.save_and_sync(cx);
                         self.close_tab(idx);
                     }
                     VimCommandResult::SwitchMode("edit") => self.set_editor_mode(EditorMode::Edit),
+                    VimCommandResult::SwitchMode("merged") => {
+                        self.set_editor_mode(EditorMode::Merged)
+                    }
                     VimCommandResult::SwitchMode("dual") => self.set_editor_mode(EditorMode::Dual),
                     VimCommandResult::SwitchMode("view") => self.set_editor_mode(EditorMode::View),
                     VimCommandResult::SwitchMode(_) => {}
@@ -3366,7 +4496,7 @@ impl MiDWorkspace {
                     ),
             )
             .child(
-                // Right: Mode capsule pill segmented control (+ Windows Controls on Windows)
+                // Right: Mode capsule pill (Edit | Merged | Dual | View) + AI Sidebar toggle (+ Windows Controls)
                 div()
                     .flex()
                     .items_center()
@@ -3384,8 +4514,47 @@ impl MiDWorkspace {
                             .border_1()
                             .border_color(t.border_glass)
                             .child(self.mode_pill("edit", self.tr("mode.edit"), EditorMode::Edit, cx))
+                            .child(self.mode_pill(
+                                "merged",
+                                self.tr("mode.merged"),
+                                EditorMode::Merged,
+                                cx,
+                            ))
                             .child(self.mode_pill("dual", self.tr("mode.dual"), EditorMode::Dual, cx))
                             .child(self.mode_pill("view", self.tr("mode.view"), EditorMode::View, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-ai-sidebar-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .border_1()
+                            .when(self.ai_sidebar_open, |el| {
+                                el.bg(t.accent_soft).border_color(t.accent_primary)
+                            })
+                            .when(!self.ai_sidebar_open, |el| {
+                                el.bg(t.tab_track_bg)
+                                    .border_color(t.border_glass)
+                                    .hover(|s| s.bg(t.bg_glass_hover))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_ai_sidebar(cx);
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                Icon::Sparkles,
+                                px(14.5),
+                                if self.ai_sidebar_open {
+                                    t.accent_primary
+                                } else {
+                                    t.text_secondary
+                                },
+                            )),
                     )
                     .when(cfg!(target_os = "windows"), |el| {
                         el.child(self.render_windows_controls(is_maximized))
@@ -3592,7 +4761,11 @@ impl MiDWorkspace {
                 cx.stop_propagation();
             }))
             .on_click(cx.listener(|this, _, _, cx| {
+                this.commit_settings_inputs();
                 this.settings_open = false;
+                if Self::is_settings_input_focus(this.input_focus) {
+                    this.input_focus = InputFocus::Editor;
+                }
                 cx.notify();
             }))
             .child(
@@ -4028,6 +5201,249 @@ impl MiDWorkspace {
                                             ),
                                     ),
                             )
+                            // Hidden Files & Folders (Wildcard filter rules)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(self.tr("settings.hidden_section")),
+                                    )
+                                    .child(self.render_settings_text_field(
+                                        "settings-hidden-in",
+                                        &self.settings_hidden_input,
+                                        self.tr("settings.hidden_placeholder"),
+                                        InputFocus::SettingsHidden,
+                                        false,
+                                        cx,
+                                    )),
+                            )
+                            // Sync (WebDAV / Git)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(9.0))
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child(self.tr("settings.sync_section")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .p(px(2.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(t.bg_sidebar)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                                    .children(
+                                                        [
+                                                            (SyncMode::Off, self.tr("settings.sync_off")),
+                                                            (SyncMode::WebDav, self.tr("settings.sync_webdav")),
+                                                            (SyncMode::Git, self.tr("settings.sync_git")),
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|(m, lbl)| {
+                                                            let active = self.config.sync.mode == m;
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "sync-mode-{:?}",
+                                                                    m
+                                                                )))
+                                                                .px(px(10.0))
+                                                                .py(px(3.5))
+                                                                .rounded(px(5.0))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .when(active, |el| {
+                                                                    el.bg(t.accent_soft)
+                                                                        .text_color(t.accent_primary)
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                })
+                                                                .when(!active, |el| {
+                                                                    el.text_color(t.text_muted)
+                                                                        .hover(|s| {
+                                                                            s.text_color(
+                                                                                t.text_primary,
+                                                                            )
+                                                                        })
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.config.sync.mode = m;
+                                                                        this.config.save();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(lbl)
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(self.config.sync.mode == SyncMode::WebDav, |el| {
+                                        el.child(self.render_settings_text_field(
+                                            "settings-dav-url",
+                                            &self.settings_webdav_url,
+                                            self.tr("settings.webdav_url"),
+                                            InputFocus::SettingsWebDavUrl,
+                                            false,
+                                            cx,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(8.0))
+                                                .child(div().flex_1().min_w_0().child(
+                                                    self.render_settings_text_field(
+                                                        "settings-dav-user",
+                                                        &self.settings_webdav_user,
+                                                        self.tr("settings.webdav_user"),
+                                                        InputFocus::SettingsWebDavUser,
+                                                        false,
+                                                        cx,
+                                                    ),
+                                                ))
+                                                .child(div().flex_1().min_w_0().child(
+                                                    self.render_settings_text_field(
+                                                        "settings-dav-pass",
+                                                        &self.settings_webdav_pass,
+                                                        self.tr("settings.webdav_pass"),
+                                                        InputFocus::SettingsWebDavPass,
+                                                        true,
+                                                        cx,
+                                                    ),
+                                                )),
+                                        )
+                                    })
+                                    .when(self.config.sync.mode == SyncMode::Git, |el| {
+                                        el.child(self.render_settings_text_field(
+                                            "settings-git-remote",
+                                            &self.settings_git_remote,
+                                            self.tr("settings.git_remote"),
+                                            InputFocus::SettingsGitRemote,
+                                            false,
+                                            cx,
+                                        ))
+                                    })
+                                    .when(self.config.sync.mode != SyncMode::Off, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .justify_end()
+                                                .child(
+                                                    div()
+                                                        .id("settings-sync-now")
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .px(px(12.0))
+                                                        .py(px(5.5))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.accent_primary)
+                                                        .text_color(rgb(0xffffff))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.commit_settings_inputs();
+                                                            this.trigger_sync(cx);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(icon(
+                                                            Icon::Refresh,
+                                                            px(12.5),
+                                                            rgb(0xffffff),
+                                                        ))
+                                                        .child(self.tr("editor.sync_now")),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            // AI Chat (OpenAI-Compatible)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(icon(Icon::Sparkles, px(14.0), t.accent_primary))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child(self.tr("settings.ai_section")),
+                                            ),
+                                    )
+                                    .child(self.render_settings_text_field(
+                                        "settings-ai-url",
+                                        &self.settings_ai_base_url,
+                                        self.tr("settings.ai_base_url"),
+                                        InputFocus::SettingsAiBaseUrl,
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(8.0))
+                                            .child(div().flex_1().min_w_0().child(
+                                                self.render_settings_text_field(
+                                                    "settings-ai-key",
+                                                    &self.settings_ai_api_key,
+                                                    self.tr("settings.ai_api_key"),
+                                                    InputFocus::SettingsAiApiKey,
+                                                    true,
+                                                    cx,
+                                                ),
+                                            ))
+                                            .child(div().w(px(180.0)).flex_shrink_0().child(
+                                                self.render_settings_text_field(
+                                                    "settings-ai-model",
+                                                    &self.settings_ai_model,
+                                                    self.tr("settings.ai_model"),
+                                                    InputFocus::SettingsAiModel,
+                                                    false,
+                                                    cx,
+                                                ),
+                                            )),
+                                    ),
+                            )
                             // Keyboard Shortcuts
                             .child(
                                 div()
@@ -4120,6 +5536,287 @@ impl MiDWorkspace {
                             }),
                     ),
             )
+    }
+
+    fn render_settings_text_field(
+        &self,
+        id: &'static str,
+        input: &TextInputState,
+        placeholder: &'static str,
+        focus_target: InputFocus,
+        masked: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let focused = self.input_focus == focus_target;
+        let masked_preview = if masked && !focused && !input.text.is_empty() {
+            Some("•".repeat(input.text.chars().count().min(20)))
+        } else {
+            None
+        };
+
+        div()
+            .id(id)
+            .relative()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .px(px(9.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .bg(t.bg_input)
+            .border_1()
+            .border_color(if focused {
+                t.accent_primary
+            } else {
+                t.border_strong
+            })
+            .cursor_text()
+            .text_xs()
+            .when(focused, |d| {
+                d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.focus_handle.focus(window);
+                this.input_focus = focus_target;
+                cx.notify();
+            }))
+            .child(if let Some(dots) = masked_preview {
+                div()
+                    .text_color(t.text_secondary)
+                    .child(dots)
+                    .into_any_element()
+            } else {
+                input
+                    .render_content(placeholder, focused, t, px(14.0))
+                    .into_any_element()
+            })
+    }
+
+    /// Manual Conflict Resolution Modal when automatic 3-way merge encounters overlapping edits.
+    fn render_conflict_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let Some(conflict) = self.pending_conflicts.first() else {
+            return div().into_any_element();
+        };
+        let remaining = self.pending_conflicts.len();
+        let rel = conflict.rel_path.clone();
+        let local_preview: String = conflict.local_text.chars().take(2400).collect();
+        let remote_preview: String = conflict.remote_text.chars().take(2400).collect();
+
+        div()
+            .id("conflict-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_center()
+            .p(px(28.0))
+            .bg(rgba(0x00000078))
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .id("conflict-modal")
+                    .flex()
+                    .flex_col()
+                    .w(px(780.0))
+                    .max_h(px(580.0))
+                    .rounded(px(12.0))
+                    .bg(t.bg_canvas)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(18.0))
+                            .py(px(12.0))
+                            .rounded_t(px(11.0))
+                            .bg(t.bg_elevated)
+                            .border_b_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.tag_emergency)
+                                            .child(format!(
+                                                "{} ({}) — {}",
+                                                self.tr("conflict.title"),
+                                                remaining,
+                                                rel
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_muted)
+                                            .child(self.tr("conflict.subtitle")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .gap(px(10.0))
+                            .p(px(14.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .bg(t.bg_elevated)
+                                            .border_b_1()
+                                            .border_color(t.border_subtle)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.accent_primary)
+                                            .child(self.tr("conflict.local")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("conflict-local-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .p(px(10.0))
+                                            .bg(t.bg_code)
+                                            .font_family("monospace")
+                                            .text_xs()
+                                            .text_color(t.text_primary)
+                                            .child(local_preview),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .bg(t.bg_elevated)
+                                            .border_b_1()
+                                            .border_color(t.border_subtle)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.tag_important)
+                                            .child(self.tr("conflict.remote")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("conflict-remote-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .p(px(10.0))
+                                            .bg(t.bg_code)
+                                            .font_family("monospace")
+                                            .text_xs()
+                                            .text_color(t.text_primary)
+                                            .child(remote_preview),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .rounded_b(px(11.0))
+                            .bg(t.bg_elevated)
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .id("conflict-keep-local")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.accent_primary)
+                                    .text_color(rgb(0xffffff))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resolve_active_conflict(ConflictChoice::KeepLocal, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("conflict.keep_local")),
+                            )
+                            .child(
+                                div()
+                                    .id("conflict-use-remote")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_sidebar)
+                                    .border_1()
+                                    .border_color(t.border_strong)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .text_color(t.text_primary)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resolve_active_conflict(ConflictChoice::UseRemote, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("conflict.use_remote")),
+                            )
+                            .child(
+                                div()
+                                    .id("conflict-keep-both")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.accent_soft)
+                                    .hover(|s| s.bg(t.bg_selected))
+                                    .text_color(t.accent_primary)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resolve_active_conflict(ConflictChoice::KeepBoth, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("conflict.keep_both")),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4344,7 +6041,7 @@ impl EntityInputHandler for MiDWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_open {
+        if self.settings_open && !Self::is_settings_input_focus(self.input_focus) {
             return;
         }
         if self.palette_open {
@@ -4377,6 +6074,7 @@ impl EntityInputHandler for MiDWorkspace {
                     self.palette_selected = 0;
                     self.refresh_palette_results();
                 }
+                f if Self::is_settings_input_focus(f) => self.commit_settings_inputs(),
                 _ => {}
             }
             cx.notify();
@@ -4386,10 +6084,36 @@ impl EntityInputHandler for MiDWorkspace {
         if self.nav == ActiveNav::Notes && self.editor_mode != EditorMode::View {
             if let Some(idx) = self.active_tab {
                 if self.tabs[idx].buffer.accepts_ime_input() {
+                    let prev_col = self.tabs[idx].buffer.col;
+                    let is_md = self.tabs[idx].kind == NoteKind::Markdown;
                     let range_utf8 = range_utf16
                         .map(|r| utf16_range_to_utf8(self.tabs[idx].buffer.ime_active_text(), r));
                     self.tabs[idx].buffer.ime_replace_text(range_utf8, text);
                     self.sync_active_tab_after_edit(cx);
+
+                    // Open Slash (`/`) Quick-Insert Menu when typing `/` at line start or after whitespace
+                    if is_md && text == "/" {
+                        let line = self.tabs[idx]
+                            .buffer
+                            .lines
+                            .get(self.tabs[idx].buffer.row)
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        let prev_ch = if prev_col == 0 {
+                            None
+                        } else {
+                            line.chars().nth(prev_col - 1)
+                        };
+                        if prev_ch.is_none() || prev_ch.is_some_and(|c| c.is_whitespace()) {
+                            self.slash_open = true;
+                            self.slash_query.clear();
+                            self.slash_selected = 0;
+                            self.slash_start_col = prev_col;
+                        }
+                    } else if self.slash_open {
+                        self.sync_slash_query_from_buffer();
+                    }
+
                     cx.notify();
                 }
             }
@@ -4404,7 +6128,7 @@ impl EntityInputHandler for MiDWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_open {
+        if self.settings_open && !Self::is_settings_input_focus(self.input_focus) {
             return;
         }
         let new_sel_utf8 = new_selected_range_utf16.map(|r| utf16_range_to_utf8(new_text, r));
@@ -4441,6 +6165,7 @@ impl EntityInputHandler for MiDWorkspace {
                     self.palette_selected = 0;
                     self.refresh_palette_results();
                 }
+                f if Self::is_settings_input_focus(f) => self.commit_settings_inputs(),
                 _ => {}
             }
             cx.notify();
@@ -4553,7 +6278,7 @@ impl Render for MiDWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::NewPlainTextNote, _, cx| {
-                this.create_and_rename_note(cx);
+                this.create_txt_in_folder(None, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::OpenVault, _, cx| {
@@ -4563,7 +6288,7 @@ impl Render for MiDWorkspace {
                 this.pick_assets_folder_dialog(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::SaveNote, _, cx| {
-                this.save_active_note(cx);
+                this.save_and_sync(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::CloseTab, _, cx| {
@@ -4643,8 +6368,16 @@ impl Render for MiDWorkspace {
                 this.toggle_sidebar(cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &actions::ToggleAiSidebar, _, cx| {
+                this.toggle_ai_sidebar(cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &actions::ModeEdit, _, cx| {
                 this.set_editor_mode(EditorMode::Edit);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ModeMerged, _, cx| {
+                this.set_editor_mode(EditorMode::Merged);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::ModeDual, _, cx| {
@@ -4807,6 +6540,17 @@ impl Render for MiDWorkspace {
                                     .child(self.render_statusbar(cx)),
                             ),
                     )
+                    .when(self.ai_sidebar_open, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .h_full()
+                                .pt(px(2.0))
+                                .pr(px(10.0))
+                                .pb(px(10.0))
+                                .child(self.render_ai_sidebar(cx)),
+                        )
+                    })
             })
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
@@ -4816,6 +6560,9 @@ impl Render for MiDWorkspace {
             })
             .when(self.settings_open, |el| {
                 el.child(self.render_settings_overlay(cx))
+            })
+            .when(!self.pending_conflicts.is_empty(), |el| {
+                el.child(self.render_conflict_overlay(cx))
             })
     }
 }
@@ -4851,9 +6598,13 @@ fn flatten_folder_node(
     depth: usize,
     collapsed_folders: &BTreeSet<String>,
     vault: &Vault,
+    hidden_patterns: &[String],
     out: &mut Vec<SidebarRow>,
 ) {
     for folder in &node.folders {
+        if is_hidden_by_patterns(&folder.rel_path, &folder.name, hidden_patterns) {
+            continue;
+        }
         let collapsed = collapsed_folders.contains(&folder.rel_path);
         out.push(SidebarRow::Folder {
             name: folder.name.clone(),
@@ -4863,11 +6614,21 @@ fn flatten_folder_node(
             file_count: folder.total_files,
         });
         if !collapsed {
-            flatten_folder_node(folder, depth + 1, collapsed_folders, vault, out);
+            flatten_folder_node(
+                folder,
+                depth + 1,
+                collapsed_folders,
+                vault,
+                hidden_patterns,
+                out,
+            );
         }
     }
     for file_rel in &node.files {
         if let Some(note) = vault.note(file_rel) {
+            if is_hidden_by_patterns(&note.rel_path, &note.file_name, hidden_patterns) {
+                continue;
+            }
             out.push(SidebarRow::File {
                 rel_path: note.rel_path.clone(),
                 file_name: note.file_name.clone(),

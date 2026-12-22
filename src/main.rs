@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod ai;
 mod config;
 mod i18n;
 mod icons;
@@ -8,6 +9,7 @@ mod macos_menu;
 mod macos_vibrancy;
 mod parser;
 mod search;
+mod sync;
 mod text_input;
 mod theme;
 mod todo;

@@ -121,6 +121,7 @@ pub struct Vault {
     pub tree: FolderNode,
     pub tags: BTreeMap<String, Vec<String>>,
     pub bookmarks: BTreeSet<String>,
+    pub pins: BTreeSet<String>,
 }
 
 impl Vault {
@@ -149,6 +150,7 @@ impl Vault {
             },
             tags: BTreeMap::new(),
             bookmarks: BTreeSet::new(),
+            pins: BTreeSet::new(),
         }
     }
 
@@ -242,16 +244,26 @@ impl Vault {
         }
 
         vault.notes = entries;
-        vault.resort(FileSortOrder::ModifiedDesc);
         vault.load_bookmarks();
+        vault.load_pins();
+        vault.resort(FileSortOrder::ModifiedDesc);
         vault
     }
 
-    /// Re-sort vault notes and folder tree according to `order`.
+    /// Re-sort vault notes and folder tree according to `order` (pinned files always appear first).
     pub fn resort(&mut self, order: FileSortOrder) {
-        self.notes.sort_by(|a, b| compare_notes(a, b, order));
+        let pins = &self.pins;
+        self.notes
+            .sort_by(|a, b| compare_notes(a, b, order, pins));
         self.rebuild_note_index();
-        self.tree = build_folder_tree(&self.name, &self.notes, &self.note_index, &self.folders, order);
+        self.tree = build_folder_tree(
+            &self.name,
+            &self.notes,
+            &self.note_index,
+            &self.folders,
+            &self.pins,
+            order,
+        );
     }
 
     pub fn indexing_jobs(&self) -> Vec<(String, PathBuf, NoteKind)> {
@@ -521,6 +533,30 @@ impl Vault {
         self.create_note_with_order(&candidate, &initial, order)
     }
 
+    /// Create a unique plain-text `Untitled.txt` inside `folder_rel` (or vault root if `None`).
+    pub fn create_txt_in_folder(
+        &mut self,
+        folder_rel: Option<&str>,
+        order: FileSortOrder,
+    ) -> Result<String, String> {
+        let prefix = folder_rel
+            .map(|f| f.trim_matches('/'))
+            .filter(|f| !f.is_empty());
+        let mut candidate = match prefix {
+            Some(dir) => format!("{}/Untitled.txt", dir),
+            None => "Untitled.txt".to_string(),
+        };
+        let mut n = 2usize;
+        while self.note_index.contains_key(&candidate) || self.root.join(&candidate).exists() {
+            candidate = match prefix {
+                Some(dir) => format!("{}/Untitled {}.txt", dir, n),
+                None => format!("Untitled {}.txt", n),
+            };
+            n += 1;
+        }
+        self.create_note_with_order(&candidate, "", order)
+    }
+
     /// Create a unique `Untitled.md` (or `Untitled 2.md`, ...) immediately in the vault root.
     #[cfg(test)]
     pub fn create_untitled_note(&mut self, order: FileSortOrder) -> Result<String, String> {
@@ -624,6 +660,24 @@ impl Vault {
             self.bookmarks = updated_bms;
             self.save_bookmarks();
         }
+        // Update pins
+        let mut pin_changed = false;
+        let updated_pins: BTreeSet<String> = self
+            .pins
+            .iter()
+            .map(|p| {
+                if let Some(rest) = p.strip_prefix(&old_prefix) {
+                    pin_changed = true;
+                    format!("{}{}", new_prefix, rest)
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        if pin_changed {
+            self.pins = updated_pins;
+            self.save_pins();
+        }
         // Update explicit folder registry
         let updated_folders: BTreeSet<String> = self
             .folders
@@ -679,6 +733,12 @@ impl Vault {
         self.bookmarks.retain(|p| !p.starts_with(&prefix));
         if self.bookmarks.len() != prev_bm_len {
             self.save_bookmarks();
+        }
+
+        let prev_pin_len = self.pins.len();
+        self.pins.retain(|p| !p.starts_with(&prefix));
+        if self.pins.len() != prev_pin_len {
+            self.save_pins();
         }
 
         self.folders.retain(|f| f != clean && !f.starts_with(&prefix));
@@ -834,6 +894,12 @@ impl Vault {
             self.save_bookmarks();
         }
 
+        // Update pins if pinned
+        if self.pins.remove(old_rel) {
+            self.pins.insert(new_rel.clone());
+            self.save_pins();
+        }
+
         self.resort(order);
         Ok((new_rel, new_kind))
     }
@@ -857,6 +923,10 @@ impl Vault {
 
         if self.bookmarks.remove(rel_path) {
             self.save_bookmarks();
+        }
+
+        if self.pins.remove(rel_path) {
+            self.save_pins();
         }
 
         self.resort(order);
@@ -921,6 +991,45 @@ impl Vault {
                 .collect(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&file) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    fn pins_path(&self) -> PathBuf {
+        self.root.join(".mid-pins.json")
+    }
+
+    fn load_pins(&mut self) {
+        self.pins.clear();
+        let path = self.pins_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+                for p in list {
+                    if !p.is_empty() {
+                        self.pins.insert(p.replace('\\', "/"));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn toggle_pin(&mut self, rel_path: &str, order: FileSortOrder) -> bool {
+        let pinned = if self.pins.contains(rel_path) {
+            self.pins.remove(rel_path);
+            false
+        } else {
+            self.pins.insert(rel_path.to_string());
+            true
+        };
+        self.save_pins();
+        self.resort(order);
+        pinned
+    }
+
+    fn save_pins(&self) {
+        let path = self.pins_path();
+        let list: Vec<&String> = self.pins.iter().collect();
+        if let Ok(json) = serde_json::to_string_pretty(&list) {
             let _ = fs::write(path, json);
         }
     }
@@ -1118,8 +1227,73 @@ fn collect_folder_paths(node: &FolderNode, out: &mut Vec<String>) {
     }
 }
 
-fn compare_notes(a: &NoteEntry, b: &NoteEntry, order: FileSortOrder) -> std::cmp::Ordering {
-    match order {
+/// Simple glob / wildcard matching (`*` matches 0+ chars, `?` matches 1 char), case-insensitive.
+pub fn matches_wildcard(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.trim().to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    if p.is_empty() {
+        return false;
+    }
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Returns `true` if a file or folder should be hidden by any user-configured wildcard rule.
+/// Checks both the full `rel_path`, every path segment, and `name`.
+pub fn is_hidden_by_patterns(rel_path: &str, name: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    for pat in patterns {
+        let pat = pat.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if matches_wildcard(pat, name) || matches_wildcard(pat, rel_path) {
+            return true;
+        }
+        if !pat.contains('/') {
+            for seg in rel_path.split('/') {
+                if !seg.is_empty() && matches_wildcard(pat, seg) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn compare_notes(
+    a: &NoteEntry,
+    b: &NoteEntry,
+    order: FileSortOrder,
+    pins: &BTreeSet<String>,
+) -> std::cmp::Ordering {
+    let a_pin = pins.contains(&a.rel_path);
+    let b_pin = pins.contains(&b.rel_path);
+    b_pin.cmp(&a_pin).then_with(|| match order {
         FileSortOrder::ModifiedDesc => b
             .modified_secs
             .cmp(&a.modified_secs)
@@ -1132,7 +1306,7 @@ fn compare_notes(a: &NoteEntry, b: &NoteEntry, order: FileSortOrder) -> std::cmp
             .then_with(|| cmp_ignore_ascii_case(&a.file_name, &b.file_name)),
         FileSortOrder::NameAsc => cmp_ignore_ascii_case(&a.file_name, &b.file_name)
             .then_with(|| cmp_ignore_ascii_case(&a.rel_path, &b.rel_path)),
-    }
+    })
 }
 
 fn build_folder_tree(
@@ -1140,6 +1314,7 @@ fn build_folder_tree(
     notes: &[NoteEntry],
     note_index: &HashMap<String, usize>,
     explicit_folders: &BTreeSet<String>,
+    pins: &BTreeSet<String>,
     order: FileSortOrder,
 ) -> FolderNode {
     let mut root = FolderNode {
@@ -1164,7 +1339,7 @@ fn build_folder_tree(
         insert_into_tree(&mut root, &parts, &note.rel_path, "");
     }
 
-    sort_and_count_tree(&mut root, notes, note_index, order);
+    sort_and_count_tree(&mut root, notes, note_index, pins, order);
     root
 }
 
@@ -1227,6 +1402,7 @@ fn sort_and_count_tree(
     node: &mut FolderNode,
     notes: &[NoteEntry],
     note_index: &HashMap<String, usize>,
+    pins: &BTreeSet<String>,
     order: FileSortOrder,
 ) -> (usize, i64, i64) {
     let mut total = node.files.len();
@@ -1240,7 +1416,8 @@ fn sort_and_count_tree(
         }
     }
     for f in &mut node.folders {
-        let (sub_total, sub_mod, sub_cre) = sort_and_count_tree(f, notes, note_index, order);
+        let (sub_total, sub_mod, sub_cre) =
+            sort_and_count_tree(f, notes, note_index, pins, order);
         total += sub_total;
         max_mod = max_mod.max(sub_mod);
         max_cre = max_cre.max(sub_cre);
@@ -1250,7 +1427,7 @@ fn sort_and_count_tree(
         let na = note_index.get(a).and_then(|&i| notes.get(i));
         let nb = note_index.get(b).and_then(|&i| notes.get(i));
         match (na, nb) {
-            (Some(a), Some(b)) => compare_notes(a, b, order),
+            (Some(a), Some(b)) => compare_notes(a, b, order, pins),
             _ => cmp_ignore_ascii_case(a, b),
         }
     });
@@ -1370,6 +1547,43 @@ mod tests {
         assert_eq!(deleted, vec!["Projects/Untitled.md"]);
         assert!(vault.note("Projects/Untitled.md").is_none());
         assert!(!tmp.join("Projects").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pins_sort_first_txt_creation_and_wildcard_hiding() {
+        let tmp = std::env::temp_dir().join(format!("mid_vault_pins_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("alpha.md"), "# Alpha").unwrap();
+        fs::write(tmp.join("zeta.md"), "# Zeta").unwrap();
+
+        let mut vault = Vault::open(tmp.clone(), "assets".to_string());
+        let txt = vault
+            .create_txt_in_folder(None, FileSortOrder::NameAsc)
+            .unwrap();
+        assert_eq!(txt, "Untitled.txt");
+        assert_eq!(vault.note(&txt).unwrap().kind, NoteKind::PlainText);
+
+        // Pin zeta.md -> must sort before alpha.md even in NameAsc order
+        assert!(vault.toggle_pin("zeta.md", FileSortOrder::NameAsc));
+        assert_eq!(vault.tree.files.first().map(|s| s.as_str()), Some("zeta.md"));
+
+        // Persist across reload
+        let mut reloaded = Vault::open(tmp.clone(), "assets".to_string());
+        reloaded.resort(FileSortOrder::NameAsc);
+        assert!(reloaded.pins.contains("zeta.md"));
+        assert_eq!(
+            reloaded.tree.files.first().map(|s| s.as_str()),
+            Some("zeta.md")
+        );
+
+        // Wildcard matching
+        let patterns = vec!["*.tmp".to_string(), "_*".to_string(), "archive/*".to_string()];
+        assert!(is_hidden_by_patterns("foo.tmp", "foo.tmp", &patterns));
+        assert!(is_hidden_by_patterns("_drafts/a.md", "a.md", &patterns));
+        assert!(is_hidden_by_patterns("archive/old.md", "old.md", &patterns));
+        assert!(!is_hidden_by_patterns("notes/alpha.md", "alpha.md", &patterns));
 
         let _ = fs::remove_dir_all(&tmp);
     }
