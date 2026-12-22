@@ -213,6 +213,7 @@ pub enum InputFocus {
     SettingsAiModel,
     SettingsHttpBind,
     SettingsHttpToken,
+    SettingsWebuiPassword,
 }
 
 #[derive(Clone, Debug)]
@@ -663,6 +664,7 @@ pub struct MiDWorkspace {
     pub settings_ai_model: TextInputState,
     pub settings_http_bind: TextInputState,
     pub settings_http_token: TextInputState,
+    pub settings_webui_password: TextInputState,
 
     // Embedded HTTP + Streamable MCP server handle & hot-reload watcher
     pub http_server: Option<HttpServerHandle>,
@@ -755,6 +757,7 @@ impl MiDWorkspace {
         let initial_ai_model = config.ai.model.clone();
         let initial_http_bind = config.http.bind.clone();
         let initial_http_token = config.http.token.clone();
+        let initial_webui_password = config.http.webui_password.clone();
         let initial_sessions = list_chat_sessions(&vault_path);
         let (initial_session_id, initial_messages) = if let Some(latest) = initial_sessions.first()
         {
@@ -841,6 +844,7 @@ impl MiDWorkspace {
             settings_ai_model: TextInputState::new(initial_ai_model),
             settings_http_bind: TextInputState::new(initial_http_bind),
             settings_http_token: TextInputState::new(initial_http_token),
+            settings_webui_password: TextInputState::new(initial_webui_password),
             http_server: None,
             http_status_msg: None,
             search_open: false,
@@ -2381,12 +2385,15 @@ impl MiDWorkspace {
             self.config.http.bind = "127.0.0.1:3927".to_string();
         }
         self.config.http.token = self.settings_http_token.text.clone();
+        self.config.http.webui_password = self.settings_webui_password.text.clone();
         self.config.save_vault_settings(&root);
         if let Some(ref srv) = self.http_server {
             srv.state.update_context(
                 root,
                 self.config.effective_device_name(),
                 self.config.http.token.clone(),
+                self.config.http.webui_enabled,
+                self.config.http.webui_password.clone(),
             );
         }
         self.rebuild_sidebar_rows();
@@ -2409,6 +2416,8 @@ impl MiDWorkspace {
             self.vault.root.clone(),
             self.config.effective_device_name(),
             self.config.http.token.clone(),
+            self.config.http.webui_enabled,
+            self.config.http.webui_password.clone(),
         ));
         match spawn_http_server(&bind, state.clone()) {
             Ok(handle) => {
@@ -2500,6 +2509,8 @@ impl MiDWorkspace {
                 path.clone(),
                 self.config.effective_device_name(),
                 self.config.http.token.clone(),
+                self.config.http.webui_enabled,
+                self.config.http.webui_password.clone(),
             );
         }
         self.vault = Vault::empty(path.clone(), assets.clone());
@@ -3188,6 +3199,7 @@ impl MiDWorkspace {
             InputFocus::SettingsAiModel => Some(&mut self.settings_ai_model),
             InputFocus::SettingsHttpBind => Some(&mut self.settings_http_bind),
             InputFocus::SettingsHttpToken => Some(&mut self.settings_http_token),
+            InputFocus::SettingsWebuiPassword => Some(&mut self.settings_webui_password),
             InputFocus::Editor => None,
         }
     }
@@ -4071,6 +4083,7 @@ impl MiDWorkspace {
             InputFocus::SettingsAiModel => Some(&self.settings_ai_model),
             InputFocus::SettingsHttpBind => Some(&self.settings_http_bind),
             InputFocus::SettingsHttpToken => Some(&self.settings_http_token),
+            InputFocus::SettingsWebuiPassword => Some(&self.settings_webui_password),
             InputFocus::Editor => None,
         };
         if let Some(inp) = inp {
@@ -4111,6 +4124,7 @@ impl MiDWorkspace {
                 | InputFocus::SettingsAiModel
                 | InputFocus::SettingsHttpBind
                 | InputFocus::SettingsHttpToken
+                | InputFocus::SettingsWebuiPassword
         )
     }
 
@@ -4474,7 +4488,8 @@ impl MiDWorkspace {
             | InputFocus::SettingsAiApiKey
             | InputFocus::SettingsAiModel
             | InputFocus::SettingsHttpBind
-            | InputFocus::SettingsHttpToken => {}
+            | InputFocus::SettingsHttpToken
+            | InputFocus::SettingsWebuiPassword => {}
             InputFocus::Palette => {}
             InputFocus::Editor => {
                 if self.nav != ActiveNav::Notes || self.editor_mode == EditorMode::View {
@@ -6042,35 +6057,72 @@ impl MiDWorkspace {
                                             )
                                             .child(
                                                 div()
-                                                    .id("settings-http-toggle")
-                                                    .px(px(10.0))
-                                                    .py(px(3.5))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .when(self.config.http.enabled, |d| {
-                                                        d.bg(t.accent_soft)
-                                                            .text_color(t.accent_primary)
-                                                    })
-                                                    .when(!self.config.http.enabled, |d| {
-                                                        d.bg(t.bg_sidebar)
-                                                            .border_1()
-                                                            .border_color(t.border_subtle)
-                                                            .text_color(t.text_muted)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.config.http.enabled =
-                                                            !this.config.http.enabled;
-                                                        this.commit_settings_inputs();
-                                                        this.restart_http_server(cx);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if self.config.http.enabled {
-                                                        self.tr("settings.http_on")
-                                                    } else {
-                                                        self.tr("settings.http_off")
-                                                    }),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .id("settings-webui-toggle")
+                                                            .px(px(9.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(6.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .when(self.config.http.webui_enabled, |d| {
+                                                                d.bg(t.accent_soft)
+                                                                    .text_color(t.accent_primary)
+                                                            })
+                                                            .when(!self.config.http.webui_enabled, |d| {
+                                                                d.bg(t.bg_sidebar)
+                                                                    .border_1()
+                                                                    .border_color(t.border_subtle)
+                                                                    .text_color(t.text_muted)
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.config.http.webui_enabled =
+                                                                    !this.config.http.webui_enabled;
+                                                                this.commit_settings_inputs();
+                                                                cx.notify();
+                                                            }))
+                                                            .child(if self.config.http.webui_enabled {
+                                                                self.tr("settings.webui_on")
+                                                            } else {
+                                                                self.tr("settings.webui_off")
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("settings-http-toggle")
+                                                            .px(px(10.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(6.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .when(self.config.http.enabled, |d| {
+                                                                d.bg(t.accent_soft)
+                                                                    .text_color(t.accent_primary)
+                                                            })
+                                                            .when(!self.config.http.enabled, |d| {
+                                                                d.bg(t.bg_sidebar)
+                                                                    .border_1()
+                                                                    .border_color(t.border_subtle)
+                                                                    .text_color(t.text_muted)
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.config.http.enabled =
+                                                                    !this.config.http.enabled;
+                                                                this.commit_settings_inputs();
+                                                                this.restart_http_server(cx);
+                                                                cx.notify();
+                                                            }))
+                                                            .child(if self.config.http.enabled {
+                                                                self.tr("settings.http_on")
+                                                            } else {
+                                                                self.tr("settings.http_off")
+                                                            }),
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -6098,6 +6150,16 @@ impl MiDWorkspace {
                                                 ),
                                             )),
                                     )
+                                    .when(self.config.http.webui_enabled, |el| {
+                                        el.child(self.render_settings_text_field(
+                                            "settings-webui-password",
+                                            &self.settings_webui_password,
+                                            self.tr("settings.webui_password"),
+                                            InputFocus::SettingsWebuiPassword,
+                                            true,
+                                            cx,
+                                        ))
+                                    })
                                     .child(
                                         div()
                                             .flex()

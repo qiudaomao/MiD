@@ -2,7 +2,7 @@ use crate::ai::{ActiveNoteSnapshot, execute_native_tool, load_workspace_state};
 use crate::mcp::handle_mcp_request;
 use crate::todo::DEFAULT_TODO_FILENAME;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,29 +12,51 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// Live shared state for the embedded or standalone MiD HTTP + MCP server.
+const WEBUI_HTML: &str = include_str!("webui.html");
+
+/// Live shared state for the embedded or standalone MiD HTTP + WebUI + MCP server.
 pub struct HttpServerState {
     pub vault_root: Mutex<PathBuf>,
     pub device_name: Mutex<String>,
     pub token: Mutex<String>,
-    /// Queue of vault relative paths modified/created/deleted by remote HTTP clients,
+    pub webui_enabled: AtomicBool,
+    pub webui_password: Mutex<String>,
+    /// Active authenticated WebUI session IDs (issued by `POST /api/auth/login`).
+    pub sessions: Mutex<HashSet<String>>,
+    /// Queue of vault relative paths modified/created/deleted by remote HTTP/WebUI clients,
     /// drained by the MiD GUI for instant live hot-reload.
     pub changed_files: Mutex<Vec<String>>,
     pub todo_modified: AtomicBool,
 }
 
 impl HttpServerState {
-    pub fn new(vault_root: PathBuf, device_name: String, token: String) -> Self {
+    pub fn new(
+        vault_root: PathBuf,
+        device_name: String,
+        token: String,
+        webui_enabled: bool,
+        webui_password: String,
+    ) -> Self {
         Self {
             vault_root: Mutex::new(vault_root),
             device_name: Mutex::new(device_name),
             token: Mutex::new(token),
+            webui_enabled: AtomicBool::new(webui_enabled),
+            webui_password: Mutex::new(webui_password),
+            sessions: Mutex::new(HashSet::new()),
             changed_files: Mutex::new(Vec::new()),
             todo_modified: AtomicBool::new(false),
         }
     }
 
-    pub fn update_context(&self, vault_root: PathBuf, device_name: String, token: String) {
+    pub fn update_context(
+        &self,
+        vault_root: PathBuf,
+        device_name: String,
+        token: String,
+        webui_enabled: bool,
+        webui_password: String,
+    ) {
         if let Ok(mut v) = self.vault_root.lock() {
             *v = vault_root;
         }
@@ -43,6 +65,16 @@ impl HttpServerState {
         }
         if let Ok(mut t) = self.token.lock() {
             *t = token;
+        }
+        self.webui_enabled.store(webui_enabled, Ordering::SeqCst);
+        if let Ok(mut p) = self.webui_password.lock() {
+            if *p != webui_password {
+                *p = webui_password;
+                // Invalidate existing WebUI sessions when password changes
+                if let Ok(mut s) = self.sessions.lock() {
+                    s.clear();
+                }
+            }
         }
     }
 
@@ -138,12 +170,14 @@ pub fn spawn_http_server(
     })
 }
 
-/// Blocking foreground HTTP server for `mid-cli serve` / `mid --serve`.
+/// Blocking foreground HTTP + WebUI + MCP server for `mid-cli serve` / `mid --serve`.
 pub fn run_http_server_blocking(
     bind_addr: &str,
     vault_root: PathBuf,
     device_name: String,
     token: String,
+    webui_enabled: bool,
+    webui_password: String,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| format!("Failed to bind HTTP server on {}: {}", bind_addr, e))?;
@@ -151,13 +185,21 @@ pub fn run_http_server_blocking(
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| bind_addr.to_string());
-    let state = Arc::new(HttpServerState::new(vault_root.clone(), device_name.clone(), token.clone()));
+    let has_auth = !token.trim().is_empty() || !webui_password.is_empty();
+    let state = Arc::new(HttpServerState::new(
+        vault_root.clone(),
+        device_name.clone(),
+        token,
+        webui_enabled,
+        webui_password,
+    ));
     eprintln!(
-        "MiD HTTP & MCP server listening on http://{} (device: {}, vault: {}, auth: {})",
+        "MiD HTTP & MCP server listening on http://{} (device: {}, vault: {}, webui: {}, auth: {})",
         actual,
         device_name,
         vault_root.display(),
-        if token.is_empty() { "off" } else { "bearer token" }
+        if webui_enabled { "on" } else { "off" },
+        if has_auth { "enabled" } else { "off" }
     );
     for stream in listener.incoming().flatten() {
         let st = state.clone();
@@ -266,11 +308,20 @@ fn read_http_request(stream: &TcpStream) -> Option<ParsedHttpRequest> {
     })
 }
 
-fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+fn write_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &str,
+) {
     let resp = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         status,
         reason,
+        content_type,
+        extra_headers,
         body.len(),
         body
     );
@@ -278,24 +329,77 @@ fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: 
     let _ = stream.flush();
 }
 
-fn check_auth(req: &ParsedHttpRequest, expected_token: &str) -> bool {
-    let expected = expected_token.trim();
-    if expected.is_empty() {
+fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    write_response_with_headers(
+        stream,
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        "",
+        body,
+    );
+}
+
+fn extract_cookie_session(req: &ParsedHttpRequest) -> Option<String> {
+    let cookie_hdr = req.headers.get("cookie")?;
+    for pair in cookie_hdr.split(';') {
+        if let Some((k, v)) = pair.trim().split_once('=') {
+            if k.trim() == "mid_session" {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_auth_required(token: &str, webui_password: &str) -> bool {
+    !token.trim().is_empty() || !webui_password.is_empty()
+}
+
+fn check_auth(
+    req: &ParsedHttpRequest,
+    expected_token: &str,
+    webui_password: &str,
+    sessions: &Mutex<HashSet<String>>,
+) -> bool {
+    if !is_auth_required(expected_token, webui_password) {
         return true;
     }
+    let exp_tok = expected_token.trim();
+
     if let Some(auth) = req.headers.get("authorization") {
         let provided = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
             .unwrap_or(auth)
             .trim();
-        if provided == expected {
+        if (!exp_tok.is_empty() && provided == exp_tok)
+            || (!webui_password.is_empty() && provided == webui_password)
+        {
             return true;
+        }
+        if let Ok(guard) = sessions.lock() {
+            if guard.contains(provided) {
+                return true;
+            }
         }
     }
     if let Some(tok) = req.query.get("token") {
-        if tok.trim() == expected {
+        let t = tok.trim();
+        if (!exp_tok.is_empty() && t == exp_tok)
+            || (!webui_password.is_empty() && t == webui_password)
+        {
             return true;
+        }
+    }
+    if let Some(sid) = extract_cookie_session(req) {
+        if let Ok(guard) = sessions.lock() {
+            if guard.contains(&sid) {
+                return true;
+            }
         }
     }
     false
@@ -344,28 +448,139 @@ fn handle_connection(mut stream: TcpStream, state: &HttpServerState) {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let webui_enabled = state.webui_enabled.load(Ordering::SeqCst);
+    let webui_password = state
+        .webui_password
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let auth_req = is_auth_required(&token, &webui_password);
+    let vault_name = vault_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Vault");
 
-    // Public health endpoint (so clients can verify connectivity & device name)
+    // 1. Serve built-in WebUI SPA at `/` when enabled
+    if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        if webui_enabled {
+            write_response_with_headers(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                "Cache-Control: no-store\r\n",
+                WEBUI_HTML,
+            );
+        } else {
+            write_json_response(
+                &mut stream,
+                404,
+                "Not Found",
+                r#"{"error":"WebUI is disabled in MiD Settings"}"#,
+            );
+        }
+        return;
+    }
+
+    // 2. Public health endpoint (so clients can verify connectivity & device name)
     if req.method == "GET" && (req.path == "/api/health" || req.path == "/health") {
         let body = json!({
             "ok": true,
             "app": "MiD",
             "version": env!("CARGO_PKG_VERSION"),
             "device": device_name,
-            "vault": vault_root.file_name().and_then(|s| s.to_str()).unwrap_or("Vault"),
-            "auth_required": !token.trim().is_empty(),
+            "vault": vault_name,
+            "webui_enabled": webui_enabled,
+            "auth_required": auth_req,
         })
         .to_string();
         write_json_response(&mut stream, 200, "OK", &body);
         return;
     }
 
-    if !check_auth(&req, &token) {
+    // 3. WebUI Authentication endpoints (`/api/auth/me`, `/api/auth/login`, `/api/auth/logout`)
+    if req.method == "GET" && req.path == "/api/auth/me" {
+        let authed = check_auth(&req, &token, &webui_password, &state.sessions);
+        let body = json!({
+            "authenticated": authed,
+            "auth_required": auth_req,
+            "device": device_name,
+            "vault": vault_name,
+            "webui_enabled": webui_enabled,
+        })
+        .to_string();
+        write_json_response(&mut stream, 200, "OK", &body);
+        return;
+    }
+
+    if req.method == "POST" && req.path == "/api/auth/login" {
+        let parsed: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+        let provided = parsed
+            .get("password")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let valid = if !auth_req {
+            true
+        } else if !webui_password.is_empty() {
+            provided == webui_password
+        } else {
+            provided == token.trim()
+        };
+
+        if !valid {
+            write_json_response(
+                &mut stream,
+                401,
+                "Unauthorized",
+                r#"{"error":"Invalid password"}"#,
+            );
+            return;
+        }
+
+        let sid = format!("{}-{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        if let Ok(mut guard) = state.sessions.lock() {
+            guard.insert(sid.clone());
+        }
+        let cookie = format!(
+            "Set-Cookie: mid_session={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000\r\n",
+            sid
+        );
+        let body = json!({ "ok": true, "token": sid }).to_string();
+        write_response_with_headers(
+            &mut stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            &cookie,
+            &body,
+        );
+        return;
+    }
+
+    if req.method == "POST" && req.path == "/api/auth/logout" {
+        if let Some(sid) = extract_cookie_session(&req) {
+            if let Ok(mut guard) = state.sessions.lock() {
+                guard.remove(&sid);
+            }
+        }
+        let cookie = "Set-Cookie: mid_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0\r\n";
+        write_response_with_headers(
+            &mut stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            cookie,
+            r#"{"ok":true}"#,
+        );
+        return;
+    }
+
+    if !check_auth(&req, &token, &webui_password, &state.sessions) {
         write_json_response(
             &mut stream,
             401,
             "Unauthorized",
-            r#"{"error":"Unauthorized: missing or invalid Bearer token"}"#,
+            r#"{"error":"Unauthorized: sign in or pass a valid Bearer token"}"#,
         );
         return;
     }
@@ -620,9 +835,62 @@ mod tests {
             tmp.clone(),
             "Win-Desktop".to_string(),
             "secret123".to_string(),
+            true,
+            "webpass456".to_string(),
         ));
         let handle = spawn_http_server("127.0.0.1:0", state.clone()).unwrap();
         let addr = handle.bind_addr.clone();
+
+        // 0. WebUI served when enabled, 404 when disabled
+        let web_on = http_exchange(&addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(web_on.contains("200 OK"));
+        assert!(web_on.contains("MiD WebUI"));
+
+        state.webui_enabled.store(false, Ordering::SeqCst);
+        let web_off = http_exchange(&addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(web_off.contains("404 Not Found"));
+        state.webui_enabled.store(true, Ordering::SeqCst);
+
+        // 0b. WebUI login rejects wrong password and issues session cookie for correct password
+        let bad_body = r#"{"password":"wrong"}"#;
+        let bad_login = http_exchange(
+            &addr,
+            &format!(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                bad_body.len(),
+                bad_body
+            ),
+        );
+        assert!(bad_login.contains("401 Unauthorized"));
+
+        let ok_body = r#"{"password":"webpass456"}"#;
+        let ok_login = http_exchange(
+            &addr,
+            &format!(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            ),
+        );
+        assert!(ok_login.contains("200 OK"));
+        assert!(ok_login.contains("Set-Cookie: mid_session="));
+        let cookie_val = ok_login
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: mid_session="))
+            .and_then(|rest| rest.split(';').next())
+            .unwrap()
+            .to_string();
+
+        // Cookie session authenticates standard /api/files endpoint (same API as TUI!)
+        let cookie_files = http_exchange(
+            &addr,
+            &format!(
+                "GET /api/files HTTP/1.1\r\nHost: localhost\r\nCookie: mid_session={}\r\n\r\n",
+                cookie_val
+            ),
+        );
+        assert!(cookie_files.contains("200 OK"));
+        assert!(cookie_files.contains("readme.md"));
 
         // 1. Health endpoint works without auth
         let health = http_exchange(&addr, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n");

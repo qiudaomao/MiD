@@ -41,11 +41,25 @@ fn main() {
             .find(|w| w[0] == "--token")
             .map(|w| w[1].clone())
             .unwrap_or_else(|| cfg.http.token.clone());
+        let webui_enabled = if args.iter().any(|a| a == "--no-webui") {
+            false
+        } else if args.iter().any(|a| a == "--webui") {
+            true
+        } else {
+            cfg.http.webui_enabled
+        };
+        let webui_password = args
+            .windows(2)
+            .find(|w| w[0] == "--password")
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| cfg.http.webui_password.clone());
         if let Err(err) = http_server::run_http_server_blocking(
             &bind,
             vault_path,
             cfg.effective_device_name(),
             token,
+            webui_enabled,
+            webui_password,
         ) {
             eprintln!("Error: {}", err);
             std::process::exit(1);

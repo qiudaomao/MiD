@@ -317,8 +317,8 @@ GLOBAL OPTIONS:
 
 COMMANDS:
   tui                  Launch interactive split-pane Terminal UI (default if no command given)
-  serve                Start headless HTTP + Streamable MCP server
-                       Options: --bind 0.0.0.0:3927 --token <TOKEN>
+  serve                Start headless HTTP + WebUI + Streamable MCP server
+                       Options: --bind 0.0.0.0:3927 --token <TOKEN> --password <PASS> [--no-webui]
   mcp                  Start headless stdio MCP (Model Context Protocol) server
   health               Check connection, device name, and vault status
   ls [pattern]         List notes (supports wildcards like '*.todo.md')
@@ -355,6 +355,8 @@ fn main() {
 
     let mut remote = std::env::var("MID_REMOTE").ok().filter(|s| !s.trim().is_empty());
     let mut token = std::env::var("MID_TOKEN").unwrap_or_default();
+    let mut password_arg = std::env::var("MID_PASSWORD").ok();
+    let mut webui_override: Option<bool> = None;
     let mut vault_arg: Option<PathBuf> = None;
     let mut bind_arg: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
@@ -369,6 +371,18 @@ fn main() {
             "--token" if i + 1 < raw_args.len() => {
                 token = raw_args[i + 1].clone();
                 i += 2;
+            }
+            "--password" if i + 1 < raw_args.len() => {
+                password_arg = Some(raw_args[i + 1].clone());
+                i += 2;
+            }
+            "--webui" => {
+                webui_override = Some(true);
+                i += 1;
+            }
+            "--no-webui" => {
+                webui_override = Some(false);
+                i += 1;
             }
             "--vault" if i + 1 < raw_args.len() => {
                 vault_arg = Some(PathBuf::from(&raw_args[i + 1]));
@@ -408,9 +422,16 @@ fn main() {
             } else {
                 token
             };
-            if let Err(err) =
-                run_http_server_blocking(&bind, local_vault, cfg.effective_device_name(), tok)
-            {
+            let webui_on = webui_override.unwrap_or(cfg.http.webui_enabled);
+            let webui_pass = password_arg.unwrap_or_else(|| cfg.http.webui_password.clone());
+            if let Err(err) = run_http_server_blocking(
+                &bind,
+                local_vault,
+                cfg.effective_device_name(),
+                tok,
+                webui_on,
+                webui_pass,
+            ) {
                 eprintln!("Error: {}", err);
                 std::process::exit(1);
             }

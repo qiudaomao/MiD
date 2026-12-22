@@ -227,6 +227,9 @@ fn tr_en(key: &str) -> &'static str {
         "settings.http_off" => "○ Stopped",
         "settings.http_bind" => "Bind address (127.0.0.1:3927 or 0.0.0.0:3927 for LAN)",
         "settings.http_token" => "Optional Bearer Token (local only)",
+        "settings.webui_on" => "✓ WebUI: ON",
+        "settings.webui_off" => "○ WebUI: OFF",
+        "settings.webui_password" => "WebUI Login Password (local only)",
         "settings.http_restart" => "Apply & Restart",
         "settings.copy_cli_cmd" => "Copy Remote TUI Command",
         // Conflict Modal
@@ -480,6 +483,9 @@ fn tr_zh(key: &str) -> &'static str {
         "settings.http_off" => "○ 已关闭",
         "settings.http_bind" => "监听地址（本机 127.0.0.1:3927，局域网远程用 0.0.0.0:3927）",
         "settings.http_token" => "可选访问 Token（仅存本机）",
+        "settings.webui_on" => "✓ WebUI：已开启",
+        "settings.webui_off" => "○ WebUI：已关闭",
+        "settings.webui_password" => "WebUI 登录密码（仅存本机）",
         "settings.http_restart" => "应用并重启",
         "settings.copy_cli_cmd" => "复制远程 TUI 命令",
         // Conflict Modal

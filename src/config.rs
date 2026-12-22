@@ -67,9 +67,15 @@ pub struct HttpConfig {
     pub enabled: bool,
     #[serde(default = "default_http_bind")]
     pub bind: String,
-    /// Optional Bearer token stored strictly on this machine (never synced to `.mid/`).
+    /// Optional API Bearer token stored strictly on this machine (never synced to `.mid/`).
     #[serde(default)]
     pub token: String,
+    /// Enable the built-in browser WebUI served at `/` on the same HTTP port.
+    #[serde(default = "default_true")]
+    pub webui_enabled: bool,
+    /// Login password for WebUI (stored strictly on this machine, never synced to `.mid/`).
+    #[serde(default)]
+    pub webui_password: String,
 }
 
 fn default_http_bind() -> String {
@@ -82,6 +88,8 @@ impl Default for HttpConfig {
             enabled: true,
             bind: default_http_bind(),
             token: String::new(),
+            webui_enabled: true,
+            webui_password: String::new(),
         }
     }
 }
