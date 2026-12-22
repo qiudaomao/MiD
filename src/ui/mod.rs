@@ -135,11 +135,16 @@ impl PreviewSelection {
     }
 }
 
+pub const RICH_EDITOR_MAX_LINES: usize = 800;
+
 pub struct OpenTab {
     pub rel_path: String,
     pub kind: NoteKind,
     pub buffer: VimBuffer,
     pub scroll_handle: UniformListScrollHandle,
+    pub editor_scroll_handle: ScrollHandle,
+    pub preview_scroll_handle: ScrollHandle,
+    pub last_synced_editor_y: RefCell<f32>,
     pub cached_meta_version: u64,
     pub cached_blocks_version: u64,
     pub cached_word_count: usize,
@@ -160,6 +165,9 @@ impl OpenTab {
             kind,
             buffer,
             scroll_handle: UniformListScrollHandle::new(),
+            editor_scroll_handle: ScrollHandle::new(),
+            preview_scroll_handle: ScrollHandle::new(),
+            last_synced_editor_y: RefCell::new(f32::NAN),
             cached_meta_version: 0,
             cached_blocks_version: 0,
             cached_word_count: 0,
@@ -371,8 +379,55 @@ impl OpenTab {
     }
 
     pub fn scroll_cursor_into_view(&self) {
-        self.scroll_handle
-            .scroll_to_item(self.buffer.row, ScrollStrategy::Center);
+        if self.buffer.lines.len() <= RICH_EDITOR_MAX_LINES {
+            self.editor_scroll_handle.scroll_to_item(self.buffer.row);
+        } else {
+            self.scroll_handle
+                .scroll_to_item(self.buffer.row, ScrollStrategy::Center);
+        }
+        // Keep right preview aligned with cursor position in Dual mode
+        let total = self.buffer.lines.len().saturating_sub(1).max(1) as f32;
+        let frac = (self.buffer.row as f32 / total).clamp(0.0, 1.0);
+        let prev_max = f32::from(self.preview_scroll_handle.max_offset().height);
+        if prev_max > 1.0 {
+            self.preview_scroll_handle
+                .set_offset(point(px(0.0), px(-frac * prev_max)));
+        }
+    }
+
+    /// Synchronize right preview scroll position to follow left editor scroll in Dual mode.
+    /// Returns true if preview offset was updated.
+    pub fn sync_preview_from_editor_scroll(&self) -> bool {
+        let (frac, cur_key) = if self.buffer.lines.len() <= RICH_EDITOR_MAX_LINES {
+            let max_y = f32::from(self.editor_scroll_handle.max_offset().height);
+            let cur_y = -f32::from(self.editor_scroll_handle.offset().y);
+            if max_y <= 1.0 {
+                return false;
+            }
+            ((cur_y / max_y).clamp(0.0, 1.0), cur_y)
+        } else {
+            let state = self.scroll_handle.0.borrow();
+            let max_y = f32::from(state.base_handle.max_offset().height);
+            let cur_y = -f32::from(state.base_handle.offset().y);
+            if max_y <= 1.0 {
+                return false;
+            }
+            ((cur_y / max_y).clamp(0.0, 1.0), cur_y)
+        };
+
+        let mut last = self.last_synced_editor_y.borrow_mut();
+        if last.is_finite() && (cur_key - *last).abs() < 0.5 {
+            return false;
+        }
+        *last = cur_key;
+
+        let prev_max = f32::from(self.preview_scroll_handle.max_offset().height);
+        if prev_max > 1.0 {
+            self.preview_scroll_handle
+                .set_offset(point(px(0.0), px(-frac * prev_max)));
+            return true;
+        }
+        false
     }
 }
 
@@ -2424,17 +2479,19 @@ impl MiDWorkspace {
             px(12.0)
         };
         let active_idx = self.active_tab;
+        let (active_todos, _) = self.todos.completion_stats();
         let p = self.sidebar_anim_progress.clamp(0.0, 1.0);
+        // Keep enough width on the left when collapsed for traffic lights + toggle + 3 frameless nav icons
         let min_left_w = if cfg!(target_os = "macos") {
-            116.0_f32
+            204.0_f32
         } else {
-            48.0_f32
+            138.0_f32
         };
         let topbar_left_w = min_left_w + (272.0 - min_left_w) * p;
         let active_tab_shadow = vec![BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, if self.config.dark_mode { 0.30 } else { 0.07 }),
+            color: hsla(0.0, 0.0, 0.0, if self.config.dark_mode { 0.30 } else { 0.08 }),
             offset: point(px(0.0), px(1.0)),
-            blur_radius: px(3.0),
+            blur_radius: px(4.0),
             spread_radius: px(0.0),
         }];
 
@@ -2445,7 +2502,7 @@ impl MiDWorkspace {
             .when(!cfg!(target_os = "windows"), |el| el.pr(px(10.0)))
             // Transparent over native macOS NSVisualEffectView(Sidebar) vibrancy!
             .child(
-                // Left zone (smoothly animates width with sidebar): traffic lights + sidebar toggle
+                // Left zone (matches attached screenshot): traffic lights + sidebar toggle + drag gap + frameless Notes/Todos/Search icons
                 div()
                     .flex()
                     .items_center()
@@ -2453,8 +2510,8 @@ impl MiDWorkspace {
                     .w(px(topbar_left_w))
                     .h_full()
                     .pl(left_pad)
-                    .pr(px(6.0))
-                    .gap(px(6.0))
+                    .pr(px(10.0))
+                    .gap(px(4.0))
                     .child(
                         div()
                             .id("toggle-sidebar-btn")
@@ -2464,7 +2521,7 @@ impl MiDWorkspace {
                             .w(px(28.0))
                             .h(px(28.0))
                             .flex_shrink_0()
-                            .rounded(px(7.0))
+                            .rounded_full()
                             .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2473,7 +2530,7 @@ impl MiDWorkspace {
                             }))
                             .child(icon(
                                 Icon::PanelLeft,
-                                px(15.0),
+                                px(15.5),
                                 if self.sidebar_visible {
                                     t.text_primary
                                 } else {
@@ -2486,10 +2543,39 @@ impl MiDWorkspace {
                             .flex_1()
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
+                    )
+                    // Frameless macOS toolbar icons on the right edge of the sidebar header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap(px(2.0))
+                            .child(self.topbar_nav_icon(
+                                "nav-notes",
+                                Icon::Notes,
+                                ActiveNav::Notes,
+                                false,
+                                cx,
+                            ))
+                            .child(self.topbar_nav_icon(
+                                "nav-todos",
+                                Icon::Todos,
+                                ActiveNav::Todos,
+                                active_todos > 0,
+                                cx,
+                            ))
+                            .child(self.topbar_nav_icon(
+                                "nav-search",
+                                Icon::Search,
+                                ActiveNav::Search,
+                                false,
+                                cx,
+                            )),
                     ),
             )
             .child(
-                // Center Retty-style macOS Pill Tabs Strip (aligned smoothly above the lifted card!)
+                // Center Capsule Pill Tabs Strip (rounded_full pills aligned above the lifted card!)
                 div()
                     .flex()
                     .items_center()
@@ -2498,7 +2584,7 @@ impl MiDWorkspace {
                     .h_full()
                     .pl(px(2.0))
                     .pr(px(8.0))
-                    .gap(px(2.0))
+                    .gap(px(5.0))
                     .child(
                         div()
                             .flex()
@@ -2506,14 +2592,11 @@ impl MiDWorkspace {
                             .flex_1()
                             .min_w_0()
                             .h(px(30.0))
+                            .gap(px(5.0))
                             .overflow_hidden()
                             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                                 let is_active =
                                     self.nav == ActiveNav::Notes && active_idx == Some(i);
-                                let prev_is_active = self.nav == ActiveNav::Notes
-                                    && i > 0
-                                    && active_idx == Some(i - 1);
-                                let show_left_sep = i > 0 && !is_active && !prev_is_active;
                                 let name = tab
                                     .rel_path
                                     .rsplit('/')
@@ -2536,108 +2619,85 @@ impl MiDWorkspace {
                                 let shadow = active_tab_shadow.clone();
 
                                 div()
+                                    .id(SharedString::from(format!("tab-{}", i)))
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .flex_1()
-                                    .min_w(px(86.0))
+                                    .min_w(px(90.0))
                                     .max_w(px(210.0))
                                     .h(px(28.0))
-                                    .when(show_left_sep, |el| {
-                                        el.child(
-                                            div()
-                                                .w(px(1.0))
-                                                .h(px(14.0))
-                                                .flex_shrink_0()
-                                                .mr(px(2.0))
-                                                .bg(t.border_glass),
-                                        )
+                                    .gap(px(6.0))
+                                    .px(px(11.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .when(is_active, |el| {
+                                        el.bg(t.bg_canvas)
+                                            .text_color(t.text_primary)
+                                            .border_1()
+                                            .border_color(t.card_border)
+                                            .shadow(shadow)
+                                            .font_weight(FontWeight::MEDIUM)
                                     })
+                                    .when(!is_active, |el| {
+                                        el.bg(t.bg_glass_control)
+                                            .border_1()
+                                            .border_color(t.border_glass)
+                                            .text_color(t.text_secondary)
+                                            .hover(|s| {
+                                                s.bg(t.bg_glass_hover)
+                                                    .text_color(t.text_primary)
+                                            })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_tab(i);
+                                        cx.notify();
+                                    }))
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!("tab-{}", i)))
                                             .flex()
                                             .items_center()
-                                            .justify_between()
+                                            .gap(px(6.0))
                                             .flex_1()
                                             .min_w_0()
-                                            .h_full()
-                                            .gap(px(6.0))
-                                            .px(px(10.0))
-                                            .rounded(px(8.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .when(is_active, |el| {
-                                                el.bg(t.bg_canvas)
-                                                    .text_color(t.text_primary)
-                                                    .border_1()
-                                                    .border_color(t.card_border)
-                                                    .shadow(shadow)
-                                                    .font_weight(FontWeight::MEDIUM)
+                                            .child(icon(tab_ic, px(12.0), tab_ic_col))
+                                            .when(dirty && tab.kind != NoteKind::Todo, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(5.5))
+                                                        .h(px(5.5))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(t.tag_important),
+                                                )
                                             })
-                                            .when(!is_active, |el| {
-                                                el.text_color(t.text_secondary).hover(|s| {
-                                                    s.bg(t.bg_glass_hover)
-                                                        .text_color(t.text_primary)
-                                                })
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.select_tab(i);
-                                                cx.notify();
-                                            }))
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .child(icon(tab_ic, px(12.0), tab_ic_col))
-                                                    .when(dirty && tab.kind != NoteKind::Todo, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .w(px(5.5))
-                                                                .h(px(5.5))
-                                                                .flex_shrink_0()
-                                                                .rounded(px(99.0))
-                                                                .bg(t.tag_important),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .whitespace_nowrap()
-                                                            .child(name),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "tab-close-{}",
-                                                        i
-                                                    )))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .w(px(16.0))
-                                                    .h(px(16.0))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(4.5))
-                                                    .hover(|s| s.bg(t.bg_hover))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.close_tab(i);
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(icon(
-                                                        Icon::Close,
-                                                        px(10.0),
-                                                        t.text_muted,
-                                                    )),
+                                                    .truncate()
+                                                    .whitespace_nowrap()
+                                                    .child(name),
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("tab-close-{}", i)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.close_tab(i);
+                                                cx.notify();
+                                            }))
+                                            .child(icon(Icon::Close, px(10.0), t.text_muted)),
                                     )
                             })),
                     )
@@ -2650,7 +2710,7 @@ impl MiDWorkspace {
                             .w(px(28.0))
                             .h(px(28.0))
                             .flex_shrink_0()
-                            .rounded(px(8.0))
+                            .rounded_full()
                             .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2669,7 +2729,7 @@ impl MiDWorkspace {
                     ),
             )
             .child(
-                // Right: Mode segmented control (+ Windows Controls on Windows). Vault/Assets/Theme live in Settings!
+                // Right: Mode capsule pill segmented control (+ Windows Controls on Windows)
                 div()
                     .flex()
                     .items_center()
@@ -2681,7 +2741,7 @@ impl MiDWorkspace {
                             .flex()
                             .items_center()
                             .p(px(2.0))
-                            .rounded(px(8.0))
+                            .rounded_full()
                             .bg(t.bg_glass_control)
                             .border_1()
                             .border_color(t.border_glass)
@@ -2693,6 +2753,64 @@ impl MiDWorkspace {
                         el.child(self.render_windows_controls(is_maximized))
                     }),
             )
+    }
+
+    /// Frameless macOS toolbar icon for Notes / Todos / Search (matching reference topbar style)
+    fn topbar_nav_icon(
+        &self,
+        id: &'static str,
+        ic: Icon,
+        target: ActiveNav,
+        show_dot: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let active = self.nav == target;
+        div()
+            .id(id)
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
+            .cursor_pointer()
+            .when(active, |el| el.bg(t.bg_glass_selected))
+            .when(!active, |el| el.hover(|s| s.bg(t.bg_glass_hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.nav = target;
+                this.input_focus = match target {
+                    ActiveNav::Search => {
+                        this.run_global_search(false, cx);
+                        InputFocus::GlobalSearch
+                    }
+                    ActiveNav::Todos => InputFocus::TodoTitle,
+                    _ => InputFocus::Editor,
+                };
+                cx.notify();
+            }))
+            .child(icon(
+                ic,
+                px(15.5),
+                if active {
+                    t.accent_primary
+                } else {
+                    t.text_secondary
+                },
+            ))
+            .when(show_dot, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(t.accent_primary),
+                )
+            })
     }
 
     fn render_windows_controls(&self, is_maximized: bool) -> impl IntoElement {
@@ -2759,9 +2877,9 @@ impl MiDWorkspace {
         let active = self.nav == ActiveNav::Notes && self.editor_mode == mode;
         div()
             .id(SharedString::from(format!("mode-{}", id_key)))
-            .px(px(9.0))
+            .px(px(10.0))
             .py(px(2.5))
-            .rounded(px(5.0))
+            .rounded_full()
             .cursor_pointer()
             .text_xs()
             .when(active, |el| {

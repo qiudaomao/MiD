@@ -772,6 +772,210 @@ pub fn toggle_checkbox_at(content: &str, checkbox_index: usize) -> Option<String
     if toggled { Some(out) } else { None }
 }
 
+/// Inline Markdown span kinds for live-styled merged editor highlighting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineTokenKind {
+    SyntaxDim,
+    Bold,
+    Italic,
+    Strike,
+    Code,
+    Link,
+    Tag,
+}
+
+/// Extract a local image path from a Markdown image line (`![alt](path)` or `![[path]]`) for live inline preview.
+pub fn extract_line_image_ref(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(start) = trimmed.find("![[") {
+        let rest = &trimmed[start + 3..];
+        if let Some(end) = rest.find("]]") {
+            let inner = &rest[..end];
+            let path = inner.split('|').next().unwrap_or(inner).trim();
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    if let Some(start) = trimmed.find("![") {
+        let rest = &trimmed[start + 2..];
+        if let Some(mid) = rest.find("](") {
+            let after = &rest[mid + 2..];
+            if let Some(end) = after.find(')') {
+                let path = after[..end].trim();
+                if !path.is_empty() {
+                    return Some(path.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse strictly sorted, non-overlapping UTF-8 byte ranges for inline Markdown syntax highlighting
+/// inside the merged live-styled editor (safe for ASCII, Chinese/CJK, and emoji).
+pub fn parse_inline_syntax_spans(line: &str) -> Vec<(std::ops::Range<usize>, InlineTokenKind)> {
+    let mut spans = Vec::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    // Leading heading hashes `# `, `## `, ...
+    let leading_ws = bytes.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+    if leading_ws < len && bytes[leading_ws] == b'#' {
+        let hash_end = leading_ws
+            + bytes[leading_ws..]
+                .iter()
+                .take_while(|&&b| b == b'#')
+                .count();
+        if hash_end - leading_ws <= 6 && hash_end < len && bytes[hash_end] == b' ' {
+            spans.push((leading_ws..hash_end + 1, InlineTokenKind::SyntaxDim));
+            i = hash_end + 1;
+        }
+    } else if leading_ws < len && bytes[leading_ws] == b'>' {
+        let end = if leading_ws + 1 < len && bytes[leading_ws + 1] == b' ' {
+            leading_ws + 2
+        } else {
+            leading_ws + 1
+        };
+        spans.push((leading_ws..end, InlineTokenKind::SyntaxDim));
+        i = end;
+    } else if line[leading_ws..].starts_with("- [ ] ")
+        || line[leading_ws..].starts_with("- [x] ")
+        || line[leading_ws..].starts_with("- [X] ")
+        || line[leading_ws..].starts_with("* [ ] ")
+        || line[leading_ws..].starts_with("* [x] ")
+        || line[leading_ws..].starts_with("* [X] ")
+    {
+        spans.push((leading_ws..leading_ws + 6, InlineTokenKind::Link));
+        i = leading_ws + 6;
+    } else if line[leading_ws..].starts_with("- ") || line[leading_ws..].starts_with("* ") {
+        spans.push((leading_ws..leading_ws + 2, InlineTokenKind::SyntaxDim));
+        i = leading_ws + 2;
+    }
+
+    while i < len {
+        // 1. Inline code: `code`
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = line[i + 1..].find('`') {
+                let close = i + 1 + rel_end;
+                spans.push((i..i + 1, InlineTokenKind::SyntaxDim));
+                if i + 1 < close {
+                    spans.push((i + 1..close, InlineTokenKind::Code));
+                }
+                spans.push((close..close + 1, InlineTokenKind::SyntaxDim));
+                i = close + 1;
+                continue;
+            }
+        }
+
+        // 2. Bold: **text**
+        if i + 1 < len && &bytes[i..i + 2] == b"**" {
+            if let Some(rel_end) = line[i + 2..].find("**") {
+                if rel_end > 0 {
+                    let close = i + 2 + rel_end;
+                    spans.push((i..i + 2, InlineTokenKind::SyntaxDim));
+                    spans.push((i + 2..close, InlineTokenKind::Bold));
+                    spans.push((close..close + 2, InlineTokenKind::SyntaxDim));
+                    i = close + 2;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Strikethrough: ~~text~~
+        if i + 1 < len && &bytes[i..i + 2] == b"~~" {
+            if let Some(rel_end) = line[i + 2..].find("~~") {
+                if rel_end > 0 {
+                    let close = i + 2 + rel_end;
+                    spans.push((i..i + 2, InlineTokenKind::SyntaxDim));
+                    spans.push((i + 2..close, InlineTokenKind::Strike));
+                    spans.push((close..close + 2, InlineTokenKind::SyntaxDim));
+                    i = close + 2;
+                    continue;
+                }
+            }
+        }
+
+        // 4. Obsidian Wikilink / Embed: [[target]] or ![[img]]
+        if (i + 1 < len && &bytes[i..i + 2] == b"[[")
+            || (i + 2 < len && &bytes[i..i + 3] == b"![[")
+        {
+            let open_len = if bytes[i] == b'!' { 3 } else { 2 };
+            if let Some(rel_end) = line[i + open_len..].find("]]") {
+                if rel_end > 0 {
+                    let close = i + open_len + rel_end;
+                    spans.push((i..i + open_len, InlineTokenKind::SyntaxDim));
+                    spans.push((i + open_len..close, InlineTokenKind::Link));
+                    spans.push((close..close + 2, InlineTokenKind::SyntaxDim));
+                    i = close + 2;
+                    continue;
+                }
+            }
+        }
+
+        // 5. Markdown link / image: [text](url) or ![alt](path)
+        if bytes[i] == b'[' || (i + 1 < len && &bytes[i..i + 2] == b"![") {
+            let open_len = if bytes[i] == b'!' { 2 } else { 1 };
+            if let Some(mid_rel) = line[i + open_len..].find("](") {
+                let mid = i + open_len + mid_rel;
+                if let Some(end_rel) = line[mid + 2..].find(')') {
+                    let close = mid + 2 + end_rel;
+                    spans.push((i..i + open_len, InlineTokenKind::SyntaxDim));
+                    if i + open_len < mid {
+                        spans.push((i + open_len..mid, InlineTokenKind::Link));
+                    }
+                    spans.push((mid..close + 1, InlineTokenKind::SyntaxDim));
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+
+        // 6. Italic: *text* (avoid matching ** or list bullet)
+        if bytes[i] == b'*' && (i + 1 < len && bytes[i + 1] != b'*' && bytes[i + 1] != b' ') {
+            if let Some(rel_end) = line[i + 1..].find('*') {
+                if rel_end > 0 {
+                    let close = i + 1 + rel_end;
+                    spans.push((i..i + 1, InlineTokenKind::SyntaxDim));
+                    spans.push((i + 1..close, InlineTokenKind::Italic));
+                    spans.push((close..close + 1, InlineTokenKind::SyntaxDim));
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+
+        // 7. Inline #tag (preceded by start-of-line or whitespace)
+        if bytes[i] == b'#'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && i + 1 < len
+            && !bytes[i + 1].is_ascii_whitespace()
+            && bytes[i + 1] != b'#'
+        {
+            let mut end = i + 1;
+            for (off, ch) in line[i + 1..].char_indices() {
+                if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/') {
+                    end = i + 1 + off + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end > i + 1 {
+                spans.push((i..end, InlineTokenKind::Tag));
+                i = end;
+                continue;
+            }
+        }
+
+        // Advance cleanly by one UTF-8 character
+        let ch_len = line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,5 +1044,34 @@ mod tests {
         assert_eq!(syntax[3], LineSyntaxKind::Heading(1));
         assert_eq!(syntax[11], LineSyntaxKind::CodeFence);
         assert_eq!(syntax[12], LineSyntaxKind::CodeBody);
+    }
+
+    #[test]
+    fn parses_inline_editor_syntax_spans_with_cjk() {
+        let line = "## 标题 **加粗** *斜体* `code` ~~删除~~ [[笔记]] #标签";
+        let spans = parse_inline_syntax_spans(line);
+        // Must be strictly sorted, non-overlapping, and on valid UTF-8 char boundaries
+        let mut prev_end = 0;
+        for (r, _) in &spans {
+            assert!(r.start >= prev_end);
+            assert!(r.start < r.end);
+            assert!(line.is_char_boundary(r.start));
+            assert!(line.is_char_boundary(r.end));
+            prev_end = r.end;
+        }
+        assert!(spans.iter().any(|(r, k)| *k == InlineTokenKind::Bold && &line[r.clone()] == "加粗"));
+        assert!(spans.iter().any(|(r, k)| *k == InlineTokenKind::Italic && &line[r.clone()] == "斜体"));
+        assert!(spans.iter().any(|(r, k)| *k == InlineTokenKind::Code && &line[r.clone()] == "code"));
+        assert!(spans.iter().any(|(r, k)| *k == InlineTokenKind::Strike && &line[r.clone()] == "删除"));
+        assert!(spans.iter().any(|(r, k)| *k == InlineTokenKind::Link && &line[r.clone()] == "笔记"));
+        assert!(spans.iter().any(|(r, k)| *k == InlineTokenKind::Tag && &line[r.clone()] == "#标签"));
+        assert_eq!(
+            extract_line_image_ref("![shot](assets/demo.png)").as_deref(),
+            Some("assets/demo.png")
+        );
+        assert_eq!(
+            extract_line_image_ref("![[assets/pic.png|400]]").as_deref(),
+            Some("assets/pic.png")
+        );
     }
 }

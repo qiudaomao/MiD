@@ -1,66 +1,28 @@
 use crate::icons::{Icon, icon};
-use crate::ui::{ActiveNav, InputFocus, MiDWorkspace, SidebarRow, SidebarTab, track_ime_bounds};
+use crate::ui::{InputFocus, MiDWorkspace, SidebarRow, SidebarTab, track_ime_bounds};
 use crate::vault::NoteKind;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 impl MiDWorkspace {
     /// Unified Retty-style translucent macOS sidebar:
-    /// - Top: Notes / Todos / Search navigation bar (no separate left-left rail!)
-    /// - Middle: Files / Tags / Marks + single `+` (creates note & inline-renames) + Filter & Sort
+    /// - Topbar row above holds traffic lights + sidebar toggle + frameless Notes/Todos/Search icons
+    /// - Body: Files / Tags / Marks + single `+` (creates note & inline-renames) + Filter & Sort
     /// - Bottom: Vault note count + Settings button anchored on the bottom-right
     pub fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let filter_focused = self.input_focus == InputFocus::SidebarFilter;
-        let (active_todos, _) = self.todos.completion_stats();
 
         div()
             .flex()
             .flex_col()
             .w(px(272.0))
             .h_full()
-            .pt(px(2.0))
+            .pt(px(4.0))
             .pb(px(10.0))
             .px(px(10.0))
             .gap(px(6.0))
-            // 1. Top of sidebar: Icon-only primary navigation switcher (Notes | Todos | Search)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .p(px(3.0))
-                    .rounded(px(9.0))
-                    .bg(t.bg_glass_control)
-                    .border_1()
-                    .border_color(t.border_glass)
-                    .child(self.sidebar_nav_pill(
-                        "nav-notes",
-                        Icon::Notes,
-                        ActiveNav::Notes,
-                        None,
-                        cx,
-                    ))
-                    .child(self.sidebar_nav_pill(
-                        "nav-todos",
-                        Icon::Todos,
-                        ActiveNav::Todos,
-                        if active_todos > 0 {
-                            Some(active_todos)
-                        } else {
-                            None
-                        },
-                        cx,
-                    ))
-                    .child(self.sidebar_nav_pill(
-                        "nav-search",
-                        Icon::Search,
-                        ActiveNav::Search,
-                        None,
-                        cx,
-                    )),
-            )
-            // 2. Sub-tabs (Files | Tags | Marks) + single '+' button (instant create & inline rename!)
+            // 1. Sub-tabs (Files | Tags | Marks) + single '+' button (instant create & inline rename!)
             .child(
                 div()
                     .flex()
@@ -287,70 +249,6 @@ impl MiDWorkspace {
                             )),
                     ),
             )
-    }
-
-    fn sidebar_nav_pill(
-        &self,
-        id: &'static str,
-        ic: Icon,
-        target: ActiveNav,
-        badge: Option<usize>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = self.theme;
-        let active = self.nav == target;
-        div()
-            .id(id)
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_1()
-            .h(px(28.0))
-            .rounded(px(6.5))
-            .cursor_pointer()
-            .when(active, |el| el.bg(t.bg_glass_selected))
-            .when(!active, |el| el.hover(|s| s.bg(t.bg_hover)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.nav = target;
-                this.input_focus = match target {
-                    ActiveNav::Search => {
-                        this.run_global_search(false, cx);
-                        InputFocus::GlobalSearch
-                    }
-                    ActiveNav::Todos => InputFocus::TodoTitle,
-                    _ => InputFocus::Editor,
-                };
-                cx.notify();
-            }))
-            .child(icon(
-                ic,
-                px(15.5),
-                if active {
-                    t.accent_primary
-                } else {
-                    t.text_secondary
-                },
-            ))
-            .when_some(badge, |el, count| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(2.0))
-                        .right(px(14.0))
-                        .px(px(4.0))
-                        .rounded(px(99.0))
-                        .bg(t.accent_primary)
-                        .text_color(rgb(0xffffff))
-                        .text_size(px(8.5))
-                        .font_weight(FontWeight::BOLD)
-                        .child(if count > 99 {
-                            "99+".to_string()
-                        } else {
-                            count.to_string()
-                        }),
-                )
-            })
     }
 
     fn sidebar_tab_btn(
