@@ -1946,30 +1946,29 @@ impl MiDWorkspace {
     fn render_topbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let is_maximized = window.is_maximized();
-        let shortcut_hint = if cfg!(target_os = "macos") {
-            "⌘⇧P"
-        } else {
-            "Ctrl+Shift+P"
-        };
         let left_pad = if cfg!(target_os = "macos") {
             px(78.0)
         } else {
             px(12.0)
         };
+        let active_idx = self.active_tab;
 
         div()
             .flex()
             .items_center()
-            .justify_between()
             .h(px(44.0))
-            .pl(left_pad)
-            .when(!cfg!(target_os = "windows"), |el| el.pr(px(12.0)))
-            // Transparent over macOS vibrancy shell — no heavy bottom border!
+            .when(!cfg!(target_os = "windows"), |el| el.pr(px(10.0)))
+            // Transparent over native macOS NSVisualEffectView(Sidebar) vibrancy!
             .child(
-                // Left: Sidebar toggle + Vault glass switcher
+                // Left zone (aligned cleanly over the sidebar when open): traffic lights + toggle + vault
                 div()
                     .flex()
                     .items_center()
+                    .flex_shrink_0()
+                    .when(self.sidebar_visible, |el| el.w(px(272.0)))
+                    .h_full()
+                    .pl(left_pad)
+                    .pr(px(8.0))
                     .gap(px(6.0))
                     .child(
                         div()
@@ -1979,6 +1978,7 @@ impl MiDWorkspace {
                             .justify_center()
                             .w(px(28.0))
                             .h(px(28.0))
+                            .flex_shrink_0()
                             .rounded(px(7.0))
                             .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
@@ -2001,14 +2001,15 @@ impl MiDWorkspace {
                             .id("open-vault-btn")
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .px(px(9.0))
+                            .gap(px(5.0))
+                            .max_w(px(148.0))
+                            .px(px(8.5))
                             .py(px(4.5))
                             .rounded(px(7.0))
                             .bg(t.bg_glass_control)
                             .border_1()
                             .border_color(t.border_glass)
-                            .hover(|s| s.bg(t.bg_glass_hover))
+                            .hover(|s| s.bg(t.bg_hover))
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
@@ -2017,70 +2018,158 @@ impl MiDWorkspace {
                                 this.open_vault_dialog(cx);
                             }))
                             .child(icon(Icon::Vault, px(13.0), t.accent_primary))
-                            .child(self.vault.name.clone())
-                            .child(icon(Icon::ChevronDown, px(12.0), t.text_muted)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .child(self.vault.name.clone()),
+                            )
+                            .child(icon(Icon::ChevronDown, px(11.5), t.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
                     ),
             )
-            // Draggable spacer left of search pill
             .child(
+                // Center Retty-style Top Tabs Strip (aligned directly above the lifted card!)
                 div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
-                // Center: Frosted Goto Anywhere trigger pill
-                div()
-                    .id("palette-pill")
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .w(px(310.0))
-                    .px(px(11.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(t.bg_glass_control)
-                    .border_1()
-                    .border_color(t.border_glass)
-                    .hover(|s| s.border_color(t.accent_primary))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_palette();
-                        cx.notify();
-                    }))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl(px(2.0))
+                    .pr(px(8.0))
+                    .gap(px(4.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .child(icon(Icon::Search, px(13.0), t.text_muted))
-                            .child("Search notes, >actions, #tags..."),
+                            .gap(px(4.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                                let is_active =
+                                    self.nav == ActiveNav::Notes && active_idx == Some(i);
+                                let name = tab
+                                    .rel_path
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(&tab.rel_path)
+                                    .to_string();
+                                let dirty = tab.buffer.dirty;
+
+                                div()
+                                    .id(SharedString::from(format!("tab-{}", i)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .max_w(px(172.0))
+                                    .min_w(px(64.0))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .when(is_active, |el| {
+                                        el.bg(t.bg_canvas)
+                                            .text_color(t.text_primary)
+                                            .border_1()
+                                            .border_color(t.card_border)
+                                            .font_weight(FontWeight::MEDIUM)
+                                    })
+                                    .when(!is_active, |el| {
+                                        el.text_color(t.text_secondary)
+                                            .hover(|s| {
+                                                s.bg(t.bg_glass_hover).text_color(t.text_primary)
+                                            })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.nav = ActiveNav::Notes;
+                                        this.active_tab = Some(i);
+                                        this.input_focus = InputFocus::Editor;
+                                        if this.editor_mode != EditorMode::Edit {
+                                            let vault = &this.vault;
+                                            this.tabs[i].ensure_preview_cache(vault);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .when(dirty, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(99.0))
+                                                .bg(t.tag_important),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .whitespace_nowrap()
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("tab-close-{}", i)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.close_tab(i);
+                                                cx.notify();
+                                            }))
+                                            .child(icon(Icon::Close, px(10.5), t.text_muted)),
+                                    )
+                            })),
                     )
                     .child(
                         div()
-                            .px(px(5.5))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(t.bg_glass_hover)
-                            .text_color(t.text_muted)
-                            .text_size(px(10.0))
-                            .child(shortcut_hint),
+                            .id("topbar-new-tab-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex_shrink_0()
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(t.bg_glass_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.create_and_rename_note(cx);
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Plus, px(13.5), t.text_muted)),
+                    )
+                    // Draggable empty space to the right of tabs
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(24.0))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
                     ),
             )
-            // Draggable spacer right of search pill
             .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
-                // Right: Mode segmented glass control + Assets folder + Theme + Windows Controls
+                // Right: Mode segmented control + Assets folder + Theme + Windows Controls
                 div()
                     .flex()
                     .items_center()
+                    .flex_shrink_0()
                     .h_full()
                     .gap(px(6.0))
                     .child(
@@ -2108,7 +2197,7 @@ impl MiDWorkspace {
                             .bg(t.bg_glass_control)
                             .border_1()
                             .border_color(t.border_glass)
-                            .hover(|s| s.bg(t.bg_glass_hover))
+                            .hover(|s| s.bg(t.bg_hover))
                             .cursor_pointer()
                             .text_xs()
                             .text_color(t.text_secondary)

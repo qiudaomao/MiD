@@ -139,8 +139,7 @@ impl MiDWorkspace {
             .w_full()
             .rounded_t(px(11.0))
             .bg(t.bg_canvas)
-            .child(self.render_tabs_bar(cx))
-            .child(self.render_breadcrumb_bar(&active_rel, note_kind, frontmatter.is_some(), cx))
+            .child(self.render_note_header_bar(&active_rel, note_kind, frontmatter.is_some(), cx))
             .child(
                 div()
                     .flex()
@@ -177,205 +176,8 @@ impl MiDWorkspace {
             .into_any_element()
     }
 
-    fn render_tabs_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let active_idx = self.active_tab;
-        let active_rel = self.active_tab_ref().map(|tab| tab.rel_path.clone());
-        let is_bookmarked = active_rel
-            .as_deref()
-            .is_some_and(|rel| self.vault.bookmarks.contains(rel));
-
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_shrink_0()
-            .gap(px(8.0))
-            .h(px(38.0))
-            .px(px(10.0))
-            .rounded_t(px(11.0))
-            .bg(t.bg_elevated)
-            .border_b_1()
-            .border_color(t.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                        let is_active = active_idx == Some(i);
-                        let name = tab
-                            .rel_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&tab.rel_path)
-                            .to_string();
-                        let dirty = tab.buffer.dirty;
-
-                        div()
-                            .id(SharedString::from(format!("tab-{}", i)))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .max_w(px(164.0))
-                            .min_w(px(64.0))
-                            .px(px(9.0))
-                            .py(px(4.5))
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .when(is_active, |el| {
-                                el.bg(t.bg_canvas)
-                                    .text_color(t.text_primary)
-                                    .border_1()
-                                    .border_color(t.border_subtle)
-                                    .font_weight(FontWeight::MEDIUM)
-                            })
-                            .when(!is_active, |el| {
-                                el.text_color(t.text_muted)
-                                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_tab = Some(i);
-                                this.input_focus = InputFocus::Editor;
-                                if this.editor_mode != EditorMode::Edit {
-                                    let vault = &this.vault;
-                                    this.tabs[i].ensure_preview_cache(vault);
-                                }
-                                cx.notify();
-                            }))
-                            .when(dirty, |el| {
-                                el.child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(99.0))
-                                        .bg(t.tag_important),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .whitespace_nowrap()
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tab-close-{}", i)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(4.0))
-                                    .hover(|s| s.bg(t.bg_hover))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_tab(i);
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::Close, px(10.5), t.text_muted)),
-                            )
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap(px(5.0))
-                    .when_some(active_rel, |el, rel| {
-                        el.child(
-                            div()
-                                .id("tab-bookmark-btn")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(26.0))
-                                .h(px(24.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(t.bg_hover))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let added = this.vault.toggle_bookmark(&rel);
-                                    this.notify_toast(
-                                        if added {
-                                            format!("Bookmarked {}", rel)
-                                        } else {
-                                            format!("Removed bookmark {}", rel)
-                                        },
-                                        cx,
-                                    );
-                                    cx.notify();
-                                }))
-                                .child(icon(
-                                    if is_bookmarked {
-                                        Icon::StarFilled
-                                    } else {
-                                        Icon::Star
-                                    },
-                                    px(13.0),
-                                    if is_bookmarked {
-                                        t.tag_important
-                                    } else {
-                                        t.text_muted
-                                    },
-                                )),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("paste-img-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.paste_image_explicit(cx);
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Image, px(12.5), t.text_muted))
-                            .child("Paste"),
-                    )
-                    .child(
-                        div()
-                            .id("save-note-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(t.accent_soft)
-                            .hover(|s| s.bg(t.bg_selected))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(t.accent_primary)
-                            .font_weight(FontWeight::MEDIUM)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_active_note(cx);
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Save, px(12.0), t.accent_primary))
-                            .child("Save"),
-                    ),
-            )
-    }
-
-    fn render_breadcrumb_bar(
+    /// Clean single header bar inside the lifted note card (tabs live in the top macOS titlebar!).
+    fn render_note_header_bar(
         &self,
         rel_path: &str,
         kind: NoteKind,
@@ -384,13 +186,18 @@ impl MiDWorkspace {
     ) -> impl IntoElement {
         let t = self.theme;
         let segments: Vec<&str> = rel_path.split('/').collect();
+        let is_bookmarked = self.vault.bookmarks.contains(rel_path);
+        let rel_bm = rel_path.to_string();
 
         div()
             .flex()
             .items_center()
             .justify_between()
-            .h(px(28.0))
+            .flex_shrink_0()
+            .gap(px(8.0))
+            .h(px(36.0))
             .px(px(16.0))
+            .rounded_t(px(11.0))
             .bg(t.bg_canvas)
             .border_b_1()
             .border_color(t.border_subtle)
@@ -416,7 +223,7 @@ impl MiDWorkspace {
                                     .text_xs()
                                     .whitespace_nowrap()
                                     .text_color(if is_last {
-                                        t.text_secondary
+                                        t.text_primary
                                     } else {
                                         t.text_muted
                                     })
@@ -430,7 +237,7 @@ impl MiDWorkspace {
                     .flex()
                     .items_center()
                     .flex_shrink_0()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .when(has_yaml, |el| {
                         el.child(
                             div()
@@ -439,8 +246,8 @@ impl MiDWorkspace {
                                 .items_center()
                                 .gap(px(3.0))
                                 .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(4.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
                                 .hover(|s| s.bg(t.bg_hover))
                                 .cursor_pointer()
                                 .text_xs()
@@ -464,12 +271,91 @@ impl MiDWorkspace {
                     .child(
                         div()
                             .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
                             .bg(t.bg_elevated)
                             .text_size(px(10.0))
                             .text_color(t.text_muted)
                             .child(kind.label()),
+                    )
+                    .child(
+                        div()
+                            .id("tab-bookmark-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(26.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let added = this.vault.toggle_bookmark(&rel_bm);
+                                this.notify_toast(
+                                    if added {
+                                        format!("Bookmarked {}", rel_bm)
+                                    } else {
+                                        format!("Removed bookmark {}", rel_bm)
+                                    },
+                                    cx,
+                                );
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                if is_bookmarked {
+                                    Icon::StarFilled
+                                } else {
+                                    Icon::Star
+                                },
+                                px(13.0),
+                                if is_bookmarked {
+                                    t.tag_important
+                                } else {
+                                    t.text_muted
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("paste-img-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(3.5))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paste_image_explicit(cx);
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Image, px(12.5), t.text_muted))
+                            .child("Paste"),
+                    )
+                    .child(
+                        div()
+                            .id("save-note-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(8.0))
+                            .py(px(3.5))
+                            .rounded(px(6.0))
+                            .bg(t.accent_soft)
+                            .hover(|s| s.bg(t.bg_selected))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(t.accent_primary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_active_note(cx);
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Save, px(12.0), t.accent_primary))
+                            .child("Save"),
                     ),
             )
     }

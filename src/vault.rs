@@ -449,6 +449,7 @@ impl Vault {
         self.create_note_with_order(&candidate, &initial, order)
     }
 
+    #[allow(dead_code)]
     pub fn create_note(&mut self, rel_path: &str, initial_content: &str) -> Result<String, String> {
         self.create_note_with_order(rel_path, initial_content, FileSortOrder::ModifiedDesc)
     }
