@@ -1,3 +1,4 @@
+use crate::icons::{Icon, icon};
 use crate::ui::{InputFocus, MiDWorkspace, SidebarRow, SidebarTab};
 use crate::vault::NoteKind;
 use gpui::prelude::FluentBuilder;
@@ -11,64 +12,76 @@ impl MiDWorkspace {
         div()
             .flex()
             .flex_col()
-            .w(px(256.0))
+            .w(px(248.0))
             .h_full()
-            .bg(t.bg_sidebar)
-            .border_r_1()
-            .border_color(t.border_subtle)
+            // Transparent over macOS NSVisualEffectView vibrancy backdrop!
+            .pb(px(8.0))
             .child(
-                // Sidebar header: tabs + quick new note buttons
+                // Clean glass segmented tab switcher + quick new note actions
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(8.0))
-                    .py(px(7.0))
-                    .border_b_1()
-                    .border_color(t.border_subtle)
+                    .px(px(10.0))
+                    .pt(px(4.0))
+                    .pb(px(6.0))
                     .child(
                         div()
                             .flex()
-                            .gap(px(3.0))
-                            .child(self.sidebar_tab_btn("Files", SidebarTab::Files, cx))
-                            .child(self.sidebar_tab_btn("Tags", SidebarTab::Tags, cx))
-                            .child(self.sidebar_tab_btn("★ Marks", SidebarTab::Bookmarks, cx)),
+                            .items_center()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(t.bg_glass_control)
+                            .border_1()
+                            .border_color(t.border_glass)
+                            .child(self.sidebar_tab_btn("Files", Icon::Folder, SidebarTab::Files, cx))
+                            .child(self.sidebar_tab_btn("Tags", Icon::Tag, SidebarTab::Tags, cx))
+                            .child(self.sidebar_tab_btn("Marks", Icon::Bookmark, SidebarTab::Bookmarks, cx)),
                     )
                     .child(
                         div()
                             .flex()
-                            .gap(px(3.0))
+                            .items_center()
+                            .gap(px(2.0))
                             .child(
                                 div()
                                     .id("new-md-btn")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
                                     .px(px(5.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_size(px(10.5))
                                     .text_color(t.text_muted)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_new_note("md");
                                         cx.notify();
                                     }))
-                                    .child("+md"),
+                                    .child(icon(Icon::Plus, px(11.0), t.text_muted))
+                                    .child("md"),
                             )
                             .child(
                                 div()
                                     .id("new-txt-btn")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
                                     .px(px(5.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_size(px(10.5))
                                     .text_color(t.text_muted)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_new_note("txt");
                                         cx.notify();
                                     }))
-                                    .child("+txt"),
+                                    .child(icon(Icon::Plus, px(11.0), t.text_muted))
+                                    .child("txt"),
                             ),
                     ),
             )
@@ -80,18 +93,15 @@ impl MiDWorkspace {
                 };
                 el.child(
                     div()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .border_b_1()
-                        .border_color(t.border_subtle)
-                        .bg(t.bg_elevated)
+                        .px(px(10.0))
+                        .pb(px(6.0))
                         .child(
                             div()
                                 .id("new-note-input")
                                 .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(t.bg_input)
+                                .py(px(5.0))
+                                .rounded(px(7.0))
+                                .bg(t.bg_canvas)
                                 .border_1()
                                 .border_color(t.accent_primary)
                                 .text_xs()
@@ -126,33 +136,33 @@ impl MiDWorkspace {
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .border_b_1()
-                        .border_color(t.border_subtle)
+                        .px(px(10.0))
+                        .pb(px(6.0))
                         .child(
                             div()
                                 .id("sidebar-filter-input")
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(5.0))
                                 .flex_1()
                                 .min_w_0()
-                                .px(px(7.0))
-                                .py(px(3.5))
-                                .rounded(px(5.0))
-                                .bg(t.bg_input)
+                                .px(px(8.0))
+                                .py(px(4.5))
+                                .rounded(px(7.0))
+                                .bg(t.bg_glass_control)
                                 .border_1()
                                 .border_color(if filter_focused {
                                     t.accent_primary
                                 } else {
-                                    t.border_subtle
+                                    t.border_glass
                                 })
                                 .cursor_text()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.input_focus = InputFocus::SidebarFilter;
                                     cx.notify();
                                 }))
+                                .child(icon(Icon::Search, px(12.0), t.text_muted))
                                 .child(
                                     div()
                                         .flex_1()
@@ -170,10 +180,13 @@ impl MiDWorkspace {
                                     inner.child(
                                         div()
                                             .id("sidebar-filter-clear")
-                                            .pl(px(4.0))
-                                            .text_xs()
-                                            .text_color(t.text_muted)
-                                            .hover(|s| s.text_color(t.text_primary))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(t.bg_glass_hover))
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -181,41 +194,43 @@ impl MiDWorkspace {
                                                 this.rebuild_sidebar_rows();
                                                 cx.notify();
                                             }))
-                                            .child("×"),
+                                            .child(icon(Icon::Close, px(11.0), t.text_muted)),
                                     )
                                 }),
                         )
                         .child(
                             div()
                                 .id("expand-all-btn")
-                                .px(px(4.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(t.bg_glass_hover))
                                 .cursor_pointer()
-                                .text_xs()
-                                .text_color(t.text_muted)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.expand_all_folders();
                                     cx.notify();
                                 }))
-                                .child("⊞"),
+                                .child(icon(Icon::ChevronsUpDown, px(13.0), t.text_muted)),
                         )
                         .child(
                             div()
                                 .id("collapse-all-btn")
-                                .px(px(4.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(t.bg_glass_hover))
                                 .cursor_pointer()
-                                .text_xs()
-                                .text_color(t.text_muted)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.collapse_all_folders();
                                     cx.notify();
                                 }))
-                                .child("⊟"),
+                                .child(icon(Icon::ChevronsDownUp, px(13.0), t.text_muted)),
                         ),
                 )
             })
@@ -232,7 +247,7 @@ impl MiDWorkspace {
                             .p(px(14.0))
                             .text_xs()
                             .text_color(t.accent_primary)
-                            .child("Scanning vault folders in background...")
+                            .child("Scanning vault folders...")
                             .into_any_element()
                     } else {
                         match self.sidebar_tab {
@@ -249,6 +264,7 @@ impl MiDWorkspace {
     fn sidebar_tab_btn(
         &self,
         label: &'static str,
+        ic: Icon,
         tab: SidebarTab,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -256,29 +272,40 @@ impl MiDWorkspace {
         let active = self.sidebar_tab == tab;
         div()
             .id(SharedString::from(format!("sbtab-{}", label)))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
             .px(px(7.0))
             .py(px(3.0))
             .rounded(px(5.0))
             .cursor_pointer()
-            .text_xs()
+            .text_size(px(11.0))
             .when(active, |el| {
-                el.bg(t.accent_soft)
+                el.bg(t.bg_glass_selected)
                     .text_color(t.accent_primary)
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!active, |el| {
                 el.text_color(t.text_muted)
-                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                    .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.sidebar_tab = tab;
                 cx.notify();
             }))
+            .child(icon(
+                ic,
+                px(11.5),
+                if active {
+                    t.accent_primary
+                } else {
+                    t.text_muted
+                },
+            ))
             .child(label)
     }
 
     /// Virtualized O(visible_rows) file tree using GPUI's `uniform_list`.
-    /// Handles 10,000+ notes smoothly with zero truncation cap!
     fn render_files_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let row_count = self.sidebar_rows.len();
@@ -318,7 +345,16 @@ impl MiDWorkspace {
                             file_count,
                         } => {
                             let rel = rel_path.clone();
-                            let arrow = if *collapsed { "▸" } else { "▾" };
+                            let chevron = if *collapsed {
+                                Icon::ChevronRight
+                            } else {
+                                Icon::ChevronDown
+                            };
+                            let folder_ic = if *collapsed {
+                                Icon::Folder
+                            } else {
+                                Icon::FolderOpen
+                            };
                             let name = name.clone();
                             let count = *file_count;
                             let pad_left = px(8.0 + *depth as f32 * 13.0);
@@ -328,12 +364,12 @@ impl MiDWorkspace {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .h(px(26.0))
+                                .h(px(28.0))
                                 .w_full()
                                 .pl(pad_left)
                                 .pr(px(8.0))
-                                .rounded(px(5.0))
-                                .hover(|s| s.bg(t.bg_hover))
+                                .rounded(px(7.0))
+                                .hover(|s| s.bg(t.bg_glass_hover))
                                 .cursor_pointer()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
@@ -349,7 +385,8 @@ impl MiDWorkspace {
                                         .gap(px(5.0))
                                         .flex_1()
                                         .min_w_0()
-                                        .child(div().text_color(t.text_muted).child(arrow))
+                                        .child(icon(chevron, px(11.0), t.text_muted))
+                                        .child(icon(folder_ic, px(13.5), t.text_muted))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -379,42 +416,38 @@ impl MiDWorkspace {
                             let rel_open = rel_path.clone();
                             let rel_star = rel_path.clone();
                             let fname = file_name.clone();
-                            let pad_left = px(10.0 + *depth as f32 * 13.0);
-                            let (icon, icon_color) = match kind {
-                                NoteKind::Markdown => ("▪", t.accent_primary),
-                                NoteKind::PlainText => ("▫", t.tag_easy),
+                            let pad_left = px(12.0 + *depth as f32 * 13.0);
+                            let (file_ic, icon_color) = match kind {
+                                NoteKind::Markdown => (
+                                    Icon::FileText,
+                                    if is_active {
+                                        t.accent_primary
+                                    } else {
+                                        t.text_muted
+                                    },
+                                ),
+                                NoteKind::PlainText => (Icon::FileCode, t.tag_easy),
                             };
 
                             div()
                                 .id(SharedString::from(format!("file-{}", idx)))
-                                .relative()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .h(px(26.0))
+                                .h(px(28.0))
                                 .w_full()
                                 .pl(pad_left)
                                 .pr(px(6.0))
-                                .rounded(px(5.0))
+                                .rounded(px(7.0))
                                 .cursor_pointer()
                                 .when(is_active, |el| {
-                                    el.bg(t.bg_selected)
+                                    el.bg(t.bg_glass_selected)
                                         .text_color(t.text_primary)
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(0.0))
-                                                .top(px(4.0))
-                                                .bottom(px(4.0))
-                                                .w(px(2.5))
-                                                .rounded_r(px(2.0))
-                                                .bg(t.accent_primary),
-                                        )
                                 })
                                 .when(!is_active, |el| {
                                     el.text_color(t.text_secondary)
-                                        .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                        .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_note(&rel_open, None);
@@ -424,11 +457,11 @@ impl MiDWorkspace {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(6.5))
                                         .flex_1()
                                         .min_w_0()
                                         .text_xs()
-                                        .child(div().text_color(icon_color).child(icon))
+                                        .child(icon(file_ic, px(13.5), icon_color))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -441,15 +474,13 @@ impl MiDWorkspace {
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("star-{}", idx)))
-                                        .pl(px(4.0))
-                                        .pr(px(2.0))
-                                        .text_xs()
-                                        .text_color(if is_bookmarked {
-                                            t.tag_important
-                                        } else {
-                                            t.border_strong
-                                        })
-                                        .hover(|s| s.text_color(t.tag_important))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(t.bg_glass_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             let added = this.vault.toggle_bookmark(&rel_star);
@@ -463,7 +494,19 @@ impl MiDWorkspace {
                                             );
                                             cx.notify();
                                         }))
-                                        .child(if is_bookmarked { "★" } else { "☆" }),
+                                        .child(icon(
+                                            if is_bookmarked {
+                                                Icon::StarFilled
+                                            } else {
+                                                Icon::Star
+                                            },
+                                            px(11.5),
+                                            if is_bookmarked {
+                                                t.tag_important
+                                            } else {
+                                                t.border_strong
+                                            },
+                                        )),
                                 )
                                 .into_any_element()
                         }
@@ -477,7 +520,8 @@ impl MiDWorkspace {
         .track_scroll(self.sidebar_scroll_handle.clone())
         .flex_1()
         .size_full()
-        .p(px(6.0))
+        .px(px(8.0))
+        .py(px(2.0))
         .into_any_element()
     }
 
@@ -493,7 +537,7 @@ impl MiDWorkspace {
 
         if tags.is_empty() {
             let msg = if let Some((done, total)) = self.index_progress {
-                format!("Indexing tags in background ({}/{})...", done, total)
+                format!("Indexing tags ({}/{})...", done, total)
             } else {
                 "No tags found. Add #tags or YAML frontmatter tags to notes.".to_string()
             };
@@ -512,15 +556,16 @@ impl MiDWorkspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(6.0))
-            .gap(px(3.0));
+            .px(px(8.0))
+            .py(px(2.0))
+            .gap(px(2.0));
 
         if let Some((done, total)) = self.index_progress {
             list = list.child(
                 div()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .rounded(px(5.0))
+                    .rounded(px(6.0))
                     .bg(t.accent_soft)
                     .text_xs()
                     .text_color(t.accent_primary)
@@ -547,7 +592,7 @@ impl MiDWorkspace {
                             .justify_between()
                             .px(px(8.0))
                             .py(px(5.0))
-                            .rounded(px(6.0))
+                            .rounded(px(7.0))
                             .cursor_pointer()
                             .text_xs()
                             .when(selected, |el| {
@@ -557,7 +602,7 @@ impl MiDWorkspace {
                             })
                             .when(!selected, |el| {
                                 el.text_color(t.text_secondary)
-                                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.selected_tag.as_deref() == Some(tag_click.as_str()) {
@@ -573,25 +618,20 @@ impl MiDWorkspace {
                                     .items_center()
                                     .gap(px(6.0))
                                     .min_w_0()
-                                    .child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded(px(99.0))
-                                            .bg(tag_col),
-                                    )
+                                    .child(icon(Icon::Tag, px(12.0), tag_col))
                                     .child(
                                         div()
                                             .truncate()
                                             .whitespace_nowrap()
-                                            .child(format!("#{}", tag)),
+                                            .child(tag.clone()),
                                     ),
                             )
                             .child(
                                 div()
                                     .px(px(5.0))
                                     .rounded(px(99.0))
-                                    .bg(t.bg_elevated)
+                                    .bg(t.bg_glass_control)
+                                    .text_size(px(10.0))
                                     .text_color(t.text_muted)
                                     .child(format!("{}", count)),
                             ),
@@ -601,21 +641,30 @@ impl MiDWorkspace {
                             let rel_open = rel.clone();
                             div()
                                 .id(SharedString::from(format!("tag-file-{}-{}", tag, rel)))
-                                .pl(px(20.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .pl(px(22.0))
                                 .pr(px(8.0))
-                                .py(px(3.5))
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
                                 .cursor_pointer()
                                 .text_xs()
                                 .text_color(t.text_muted)
-                                .truncate()
-                                .whitespace_nowrap()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_note(&rel_open, None);
                                     cx.notify();
                                 }))
-                                .child(rel)
+                                .child(icon(Icon::FileText, px(11.5), t.text_muted))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .whitespace_nowrap()
+                                        .child(rel),
+                                )
                         }))
                     }),
             );
@@ -633,7 +682,7 @@ impl MiDWorkspace {
                 .p(px(14.0))
                 .text_xs()
                 .text_color(t.text_muted)
-                .child("No bookmarks yet. Click ☆ next to any file or press Cmd/Ctrl+D.")
+                .child("No bookmarks yet. Click the star next to any note or press Cmd/Ctrl+D.")
                 .into_any_element();
         }
 
@@ -644,8 +693,9 @@ impl MiDWorkspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(6.0))
-            .gap(px(3.0))
+            .px(px(8.0))
+            .py(px(2.0))
+            .gap(px(2.0))
             .children(marks.into_iter().map(|rel| {
                 let rel_open = rel.clone();
                 let rel_rm = rel.clone();
@@ -659,9 +709,9 @@ impl MiDWorkspace {
                     .items_center()
                     .justify_between()
                     .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .hover(|s| s.bg(t.bg_hover))
+                    .py(px(5.5))
+                    .rounded(px(7.0))
+                    .hover(|s| s.bg(t.bg_glass_hover))
                     .cursor_pointer()
                     .text_xs()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -675,7 +725,7 @@ impl MiDWorkspace {
                             .gap(px(7.0))
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_color(t.tag_important).child("★"))
+                            .child(icon(Icon::StarFilled, px(12.5), t.tag_important))
                             .child(
                                 div()
                                     .flex()
@@ -704,15 +754,19 @@ impl MiDWorkspace {
                     .child(
                         div()
                             .id(SharedString::from(format!("bm-rm-{}", rel)))
-                            .px(px(4.0))
-                            .text_color(t.text_muted)
-                            .hover(|s| s.text_color(t.tag_emergency))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(t.bg_glass_hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.vault.toggle_bookmark(&rel_rm);
                                 cx.notify();
                             }))
-                            .child("×"),
+                            .child(icon(Icon::Close, px(11.0), t.text_muted)),
                     )
             }))
             .into_any_element()

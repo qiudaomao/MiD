@@ -1,4 +1,4 @@
-use gpui::{Hsla, Rgba, rgb, rgba};
+use gpui::{BoxShadow, Hsla, Rgba, hsla, point, px, rgb, rgba};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -9,9 +9,15 @@ pub enum ThemeMode {
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub mode: ThemeMode,
+    // Frosted macOS vibrancy shell tokens (rendered over NSVisualEffectView blur)
+    pub bg_vibrancy: Rgba,
+    pub bg_glass_control: Rgba,
+    pub bg_glass_hover: Rgba,
+    pub bg_glass_selected: Rgba,
+    pub border_glass: Rgba,
+    // Lifted right-hand content card & interior surfaces
     pub bg_canvas: Rgba,
     pub bg_sidebar: Rgba,
-    pub bg_rail: Rgba,
     pub bg_elevated: Rgba,
     pub bg_hover: Rgba,
     pub bg_selected: Rgba,
@@ -19,6 +25,7 @@ pub struct Theme {
     pub bg_input: Rgba,
     pub border_subtle: Rgba,
     pub border_strong: Rgba,
+    pub card_border: Rgba,
     pub text_primary: Rgba,
     pub text_secondary: Rgba,
     pub text_muted: Rgba,
@@ -47,21 +54,28 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            bg_canvas: rgb(0x111318),
-            bg_sidebar: rgb(0x161920),
-            bg_rail: rgb(0x0d0f14),
-            bg_elevated: rgb(0x1c2029),
-            bg_hover: rgb(0x242a36),
-            bg_selected: rgb(0x22324d),
-            bg_code: rgb(0x171b24),
-            bg_input: rgb(0x0e1015),
-            border_subtle: rgb(0x242935),
-            border_strong: rgb(0x363e50),
-            text_primary: rgb(0xeaf0f7),
-            text_secondary: rgb(0xb5bfd0),
-            text_muted: rgb(0x788399),
+            // Frosted obsidian glass over macOS NSVisualEffectView
+            bg_vibrancy: rgba(0x11141bc2),
+            bg_glass_control: rgba(0xffffff10),
+            bg_glass_hover: rgba(0xffffff14),
+            bg_glass_selected: rgba(0x63a1ff30),
+            border_glass: rgba(0xffffff14),
+            // Crisp lifted card surface
+            bg_canvas: rgb(0x161922),
+            bg_sidebar: rgb(0x1a1e28),
+            bg_elevated: rgb(0x1f2430),
+            bg_hover: rgb(0x272d3c),
+            bg_selected: rgb(0x243652),
+            bg_code: rgb(0x11141c),
+            bg_input: rgb(0x11141b),
+            border_subtle: rgb(0x262c3a),
+            border_strong: rgb(0x394256),
+            card_border: rgba(0xffffff18),
+            text_primary: rgb(0xedf2f8),
+            text_secondary: rgb(0xb7c1d4),
+            text_muted: rgb(0x7c879e),
             accent_primary: rgb(0x63a1ff),
-            accent_soft: rgba(0x63a1ff26),
+            accent_soft: rgba(0x63a1ff28),
             tag_emergency: rgb(0xf66272),
             tag_important: rgb(0xf7ab2d),
             tag_hard: rgb(0xab8ffb),
@@ -84,21 +98,28 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
+            // Translucent cool alabaster frosted glass over macOS NSVisualEffectView
+            bg_vibrancy: rgba(0xeef1f6b8),
+            bg_glass_control: rgba(0xffffffb8),
+            bg_glass_hover: rgba(0x0f172a0e),
+            bg_glass_selected: rgba(0x2563eb20),
+            border_glass: rgba(0x0f172a14),
+            // Pure elevated lifted sheet
             bg_canvas: rgb(0xffffff),
-            bg_sidebar: rgb(0xf5f6f9),
-            bg_rail: rgb(0xebeef4),
-            bg_elevated: rgb(0xfafbfc),
-            bg_hover: rgb(0xe6eaf1),
+            bg_sidebar: rgb(0xf7f8fb),
+            bg_elevated: rgb(0xf8f9fc),
+            bg_hover: rgb(0xe9edf4),
             bg_selected: rgb(0xdbeafe),
-            bg_code: rgb(0xf1f3f7),
+            bg_code: rgb(0xf3f5f9),
             bg_input: rgb(0xffffff),
-            border_subtle: rgb(0xe2e6ee),
-            border_strong: rgb(0xc5cedc),
+            border_subtle: rgb(0xe7ebf2),
+            border_strong: rgb(0xcbd3e1),
+            card_border: rgba(0x0f172a16),
             text_primary: rgb(0x0f172a),
             text_secondary: rgb(0x334155),
             text_muted: rgb(0x64748b),
             accent_primary: rgb(0x2563eb),
-            accent_soft: rgba(0x2563eb1c),
+            accent_soft: rgba(0x2563eb1a),
             tag_emergency: rgb(0xdc2626),
             tag_important: rgb(0xd97706),
             tag_hard: rgb(0x7c3aed),
@@ -125,6 +146,41 @@ impl Theme {
         }
     }
 
+    /// Multi-layer macOS drop shadow for the Retty-style lifted right content card.
+    pub fn card_shadow(&self) -> Vec<BoxShadow> {
+        if self.mode == ThemeMode::Dark {
+            vec![
+                BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, 0.34),
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(8.0),
+                    spread_radius: px(0.0),
+                },
+                BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, 0.26),
+                    offset: point(px(0.0), px(10.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(-4.0),
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: hsla(220.0 / 360.0, 0.35, 0.12, 0.06),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(4.0),
+                    spread_radius: px(0.0),
+                },
+                BoxShadow {
+                    color: hsla(220.0 / 360.0, 0.35, 0.12, 0.09),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(22.0),
+                    spread_radius: px(-3.0),
+                },
+            ]
+        }
+    }
+
     pub fn tag_color(&self, tag: &str) -> Rgba {
         match tag.to_lowercase().as_str() {
             "emergency" | "urgent" | "p0" => self.tag_emergency,
@@ -137,7 +193,7 @@ impl Theme {
 
     pub fn soft_bg(&self, c: Rgba) -> Hsla {
         let mut h: Hsla = c.into();
-        h.a = if self.mode == ThemeMode::Dark { 0.17 } else { 0.13 };
+        h.a = if self.mode == ThemeMode::Dark { 0.18 } else { 0.13 };
         h
     }
 }

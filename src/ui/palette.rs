@@ -1,3 +1,4 @@
+use crate::icons::{Icon, icon};
 use crate::search::PaletteItemKind;
 use crate::ui::MiDWorkspace;
 use gpui::prelude::FluentBuilder;
@@ -64,13 +65,7 @@ impl MiDWorkspace {
                                     .gap(px(8.0))
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(t.accent_primary)
-                                            .child("⌕"),
-                                    )
+                                    .child(icon(Icon::Search, px(15.0), t.accent_primary))
                                     .child(
                                         div()
                                             .flex_1()
@@ -204,11 +199,11 @@ impl MiDWorkspace {
                             .children(items.iter().enumerate().map(|(i, item)| {
                                 let is_sel = i == selected;
                                 let item_click = item.clone();
-                                let (icon, badge_col) = match &item.kind {
-                                    PaletteItemKind::File(_) => ("▪", t.accent_primary),
-                                    PaletteItemKind::Action(_) => ("⌘", t.tag_hard),
-                                    PaletteItemKind::Tag(_) => ("#", t.tag_easy),
-                                    PaletteItemKind::Todo(_) => ("☑", t.tag_important),
+                                let (ic, badge_col) = match &item.kind {
+                                    PaletteItemKind::File(_) => (Icon::FileText, t.accent_primary),
+                                    PaletteItemKind::Action(_) => (Icon::Sparkles, t.tag_hard),
+                                    PaletteItemKind::Tag(_) => (Icon::Tag, t.tag_easy),
+                                    PaletteItemKind::Todo(_) => (Icon::Todos, t.tag_important),
                                 };
 
                                 div()
@@ -238,14 +233,11 @@ impl MiDWorkspace {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .w(px(22.0))
-                                                    .h(px(22.0))
-                                                    .rounded(px(5.0))
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(6.0))
                                                     .bg(t.soft_bg(badge_col))
-                                                    .text_color(badge_col)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .child(icon),
+                                                    .child(icon(ic, px(13.0), badge_col)),
                                             )
                                             .child(
                                                 div()

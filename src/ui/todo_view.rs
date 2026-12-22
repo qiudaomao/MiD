@@ -1,3 +1,4 @@
+use crate::icons::{Icon, icon};
 use crate::todo::{PRESET_TAGS, TimelineZoom, TodoColor, compute_timeline_bar};
 use crate::ui::{InputFocus, MiDWorkspace, TodoLayout};
 use chrono::{Duration, Local};
@@ -697,14 +698,27 @@ impl MiDWorkspace {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("td-chk-{}", item.id)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .hover(|s| s.bg(t.bg_hover))
                                     .cursor_pointer()
-                                    .text_sm()
-                                    .text_color(if item.done { t.success } else { t.text_muted })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.todos.toggle_done(&id_done);
                                         cx.notify();
                                     }))
-                                    .child(if item.done { "☑" } else { "☐" }),
+                                    .child(icon(
+                                        if item.done {
+                                            Icon::CheckSquare
+                                        } else {
+                                            Icon::Square
+                                        },
+                                        px(15.0),
+                                        if item.done { t.success } else { t.text_muted },
+                                    )),
                             )
                             .child(
                                 div()
@@ -828,18 +842,19 @@ impl MiDWorkspace {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("td-del-{}", item.id)))
-                                    .px(px(5.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .hover(|s| s.bg(t.bg_hover).text_color(t.tag_emergency))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(5.0))
+                                    .hover(|s| s.bg(t.bg_hover))
                                     .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.todos.delete(&id_del);
                                         cx.notify();
                                     }))
-                                    .child("×"),
+                                    .child(icon(Icon::Close, px(12.0), t.text_muted)),
                             ),
                     )
             }))

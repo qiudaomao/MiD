@@ -1,3 +1,4 @@
+use crate::icons::{Icon, icon};
 use crate::ui::{InputFocus, MiDWorkspace};
 use crate::vault::NoteKind;
 use gpui::prelude::FluentBuilder;
@@ -85,7 +86,7 @@ impl MiDWorkspace {
                                     .gap(px(8.0))
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().text_color(t.accent_primary).text_sm().child("⌕"))
+                                    .child(icon(Icon::Search, px(14.5), t.accent_primary))
                                     .child(
                                         div()
                                             .flex_1()
@@ -104,19 +105,21 @@ impl MiDWorkspace {
                                 el.child(
                                     div()
                                         .id("global-search-clear")
-                                        .px(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(18.0))
+                                        .h(px(18.0))
                                         .rounded(px(4.0))
-                                        .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                        .hover(|s| s.bg(t.bg_hover))
                                         .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(t.text_muted)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.search_query.clear();
                                             this.run_global_search(false, cx);
                                             cx.notify();
                                         }))
-                                        .child("×"),
+                                        .child(icon(Icon::Close, px(12.0), t.text_muted)),
                                 )
                             }),
                     )

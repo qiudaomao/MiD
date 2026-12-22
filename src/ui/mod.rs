@@ -5,6 +5,7 @@ pub mod sidebar;
 pub mod todo_view;
 
 use crate::config::AppConfig;
+use crate::icons::{Icon, icon};
 use crate::parser::{
     LineSyntaxKind, MdBlock, ParsedFrontmatter, compute_line_syntax, parse_markdown_blocks,
     split_frontmatter,
@@ -1475,38 +1476,49 @@ impl MiDWorkspace {
             "Ctrl+Shift+P"
         };
         let left_pad = if cfg!(target_os = "macos") {
-            px(76.0)
+            px(78.0)
         } else {
-            px(10.0)
+            px(12.0)
         };
 
         div()
             .flex()
             .items_center()
             .justify_between()
-            .h(px(42.0))
+            .h(px(44.0))
             .pl(left_pad)
             .when(!cfg!(target_os = "windows"), |el| el.pr(px(12.0)))
-            .bg(t.bg_sidebar)
-            .border_b_1()
-            .border_color(t.border_subtle)
+            // Transparent over macOS vibrancy shell — no heavy bottom border!
             .child(
-                // Left: Brand + Vault Switcher + Sidebar Toggle
+                // Left: Sidebar toggle + Vault glass switcher
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(t.accent_soft)
-                            .text_color(t.accent_primary)
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .window_control_area(WindowControlArea::Drag)
-                            .child("MiD"),
+                            .id("toggle-sidebar-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(t.bg_glass_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_visible = !this.sidebar_visible;
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                Icon::PanelLeft,
+                                px(15.0),
+                                if self.sidebar_visible {
+                                    t.text_primary
+                                } else {
+                                    t.text_muted
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -1514,13 +1526,13 @@ impl MiDWorkspace {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(t.bg_elevated)
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .rounded(px(7.0))
+                            .bg(t.bg_glass_control)
                             .border_1()
-                            .border_color(t.border_subtle)
-                            .hover(|s| s.bg(t.bg_hover).border_color(t.border_strong))
+                            .border_color(t.border_glass)
+                            .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
@@ -1528,27 +1540,9 @@ impl MiDWorkspace {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_vault_dialog(cx);
                             }))
-                            .child(format!("◈ {}  ▾", self.vault.name)),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-sidebar-btn")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(if self.sidebar_visible {
-                                t.accent_primary
-                            } else {
-                                t.text_muted
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar_visible = !this.sidebar_visible;
-                                cx.notify();
-                            }))
-                            .child(if self.sidebar_visible { "◧" } else { "▤" }),
+                            .child(icon(Icon::Vault, px(13.0), t.accent_primary))
+                            .child(self.vault.name.clone())
+                            .child(icon(Icon::ChevronDown, px(12.0), t.text_muted)),
                     ),
             )
             // Draggable spacer left of search pill
@@ -1559,19 +1553,19 @@ impl MiDWorkspace {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
-                // Center: Goto Anywhere trigger pill
+                // Center: Frosted Goto Anywhere trigger pill
                 div()
                     .id("palette-pill")
                     .flex()
                     .items_center()
                     .justify_between()
-                    .w(px(320.0))
-                    .px(px(12.0))
-                    .py(px(4.5))
+                    .w(px(310.0))
+                    .px(px(11.0))
+                    .py(px(5.0))
                     .rounded(px(8.0))
-                    .bg(t.bg_input)
+                    .bg(t.bg_glass_control)
                     .border_1()
-                    .border_color(t.border_subtle)
+                    .border_color(t.border_glass)
                     .hover(|s| s.border_color(t.accent_primary))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1582,22 +1576,20 @@ impl MiDWorkspace {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(7.0))
                             .text_xs()
                             .text_color(t.text_muted)
-                            .child("⌕")
-                            .child("Goto notes, >actions, #tags, @todos..."),
+                            .child(icon(Icon::Search, px(13.0), t.text_muted))
+                            .child("Search notes, >actions, #tags..."),
                     )
                     .child(
                         div()
-                            .px(px(6.0))
+                            .px(px(5.5))
                             .py(px(1.0))
                             .rounded(px(4.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_subtle)
+                            .bg(t.bg_glass_hover)
                             .text_color(t.text_muted)
-                            .text_xs()
+                            .text_size(px(10.0))
                             .child(shortcut_hint),
                     ),
             )
@@ -1609,7 +1601,7 @@ impl MiDWorkspace {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
-                // Right: Mode segmented control + Assets folder + Theme + Custom Windows Window Controls
+                // Right: Mode segmented glass control + Assets folder + Theme + Windows Controls
                 div()
                     .flex()
                     .items_center()
@@ -1620,10 +1612,10 @@ impl MiDWorkspace {
                             .flex()
                             .items_center()
                             .p(px(2.0))
-                            .rounded(px(7.0))
-                            .bg(t.bg_input)
+                            .rounded(px(8.0))
+                            .bg(t.bg_glass_control)
                             .border_1()
-                            .border_color(t.border_subtle)
+                            .border_color(t.border_glass)
                             .child(self.mode_pill("Edit", EditorMode::Edit, cx))
                             .child(self.mode_pill("Dual", EditorMode::Dual, cx))
                             .child(self.mode_pill("View", EditorMode::View, cx)),
@@ -1631,36 +1623,49 @@ impl MiDWorkspace {
                     .child(
                         div()
                             .id("assets-folder-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(t.bg_elevated)
+                            .py(px(4.5))
+                            .rounded(px(7.0))
+                            .bg(t.bg_glass_control)
                             .border_1()
-                            .border_color(t.border_subtle)
-                            .hover(|s| s.bg(t.bg_hover).border_color(t.border_strong))
+                            .border_color(t.border_glass)
+                            .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
                             .text_xs()
                             .text_color(t.text_secondary)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pick_assets_folder_dialog(cx);
                             }))
-                            .child(format!("📎 {}", self.vault.assets_folder)),
+                            .child(icon(Icon::Image, px(13.0), t.text_muted))
+                            .child(self.vault.assets_folder.clone()),
                     )
                     .child(
                         div()
                             .id("theme-toggle-btn")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(t.text_secondary)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_theme();
                                 cx.notify();
                             }))
-                            .child(if self.config.dark_mode { "☀" } else { "☾" }),
+                            .child(icon(
+                                if self.config.dark_mode {
+                                    Icon::Sun
+                                } else {
+                                    Icon::Moon
+                                },
+                                px(15.0),
+                                t.text_secondary,
+                            )),
                     )
                     .when(cfg!(target_os = "windows"), |el| {
                         el.child(self.render_windows_controls(is_maximized))
@@ -1762,12 +1767,13 @@ impl MiDWorkspace {
             .flex_col()
             .justify_between()
             .items_center()
-            .w(px(54.0))
+            .w(px(52.0))
             .h_full()
-            .py(px(10.0))
-            .bg(t.bg_rail)
+            .pt(px(4.0))
+            .pb(px(12.0))
+            // Transparent over macOS NSVisualEffectView vibrancy!
             .border_r_1()
-            .border_color(t.border_subtle)
+            .border_color(t.border_glass)
             .child(
                 div()
                     .flex()
@@ -1775,11 +1781,16 @@ impl MiDWorkspace {
                     .items_center()
                     .gap(px(6.0))
                     .w_full()
-                    .child(self.rail_btn("rail-notes", "✎", "Notes", ActiveNav::Notes, None, cx))
+                    .child(self.rail_btn(
+                        "rail-notes",
+                        Icon::Notes,
+                        ActiveNav::Notes,
+                        None,
+                        cx,
+                    ))
                     .child(self.rail_btn(
                         "rail-todos",
-                        "☑",
-                        "Todos",
+                        Icon::Todos,
                         ActiveNav::Todos,
                         if active_todos > 0 {
                             Some(active_todos)
@@ -1788,7 +1799,13 @@ impl MiDWorkspace {
                         },
                         cx,
                     ))
-                    .child(self.rail_btn("rail-search", "⌕", "Search", ActiveNav::Search, None, cx)),
+                    .child(self.rail_btn(
+                        "rail-search",
+                        Icon::Search,
+                        ActiveNav::Search,
+                        None,
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -1799,8 +1816,7 @@ impl MiDWorkspace {
                     .w_full()
                     .child(self.rail_btn(
                         "rail-settings",
-                        "⚙",
-                        "Prefs",
+                        Icon::Settings,
                         ActiveNav::Settings,
                         None,
                         cx,
@@ -1811,8 +1827,7 @@ impl MiDWorkspace {
     fn rail_btn(
         &self,
         id: &'static str,
-        icon: &'static str,
-        label: &'static str,
+        ic: Icon,
         target: ActiveNav,
         badge: Option<usize>,
         cx: &mut Context<Self>,
@@ -1825,38 +1840,23 @@ impl MiDWorkspace {
             .items_center()
             .justify_center()
             .w_full()
-            .when(active, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(6.0))
-                        .bottom(px(6.0))
-                        .w(px(3.0))
-                        .rounded_r(px(3.0))
-                        .bg(t.accent_primary),
-                )
-            })
             .child(
                 div()
                     .id(id)
                     .relative()
                     .flex()
-                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .w(px(42.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .rounded(px(9.0))
                     .cursor_pointer()
-                    .gap(px(1.0))
                     .when(active, |el| {
-                        el.bg(t.accent_soft).text_color(t.accent_primary)
+                        el.bg(t.bg_glass_selected)
+                            .border_1()
+                            .border_color(t.border_glass)
                     })
-                    .when(!active, |el| {
-                        el.text_color(t.text_muted)
-                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-                    })
+                    .when(!active, |el| el.hover(|s| s.bg(t.bg_glass_hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.nav = target;
                         this.input_focus = match target {
@@ -1869,17 +1869,15 @@ impl MiDWorkspace {
                         };
                         cx.notify();
                     }))
-                    .child(div().text_sm().child(icon))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .child(label),
-                    )
+                    .child(icon(
+                        ic,
+                        px(17.0),
+                        if active {
+                            t.accent_primary
+                        } else {
+                            t.text_secondary
+                        },
+                    ))
                     .when_some(badge, |el, count| {
                         el.child(
                             div()
@@ -2244,9 +2242,9 @@ impl MiDWorkspace {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(26.0))
-            .px(px(10.0))
-            .bg(t.bg_rail)
+            .h(px(28.0))
+            .px(px(12.0))
+            .bg(t.bg_elevated)
             .border_t_1()
             .border_color(t.border_subtle)
             .text_xs()
@@ -2259,10 +2257,11 @@ impl MiDWorkspace {
                         div()
                             .id("status-vim-pill")
                             .px(px(7.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(mode_bg)
-                            .text_color(rgb(0x0d1016))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .bg(t.soft_bg(mode_bg))
+                            .text_color(mode_bg)
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::BOLD)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2285,13 +2284,13 @@ impl MiDWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .when_some(bg_status, |el, st| {
                         el.child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
                                 .bg(t.accent_soft)
                                 .text_color(t.accent_primary)
                                 .child(st),
@@ -2301,8 +2300,8 @@ impl MiDWorkspace {
                         el.child(
                             div()
                                 .px(px(7.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
                                 .bg(t.accent_soft)
                                 .text_color(t.accent_primary)
                                 .font_weight(FontWeight::MEDIUM)
@@ -2317,6 +2316,7 @@ impl MiDWorkspace {
 impl Render for MiDWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let show_sidebar = self.nav == ActiveNav::Notes && self.sidebar_visible;
 
         div()
             .id("mid-root")
@@ -2324,7 +2324,8 @@ impl Render for MiDWorkspace {
             .flex()
             .flex_col()
             .size_full()
-            .bg(t.bg_canvas)
+            // Translucent frosted vibrancy backdrop (backed by macOS NSVisualEffectView blur)
+            .bg(t.bg_vibrancy)
             .text_color(t.text_primary)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -2342,17 +2343,50 @@ impl Render for MiDWorkspace {
                     .min_h_0()
                     .w_full()
                     .child(self.render_rail(cx))
-                    .when(self.nav == ActiveNav::Notes && self.sidebar_visible, |el| {
-                        el.child(self.render_sidebar(cx))
-                    })
-                    .child(match self.nav {
-                        ActiveNav::Notes => self.render_editor_workspace(cx).into_any_element(),
-                        ActiveNav::Todos => self.render_todo_workspace(cx).into_any_element(),
-                        ActiveNav::Search => self.render_search_workspace(cx).into_any_element(),
-                        ActiveNav::Settings => self.render_settings(cx).into_any_element(),
-                    }),
+                    .when(show_sidebar, |el| el.child(self.render_sidebar(cx)))
+                    .child(
+                        // Retty-style lifted floating content card over the frosted vibrancy shell
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .pt(px(2.0))
+                            .pr(px(10.0))
+                            .pb(px(10.0))
+                            .pl(if show_sidebar { px(4.0) } else { px(10.0) })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .bg(t.bg_canvas)
+                                    .rounded(px(12.0))
+                                    .border_1()
+                                    .border_color(t.card_border)
+                                    .shadow(t.card_shadow())
+                                    .overflow_hidden()
+                                    .child(match self.nav {
+                                        ActiveNav::Notes => {
+                                            self.render_editor_workspace(cx).into_any_element()
+                                        }
+                                        ActiveNav::Todos => {
+                                            self.render_todo_workspace(cx).into_any_element()
+                                        }
+                                        ActiveNav::Search => {
+                                            self.render_search_workspace(cx).into_any_element()
+                                        }
+                                        ActiveNav::Settings => {
+                                            self.render_settings(cx).into_any_element()
+                                        }
+                                    })
+                                    .child(self.render_statusbar(cx)),
+                            ),
+                    ),
             )
-            .child(self.render_statusbar(cx))
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
             })
