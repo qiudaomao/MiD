@@ -2,6 +2,7 @@
 
 mod actions;
 mod config;
+mod i18n;
 mod icons;
 mod macos_menu;
 mod macos_vibrancy;
@@ -21,9 +22,10 @@ fn main() {
     Application::new()
         .with_assets(icons::IconAssets)
         .run(|cx: &mut App| {
-            // Register standard macOS menus & keybindings
+            // Register standard macOS menus & keybindings (localized from saved language)
+            let initial_lang = config::AppConfig::load().language;
             cx.bind_keys(actions::build_keybindings());
-            cx.set_menus(actions::build_app_menus());
+            cx.set_menus(actions::build_app_menus(initial_lang));
 
             // App-level standard macOS actions
             cx.on_action(|_: &actions::Quit, cx| cx.quit());

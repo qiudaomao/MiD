@@ -1,6 +1,6 @@
 use crate::icons::{Icon, icon};
 use crate::search::PaletteItemKind;
-use crate::ui::MiDWorkspace;
+use crate::ui::{MiDWorkspace, track_ime_bounds};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -62,6 +62,7 @@ impl MiDWorkspace {
                             .border_color(t.border_subtle)
                             .child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
@@ -69,9 +70,10 @@ impl MiDWorkspace {
                                     .min_w_0()
                                     .text_sm()
                                     .cursor_text()
+                                    .child(track_ime_bounds(self.ime_anchor_bounds.clone()))
                                     .child(icon(Icon::Search, px(15.0), t.accent_primary))
                                     .child(self.palette_query.render_content(
-                                        "Type file name, >action, #tag, or @todo...",
+                                        self.tr("palette.placeholder"),
                                         true,
                                         t,
                                         px(16.0),
@@ -100,7 +102,7 @@ impl MiDWorkspace {
                                                     this.refresh_palette_results();
                                                     cx.notify();
                                                 }))
-                                                .child("Clear"),
+                                                .child(self.tr("palette.clear")),
                                         )
                                     })
                                     .child(
@@ -130,16 +132,16 @@ impl MiDWorkspace {
                             .border_color(t.border_subtle)
                             .children(
                                 [
-                                    ("All", None, ""),
-                                    ("> Actions", Some('>'), ">"),
-                                    ("# Tags", Some('#'), "#"),
-                                    ("@ Todos", Some('@'), "@"),
+                                    ("all", self.tr("palette.all"), None, ""),
+                                    ("actions", self.tr("palette.actions"), Some('>'), ">"),
+                                    ("tags", self.tr("palette.tags"), Some('#'), "#"),
+                                    ("todos", self.tr("palette.todos"), Some('@'), "@"),
                                 ]
                                 .into_iter()
-                                .map(|(lbl, pfx, insert_pfx)| {
+                                .map(|(id_key, lbl, pfx, insert_pfx)| {
                                     let is_active = active_prefix == pfx;
                                     div()
-                                        .id(SharedString::from(format!("pal-scope-{}", lbl)))
+                                        .id(SharedString::from(format!("pal-scope-{}", id_key)))
                                         .px(px(8.0))
                                         .py(px(2.0))
                                         .rounded(px(5.0))
@@ -195,7 +197,7 @@ impl MiDWorkspace {
                                         .p(px(20.0))
                                         .text_xs()
                                         .text_color(t.text_muted)
-                                        .child("No matching files, actions, tags, or todos."),
+                                        .child(self.tr("palette.empty")),
                                 )
                             })
                             .children(items.iter().enumerate().map(|(i, item)| {
@@ -317,8 +319,8 @@ impl MiDWorkspace {
                             .border_color(t.border_subtle)
                             .text_size(px(10.5))
                             .text_color(t.text_muted)
-                            .child(format!("{} result(s)", items.len()))
-                            .child("↑↓ Navigate  ·  ←→ Cursor  ·  ↵ Open  ·  Esc Close"),
+                            .child(format!("{} {}", items.len(), self.tr("palette.results")))
+                            .child(self.tr("palette.footer_hint")),
                     ),
             )
     }

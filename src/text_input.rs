@@ -4,7 +4,8 @@ use std::ops::Range;
 
 /// Native-feeling single-line text input state supporting arrow-key cursor movement,
 /// Shift selection, Alt/Option word navigation, Cmd+Left/Right/Home/End, Cmd+A/C/X/V,
-/// Backspace, forward Delete, Alt+Backspace word delete, and Cmd+Backspace line delete.
+/// Backspace, forward Delete, Alt+Backspace word delete, Cmd+Backspace line delete,
+/// AND full macOS/Windows CJK IME marked/composing text!
 #[derive(Clone, Debug, Default)]
 pub struct TextInputState {
     pub text: String,
@@ -12,6 +13,8 @@ pub struct TextInputState {
     pub cursor: usize,
     /// Optional selection anchor as a character index.
     pub anchor: Option<usize>,
+    /// Active IME marked/composing range as UTF-8 byte range within `self.text`.
+    pub marked_range: Option<Range<usize>>,
 }
 
 impl TextInputState {
@@ -22,6 +25,7 @@ impl TextInputState {
             text,
             cursor,
             anchor: None,
+            marked_range: None,
         }
     }
 
@@ -37,12 +41,14 @@ impl TextInputState {
         self.text.clear();
         self.cursor = 0;
         self.anchor = None;
+        self.marked_range = None;
     }
 
     pub fn set_text(&mut self, value: impl Into<String>) {
         self.text = value.into();
         self.cursor = self.char_len();
         self.anchor = None;
+        self.marked_range = None;
     }
 
     /// Set text and pre-select `[start_char..end_char]` (e.g. stem of `Untitled.md`).
@@ -53,6 +59,64 @@ impl TextInputState {
         let e = end_char.min(len);
         self.anchor = if s != e { Some(s) } else { None };
         self.cursor = e;
+        self.marked_range = None;
+    }
+
+    pub fn selection_byte_range(&self) -> Range<usize> {
+        if let Some(r) = self.selection_char_range() {
+            char_to_byte(&self.text, r.start)..char_to_byte(&self.text, r.end)
+        } else {
+            let b = char_to_byte(&self.text, self.cursor);
+            b..b
+        }
+    }
+
+    /// Replace a UTF-8 byte range (or current marked/selected range when `None`) with committed text.
+    pub fn ime_replace_text(&mut self, range_utf8: Option<Range<usize>>, new_text: &str) {
+        let range = range_utf8
+            .or_else(|| self.marked_range.take())
+            .unwrap_or_else(|| self.selection_byte_range());
+        let s = clamp_byte(&self.text, range.start);
+        let e = clamp_byte(&self.text, range.end).max(s);
+        let clean = new_text.replace(['\r', '\n'], " ");
+        self.text.replace_range(s..e, &clean);
+        self.cursor = byte_to_char(&self.text, s + clean.len());
+        self.anchor = None;
+        self.marked_range = None;
+    }
+
+    /// Replace a UTF-8 byte range with IME marked/composing text (e.g. Chinese pinyin `ni'hao`).
+    pub fn ime_replace_and_mark(
+        &mut self,
+        range_utf8: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_utf8: Option<Range<usize>>,
+    ) {
+        let range = range_utf8
+            .or_else(|| self.marked_range.take())
+            .unwrap_or_else(|| self.selection_byte_range());
+        let s = clamp_byte(&self.text, range.start);
+        let e = clamp_byte(&self.text, range.end).max(s);
+        let clean = new_text.replace(['\r', '\n'], " ");
+        self.text.replace_range(s..e, &clean);
+        if !clean.is_empty() {
+            self.marked_range = Some(s..s + clean.len());
+        } else {
+            self.marked_range = None;
+        }
+        if let Some(sel) = new_selected_utf8 {
+            let sel_s = byte_to_char(&self.text, clamp_byte(&self.text, s + sel.start));
+            let sel_e = byte_to_char(&self.text, clamp_byte(&self.text, s + sel.end));
+            self.cursor = sel_e;
+            self.anchor = if sel_s != sel_e { Some(sel_s) } else { None };
+        } else {
+            self.cursor = byte_to_char(&self.text, s + clean.len());
+            self.anchor = None;
+        }
+    }
+
+    pub fn unmark(&mut self) {
+        self.marked_range = None;
     }
 
     pub fn select_all(&mut self) {
@@ -104,17 +168,24 @@ impl TextInputState {
         self.anchor = None;
     }
 
+    /// Returns true for navigation/deletion keys handled directly in `on_key_down`.
+    /// Printable characters return false so GPUI forwards them to OS IME / EntityInputHandler.
+    pub fn handles_key(key: &str) -> bool {
+        matches!(key, "left" | "right" | "home" | "end" | "backspace" | "delete")
+    }
+
     /// Handle a keystroke. Returns `true` if the text content was modified (not just cursor move).
     pub fn handle_key(
         &mut self,
         key: &str,
-        key_char: Option<&str>,
+        _key_char: Option<&str>,
         mods: &Modifiers,
     ) -> bool {
         let primary = is_primary(mods);
         let len = self.char_len();
         self.cursor = self.cursor.min(len);
 
+        // Handle navigation & deletion keys only (printable characters arrive via GPUI EntityInputHandler / IME!)
         match key {
             "left" => {
                 if !mods.shift {
@@ -217,19 +288,7 @@ impl TextInputState {
                 self.text.replace_range(s..e, "");
                 true
             }
-            _ => {
-                if primary || mods.control {
-                    return false;
-                }
-                if let Some(ch) = key_char {
-                    if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                        let single = ch.replace(['\r', '\n'], " ");
-                        self.insert_str(&single);
-                        return true;
-                    }
-                }
-                false
-            }
+            _ => false,
         }
     }
 
@@ -291,6 +350,39 @@ impl TextInputState {
                 .into_any_element();
         }
 
+        if let Some(ref marked) = self.marked_range {
+            let s = clamp_byte(&self.text, marked.start);
+            let e = clamp_byte(&self.text, marked.end).max(s);
+            let before = self.text[..s].to_string();
+            let composing = self.text[s..e].to_string();
+            let after = self.text[e..].to_string();
+            return div()
+                .flex()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(div().text_color(theme.text_primary).child(before))
+                .child(
+                    div()
+                        .underline()
+                        .bg(theme.accent_soft)
+                        .text_color(theme.text_primary)
+                        .child(composing),
+                )
+                .child(
+                    div()
+                        .w(px(1.5))
+                        .h(caret_height)
+                        .flex_shrink_0()
+                        .rounded(px(1.0))
+                        .bg(theme.accent_primary),
+                )
+                .child(div().text_color(theme.text_primary).child(after))
+                .into_any_element();
+        }
+
         if let Some(sel) = self.selection_char_range() {
             let s = char_to_byte(&self.text, sel.start);
             let e = char_to_byte(&self.text, sel.end);
@@ -347,6 +439,19 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(b, _)| b)
         .unwrap_or(s.len())
+}
+
+fn byte_to_char(s: &str, byte_idx: usize) -> usize {
+    let b = clamp_byte(s, byte_idx);
+    s[..b].chars().count()
+}
+
+fn clamp_byte(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 fn is_word_char(c: char) -> bool {
@@ -407,19 +512,19 @@ mod tests {
         inp.handle_key("left", None, &alt);
         assert_eq!(inp.cursor, 6);
 
-        // Insert at cursor
-        inp.handle_key("x", Some("X"), &none);
-        assert_eq!(inp.text, "hello Xworld");
-        assert_eq!(inp.cursor, 7);
+        // Insert at cursor (simulating IME commit)
+        inp.ime_replace_text(None, "你好");
+        assert_eq!(inp.text, "hello 你好world");
+        assert_eq!(inp.cursor, 8);
 
-        // Shift+Left selects "X", Backspace deletes it
+        // Shift+Left selects "好", Backspace deletes it
         inp.handle_key("left", None, &shift);
-        assert_eq!(inp.selected_text().as_deref(), Some("X"));
+        assert_eq!(inp.selected_text().as_deref(), Some("好"));
         assert!(inp.handle_key("backspace", None, &none));
-        assert_eq!(inp.text, "hello world");
+        assert_eq!(inp.text, "hello 你world");
 
         // Forward delete removes 'w'
         assert!(inp.handle_key("delete", None, &none));
-        assert_eq!(inp.text, "hello orld");
+        assert_eq!(inp.text, "hello 你orld");
     }
 }

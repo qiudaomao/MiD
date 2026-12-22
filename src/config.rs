@@ -1,3 +1,4 @@
+use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -14,6 +15,8 @@ pub struct AppConfig {
     pub dark_mode: bool,
     #[serde(default = "default_true")]
     pub vim_enabled: bool,
+    #[serde(default)]
+    pub language: Language,
 }
 
 fn default_true() -> bool {
@@ -28,6 +31,7 @@ impl Default for AppConfig {
             assets_folders: HashMap::new(),
             dark_mode: true,
             vim_enabled: true,
+            language: Language::En,
         }
     }
 }

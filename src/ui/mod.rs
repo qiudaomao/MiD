@@ -6,6 +6,7 @@ pub mod todo_view;
 
 use crate::actions;
 use crate::config::AppConfig;
+use crate::i18n::Language;
 use crate::icons::{Icon, icon};
 use crate::macos_menu::{NativeMenuEntry, reveal_in_file_manager, show_native_context_menu};
 use crate::parser::{
@@ -42,7 +43,6 @@ pub enum ActiveNav {
     Notes,
     Todos,
     Search,
-    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,6 +433,9 @@ pub struct MiDWorkspace {
     pub palette_results: Vec<PaletteItem>,
     pub palette_scroll_handle: ScrollHandle,
 
+    // Settings Popup Modal (bottom-right gear / Cmd+,)
+    pub settings_open: bool,
+
     // Global Search (Cmd+Shift+F)
     pub search_gen: u64,
     pub search_loading: bool,
@@ -452,9 +455,10 @@ pub struct MiDWorkspace {
     pub todo_show_done: bool,
     pub todo_draft: TodoDraft,
 
-    // Focus & feedback
+    // Focus, IME anchor & feedback
     pub focus_handle: FocusHandle,
     pub input_focus: InputFocus,
+    pub ime_anchor_bounds: Rc<RefCell<Bounds<Pixels>>>,
     pub toast: Option<String>,
     pub toast_gen: u64,
     pub applied_dark_mode: bool,
@@ -518,6 +522,7 @@ impl MiDWorkspace {
             palette_selected: 0,
             palette_results: Vec::new(),
             palette_scroll_handle: ScrollHandle::new(),
+            settings_open: false,
             search_gen: 0,
             search_loading: false,
             search_query: TextInputState::default(),
@@ -535,6 +540,7 @@ impl MiDWorkspace {
             todo_draft: TodoDraft::default(),
             focus_handle,
             input_focus: InputFocus::Editor,
+            ime_anchor_bounds: Rc::new(RefCell::new(Bounds::default())),
             toast: Some("Loading vault in background...".to_string()),
             toast_gen: 0,
             applied_dark_mode: theme_mode == ThemeMode::Dark,
@@ -542,6 +548,56 @@ impl MiDWorkspace {
 
         ws.start_vault_load(vault_path, cx);
         ws
+    }
+
+    pub fn tr(&self, key: &str) -> &'static str {
+        self.config.language.tr(key)
+    }
+
+    pub fn sort_label(&self, order: FileSortOrder) -> &'static str {
+        match order {
+            FileSortOrder::ModifiedDesc => self.tr("sort.modified"),
+            FileSortOrder::CreatedDesc => self.tr("sort.created"),
+            FileSortOrder::NameAsc => self.tr("sort.name"),
+        }
+    }
+
+    pub fn kind_label(&self, kind: NoteKind) -> &'static str {
+        match kind {
+            NoteKind::Markdown => self.tr("editor.markdown"),
+            NoteKind::PlainText => self.tr("editor.plain_text"),
+        }
+    }
+
+    pub fn set_language(&mut self, lang: Language, cx: &mut Context<Self>) {
+        if self.config.language == lang {
+            return;
+        }
+        self.config.language = lang;
+        self.config.save();
+        cx.set_menus(actions::build_app_menus(lang));
+        if self.palette_open {
+            self.refresh_palette_results();
+        }
+        let msg = match lang {
+            Language::En => "Language switched to English",
+            Language::Zh => "语言已切换为简体中文",
+        };
+        self.notify_toast(msg, cx);
+    }
+
+    pub fn toggle_language(&mut self, cx: &mut Context<Self>) {
+        let next = self.config.language.toggle();
+        self.set_language(next, cx);
+    }
+
+    pub fn toggle_settings(&mut self) {
+        if self.settings_open {
+            self.settings_open = false;
+        } else {
+            self.palette_open = false;
+            self.settings_open = true;
+        }
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -616,24 +672,29 @@ impl MiDWorkspace {
         self.file_sort = order;
         self.vault.resort(order);
         self.rebuild_sidebar_rows();
-        self.notify_toast(format!("Sorted by {}", order.label()), cx);
+        let lbl = self.sort_label(order);
+        let msg = match self.config.language {
+            Language::En => format!("Sorted by {}", lbl),
+            Language::Zh => format!("排序方式：{}", lbl),
+        };
+        self.notify_toast(msg, cx);
     }
 
     pub fn show_sort_menu(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let entries = [
             NativeMenuEntry::checked_item(
                 1,
-                "Latest Modified",
+                self.tr("sort.modified"),
                 self.file_sort == FileSortOrder::ModifiedDesc,
             ),
             NativeMenuEntry::checked_item(
                 2,
-                "Latest Created",
+                self.tr("sort.created"),
                 self.file_sort == FileSortOrder::CreatedDesc,
             ),
             NativeMenuEntry::checked_item(
                 3,
-                "Name (A–Z)",
+                self.tr("sort.name"),
                 self.file_sort == FileSortOrder::NameAsc,
             ),
         ];
@@ -659,7 +720,12 @@ impl MiDWorkspace {
     }
 
     pub fn refresh_palette_results(&mut self) {
-        self.palette_results = query_palette(&self.vault, &self.todos, &self.palette_query.text);
+        self.palette_results = query_palette(
+            &self.vault,
+            &self.todos,
+            &self.palette_query.text,
+            self.config.language,
+        );
         if self.palette_results.is_empty() {
             self.palette_selected = 0;
         } else {
@@ -969,6 +1035,7 @@ impl MiDWorkspace {
     }
 
     pub fn open_palette(&mut self) {
+        self.settings_open = false;
         self.palette_open = true;
         self.palette_query.clear();
         self.palette_selected = 0;
@@ -1348,34 +1415,34 @@ impl MiDWorkspace {
         let is_bookmarked = self.vault.bookmarks.contains(&rel);
 
         let entries = [
-            NativeMenuEntry::item(1, "Copy", "c", has_selection),
-            NativeMenuEntry::item(2, "Copy All Text", "", true),
-            NativeMenuEntry::item(3, "Select All", "a", true),
+            NativeMenuEntry::item(1, self.tr("ctx.copy"), "c", has_selection),
+            NativeMenuEntry::item(2, self.tr("ctx.copy_all"), "", true),
+            NativeMenuEntry::item(3, self.tr("ctx.select_all"), "a", true),
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(
                 4,
                 if self.editor_mode == EditorMode::View {
-                    "Switch to Dual Column"
+                    self.tr("ctx.switch_dual")
                 } else {
-                    "Switch to View Mode"
+                    self.tr("ctx.switch_view")
                 },
                 "",
                 true,
             ),
-            NativeMenuEntry::item(5, "Switch to Edit Mode", "", true),
+            NativeMenuEntry::item(5, self.tr("ctx.switch_edit"), "", true),
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(
                 6,
                 if is_bookmarked {
-                    "Remove Bookmark"
+                    self.tr("ctx.remove_bookmark")
                 } else {
-                    "Add Bookmark"
+                    self.tr("ctx.add_bookmark")
                 },
                 "d",
                 true,
             ),
-            NativeMenuEntry::item(7, "Copy Note Path", "", true),
-            NativeMenuEntry::item(8, "Reveal in Finder", "", true),
+            NativeMenuEntry::item(7, self.tr("ctx.copy_note_path"), "", true),
+            NativeMenuEntry::item(8, self.tr("ctx.reveal_finder"), "", true),
         ];
 
         if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
@@ -1434,21 +1501,21 @@ impl MiDWorkspace {
         };
         let is_bookmarked = self.vault.bookmarks.contains(&rel);
         let entries = [
-            NativeMenuEntry::item(1, "Cut Line", "x", true),
-            NativeMenuEntry::item(2, "Copy Line", "c", true),
-            NativeMenuEntry::item(3, "Paste", "v", true),
-            NativeMenuEntry::item(4, "Paste Clipboard Image", "", true),
+            NativeMenuEntry::item(1, self.tr("ctx.cut_line"), "x", true),
+            NativeMenuEntry::item(2, self.tr("ctx.copy_line"), "c", true),
+            NativeMenuEntry::item(3, self.tr("ctx.paste"), "v", true),
+            NativeMenuEntry::item(4, self.tr("ctx.paste_image"), "", true),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(5, "Undo", "z", true),
-            NativeMenuEntry::item(6, "Redo", "", true),
+            NativeMenuEntry::item(5, self.tr("ctx.undo"), "z", true),
+            NativeMenuEntry::item(6, self.tr("ctx.redo"), "", true),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(7, "Save", "s", true),
+            NativeMenuEntry::item(7, self.tr("ctx.save"), "s", true),
             NativeMenuEntry::item(
                 8,
                 if is_bookmarked {
-                    "Remove Bookmark"
+                    self.tr("ctx.remove_bookmark")
                 } else {
-                    "Add Bookmark"
+                    self.tr("ctx.add_bookmark")
                 },
                 "d",
                 true,
@@ -1456,14 +1523,14 @@ impl MiDWorkspace {
             NativeMenuEntry::item(
                 9,
                 if self.config.vim_enabled {
-                    "Disable Vim Keybindings"
+                    self.tr("ctx.disable_vim")
                 } else {
-                    "Enable Vim Keybindings"
+                    self.tr("ctx.enable_vim")
                 },
                 "",
                 true,
             ),
-            NativeMenuEntry::item(10, "Reveal in Finder", "", true),
+            NativeMenuEntry::item(10, self.tr("ctx.reveal_finder"), "", true),
         ];
 
         if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
@@ -1513,23 +1580,23 @@ impl MiDWorkspace {
     ) {
         let is_bookmarked = self.vault.bookmarks.contains(rel_path);
         let entries = [
-            NativeMenuEntry::item(1, "Open Note", "", true),
-            NativeMenuEntry::item(2, "Rename…", "", true),
+            NativeMenuEntry::item(1, self.tr("ctx.open_note"), "", true),
+            NativeMenuEntry::item(2, self.tr("ctx.rename"), "", true),
             NativeMenuEntry::item(
                 3,
                 if is_bookmarked {
-                    "Remove Bookmark"
+                    self.tr("ctx.remove_bookmark")
                 } else {
-                    "Bookmark Note"
+                    self.tr("ctx.bookmark_note")
                 },
                 "",
                 true,
             ),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(4, "Copy Relative Path", "", true),
-            NativeMenuEntry::item(5, "Reveal in Finder", "", true),
+            NativeMenuEntry::item(4, self.tr("ctx.copy_rel_path"), "", true),
+            NativeMenuEntry::item(5, self.tr("ctx.reveal_finder"), "", true),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(6, "New Note", "n", true),
+            NativeMenuEntry::item(6, self.tr("ctx.new_note"), "n", true),
         ];
 
         if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
@@ -1690,14 +1757,13 @@ impl MiDWorkspace {
             PaletteItemKind::Action(act) => match act {
                 PaletteAction::OpenVault => self.open_vault_dialog(cx),
                 PaletteAction::PickAssetsFolder => self.pick_assets_folder_dialog(cx),
-                PaletteAction::NewMarkdownNote | PaletteAction::NewPlainTextNote => {
-                    self.create_and_rename_note(cx)
-                }
+                PaletteAction::NewMarkdownNote => self.create_and_rename_note(cx),
                 PaletteAction::ModeEdit => self.set_editor_mode(EditorMode::Edit),
                 PaletteAction::ModeDual => self.set_editor_mode(EditorMode::Dual),
                 PaletteAction::ModeView => self.set_editor_mode(EditorMode::View),
                 PaletteAction::ToggleVim => self.toggle_vim(cx),
                 PaletteAction::ToggleTheme => self.toggle_theme(),
+                PaletteAction::ToggleLanguage => self.toggle_language(cx),
                 PaletteAction::ToggleBookmark => {
                     if let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) {
                         let added = self.vault.toggle_bookmark(&rel);
@@ -1725,12 +1791,71 @@ impl MiDWorkspace {
         }
     }
 
+    fn active_ime_target(&self) -> Option<(&str, Range<usize>, Option<Range<usize>>)> {
+        if self.settings_open {
+            return None;
+        }
+        if self.palette_open {
+            return Some((
+                &self.palette_query.text,
+                self.palette_query.selection_byte_range(),
+                self.palette_query.marked_range.clone(),
+            ));
+        }
+        let inp: Option<&TextInputState> = match self.input_focus {
+            InputFocus::Palette => Some(&self.palette_query),
+            InputFocus::GlobalSearch => Some(&self.search_query),
+            InputFocus::SidebarFilter => Some(&self.sidebar_filter),
+            InputFocus::RenameNote => Some(&self.rename_input),
+            InputFocus::TodoTitle => Some(&self.todo_draft.title),
+            InputFocus::TodoCategory => Some(&self.todo_draft.category),
+            InputFocus::TodoStartTime => Some(&self.todo_draft.start_input),
+            InputFocus::TodoCustomTag => Some(&self.todo_draft.custom_tag),
+            InputFocus::Editor => None,
+        };
+        if let Some(inp) = inp {
+            return Some((
+                &inp.text,
+                inp.selection_byte_range(),
+                inp.marked_range.clone(),
+            ));
+        }
+        if self.nav == ActiveNav::Notes && self.editor_mode != EditorMode::View {
+            if let Some(tab) = self.active_tab_ref() {
+                if tab.buffer.accepts_ime_input() {
+                    return Some((
+                        tab.buffer.ime_active_text(),
+                        tab.buffer.ime_selection_byte_range(),
+                        tab.buffer.ime_marked_range(),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn has_active_ime_marked(&self) -> bool {
+        self.active_ime_target()
+            .and_then(|(_, _, marked)| marked)
+            .is_some()
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
         let key = ks.key.as_str();
         let key_char = ks.key_char.as_deref();
         let primary = is_primary_mod(mods);
+
+        // Close Settings popup on Escape
+        if self.settings_open {
+            if key == "escape" {
+                self.settings_open = false;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
 
         // Cmd/Ctrl + 1..9 switches tabs cleanly (other primary shortcuts handled via menu actions)
         if primary && !mods.shift && key.len() == 1 {
@@ -1745,6 +1870,7 @@ impl MiDWorkspace {
                             let vault = &self.vault;
                             self.tabs[target_idx].ensure_preview_cache(vault);
                         }
+                        cx.stop_propagation();
                         cx.notify();
                         return;
                     }
@@ -1757,25 +1883,35 @@ impl MiDWorkspace {
             return;
         }
 
+        // While OS IME is actively composing (e.g. Chinese Pinyin candidates), let NSTextInputContext handle all keys!
+        if self.has_active_ime_marked() {
+            return;
+        }
+
         if self.palette_open {
-            self.handle_palette_key(key, key_char, mods, cx);
-            cx.notify();
+            if self.handle_palette_key(key, key_char, mods, cx) {
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
 
         match self.input_focus {
             InputFocus::GlobalSearch => {
-                if key == "escape" {
+                let handled = if key == "escape" {
                     self.nav = ActiveNav::Notes;
                     self.input_focus = InputFocus::Editor;
+                    true
                 } else if key == "up" {
                     if self.search_selected_idx > 0 {
                         self.select_search_hit(self.search_selected_idx - 1);
                     }
+                    true
                 } else if key == "down" {
                     if self.search_selected_idx + 1 < self.search_hits.len() {
                         self.select_search_hit(self.search_selected_idx + 1);
                     }
+                    true
                 } else if key == "enter" {
                     if let Some(hit) = self
                         .search_hits
@@ -1786,83 +1922,146 @@ impl MiDWorkspace {
                         let ln = hit.matches.first().map(|m| m.line_number);
                         self.open_note(&rel, ln);
                     }
-                } else if self.search_query.handle_key(key, key_char, mods) {
-                    self.run_global_search(true, cx);
+                    true
+                } else if TextInputState::handles_key(key) {
+                    if self.search_query.handle_key(key, key_char, mods) {
+                        self.run_global_search(true, cx);
+                    }
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.notify();
             }
             InputFocus::SidebarFilter => {
-                if key == "escape" {
+                let handled = if key == "escape" {
                     self.sidebar_filter.clear();
                     self.rebuild_sidebar_rows();
                     self.input_focus = InputFocus::Editor;
+                    true
                 } else if key == "enter" {
                     if let Some(SidebarRow::File { rel_path, .. }) = self.sidebar_rows.first() {
                         let rel = rel_path.clone();
                         self.open_note(&rel, None);
                     }
-                } else if self.sidebar_filter.handle_key(key, key_char, mods) {
-                    self.rebuild_sidebar_rows();
+                    true
+                } else if TextInputState::handles_key(key) {
+                    if self.sidebar_filter.handle_key(key, key_char, mods) {
+                        self.rebuild_sidebar_rows();
+                    }
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.notify();
             }
             InputFocus::RenameNote => {
-                if key == "escape" {
+                let handled = if key == "escape" {
                     self.cancel_rename();
+                    true
                 } else if key == "enter" {
                     self.commit_rename(cx);
-                } else {
+                    true
+                } else if TextInputState::handles_key(key) {
                     self.rename_input.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.notify();
             }
             InputFocus::TodoTitle => {
-                if key == "enter" {
+                let handled = if key == "enter" {
                     self.add_todo_from_draft(cx);
+                    true
                 } else if key == "tab" {
                     self.input_focus = InputFocus::TodoCategory;
+                    true
                 } else if key == "escape" {
                     self.input_focus = InputFocus::Editor;
-                } else {
+                    true
+                } else if TextInputState::handles_key(key) {
                     self.todo_draft.title.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.notify();
             }
             InputFocus::TodoCategory => {
-                if key == "enter" {
+                let handled = if key == "enter" {
                     self.add_todo_from_draft(cx);
+                    true
                 } else if key == "tab" {
                     self.input_focus = InputFocus::TodoStartTime;
+                    true
                 } else if key == "escape" {
                     self.input_focus = InputFocus::Editor;
-                } else {
+                    true
+                } else if TextInputState::handles_key(key) {
                     self.todo_draft.category.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.notify();
             }
             InputFocus::TodoStartTime => {
-                if key == "enter" {
+                let handled = if key == "enter" {
                     self.add_todo_from_draft(cx);
+                    true
                 } else if key == "tab" {
                     self.input_focus = InputFocus::TodoCustomTag;
+                    true
                 } else if key == "escape" {
                     self.input_focus = InputFocus::Editor;
-                } else {
+                    true
+                } else if TextInputState::handles_key(key) {
                     self.todo_draft.start_input.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.notify();
             }
             InputFocus::TodoCustomTag => {
-                if key == "enter" {
+                let handled = if key == "enter" {
                     self.add_todo_from_draft(cx);
+                    true
                 } else if key == "tab" {
                     self.input_focus = InputFocus::TodoTitle;
+                    true
                 } else if key == "escape" {
                     self.input_focus = InputFocus::Editor;
-                } else {
+                    true
+                } else if TextInputState::handles_key(key) {
                     self.todo_draft.custom_tag.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.notify();
             }
             InputFocus::Palette => {}
             InputFocus::Editor => {
@@ -1874,13 +2073,17 @@ impl MiDWorkspace {
                 };
                 let prev_version = self.tabs[idx].buffer.version;
                 let prev_row = self.tabs[idx].buffer.row;
-                let res = self.tabs[idx].buffer.handle_key_ext(
+                let (handled, res) = self.tabs[idx].buffer.handle_key_ime(
                     key,
                     key_char,
                     mods.control,
                     mods.shift,
                     mods.alt,
                 );
+                if !handled {
+                    // Leave printable keys unconsumed so macOS/Windows IME (EntityInputHandler) receives them!
+                    return;
+                }
                 if self.tabs[idx].buffer.version != prev_version {
                     self.sync_active_tab_after_edit(cx);
                 } else if self.tabs[idx].buffer.row != prev_row {
@@ -1901,6 +2104,7 @@ impl MiDWorkspace {
                     VimCommandResult::OpenTodos => self.nav = ActiveNav::Todos,
                     VimCommandResult::Message(msg) => self.notify_toast(msg, cx),
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
         }
@@ -1912,13 +2116,17 @@ impl MiDWorkspace {
         key_char: Option<&str>,
         mods: &Modifiers,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match key {
-            "escape" => self.close_palette(),
+            "escape" => {
+                self.close_palette();
+                true
+            }
             "up" => {
                 self.palette_selected = self.palette_selected.saturating_sub(1);
                 self.palette_scroll_handle
                     .scroll_to_item(self.palette_selected);
+                true
             }
             "down" => {
                 if !self.palette_results.is_empty() {
@@ -1927,19 +2135,23 @@ impl MiDWorkspace {
                     self.palette_scroll_handle
                         .scroll_to_item(self.palette_selected);
                 }
+                true
             }
             "enter" => {
                 if let Some(chosen) = self.palette_results.get(self.palette_selected).cloned() {
                     self.execute_palette_item(&chosen, cx);
                 }
+                true
             }
-            _ => {
+            _ if TextInputState::handles_key(key) => {
                 if self.palette_query.handle_key(key, key_char, mods) {
                     self.palette_selected = 0;
                     self.refresh_palette_results();
                     self.palette_scroll_handle.scroll_to_item(0);
                 }
+                true
             }
+            _ => false,
         }
     }
 
@@ -2181,9 +2393,9 @@ impl MiDWorkspace {
                             .bg(t.bg_glass_control)
                             .border_1()
                             .border_color(t.border_glass)
-                            .child(self.mode_pill("Edit", EditorMode::Edit, cx))
-                            .child(self.mode_pill("Dual", EditorMode::Dual, cx))
-                            .child(self.mode_pill("View", EditorMode::View, cx)),
+                            .child(self.mode_pill("edit", self.tr("mode.edit"), EditorMode::Edit, cx))
+                            .child(self.mode_pill("dual", self.tr("mode.dual"), EditorMode::Dual, cx))
+                            .child(self.mode_pill("view", self.tr("mode.view"), EditorMode::View, cx)),
                     )
                     .child(
                         div()
@@ -2293,6 +2505,7 @@ impl MiDWorkspace {
 
     fn mode_pill(
         &self,
+        id_key: &'static str,
         label: &'static str,
         mode: EditorMode,
         cx: &mut Context<Self>,
@@ -2300,7 +2513,7 @@ impl MiDWorkspace {
         let t = self.theme;
         let active = self.nav == ActiveNav::Notes && self.editor_mode == mode;
         div()
-            .id(SharedString::from(format!("mode-{}", label)))
+            .id(SharedString::from(format!("mode-{}", id_key)))
             .px(px(9.0))
             .py(px(2.5))
             .rounded(px(5.0))
@@ -2323,282 +2536,458 @@ impl MiDWorkspace {
             .child(label)
     }
 
-    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Settings Popup Modal — clicking outside, pressing Escape, or tapping the Settings button / Cmd+, again closes it!
+    fn render_settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let recent = self.config.recent_vaults.clone();
+        let lang = self.config.language;
         let mod_key = if cfg!(target_os = "macos") {
             "Cmd"
         } else {
             "Ctrl"
         };
 
-        let shortcuts = [
-            (format!("{}+Shift+P", mod_key), "Goto Anywhere (files, actions, tags, todos)"),
-            (format!("{}+Shift+F", mod_key), "Global Search (.md, .txt, YAML)"),
-            (format!("{}+E", mod_key), "Cycle Edit / Dual / View mode"),
-            (format!("{}+B", mod_key), "Toggle Sidebar"),
-            (format!("{}+S", mod_key), "Save active note"),
-            (format!("{}+N", mod_key), "New note (inline rename)"),
-            (format!("{}+W", mod_key), "Close active tab"),
-            (format!("{}+1..9", mod_key), "Switch to tab 1–9"),
-            (format!("{}+D", mod_key), "Toggle Obsidian bookmark"),
-            (format!("{}+Z / {}+Shift+Z", mod_key, mod_key), "Undo / Redo"),
-            (format!("{}+V", mod_key), "Paste text or auto-save clipboard image"),
-            (format!("{}+T", mod_key), "Open Todos & Timeline"),
-        ];
+        let shortcuts: [(String, &str); 12] = match lang {
+            Language::En => [
+                (format!("{}+Shift+P", mod_key), "Goto Anywhere (files, actions, tags, todos)"),
+                (format!("{}+Shift+F", mod_key), "Global Search (.md, .txt, YAML)"),
+                (format!("{}+E", mod_key), "Cycle Edit / Dual / View mode"),
+                (format!("{}+B", mod_key), "Toggle Sidebar"),
+                (format!("{}+S", mod_key), "Save active note"),
+                (format!("{}+N", mod_key), "New note (inline rename)"),
+                (format!("{}+W", mod_key), "Close active tab"),
+                (format!("{}+1..9", mod_key), "Switch to tab 1–9"),
+                (format!("{}+D", mod_key), "Toggle Obsidian bookmark"),
+                (format!("{}+Z / {}+Shift+Z", mod_key, mod_key), "Undo / Redo"),
+                (format!("{}+V", mod_key), "Paste text or auto-save clipboard image"),
+                (format!("{}+T", mod_key), "Open Todos & Timeline"),
+            ],
+            Language::Zh => [
+                (format!("{}+Shift+P", mod_key), "命令面板（文件、命令、标签、待办）"),
+                (format!("{}+Shift+F", mod_key), "全局搜索 (.md, .txt, YAML)"),
+                (format!("{}+E", mod_key), "循环切换 编辑 / 双栏 / 预览 模式"),
+                (format!("{}+B", mod_key), "显示 / 隐藏侧边栏"),
+                (format!("{}+S", mod_key), "保存当前笔记"),
+                (format!("{}+N", mod_key), "新建笔记（直接重命名）"),
+                (format!("{}+W", mod_key), "关闭当前标签页"),
+                (format!("{}+1..9", mod_key), "切换到第 1–9 个标签页"),
+                (format!("{}+D", mod_key), "收藏 / 取消收藏当前笔记"),
+                (format!("{}+Z / {}+Shift+Z", mod_key, mod_key), "撤销 / 重做"),
+                (format!("{}+V", mod_key), "粘贴文本或自动保存剪贴板图片"),
+                (format!("{}+T", mod_key), "打开待办与时间轴"),
+            ],
+        };
 
         div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .rounded_t(px(11.0))
-            .overflow_y_scroll()
-            .bg(t.bg_canvas)
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_center()
             .p(px(28.0))
+            .bg(rgba(0x00000072))
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .id("settings-modal")
                     .flex()
                     .flex_col()
-                    .gap(px(18.0))
-                    .max_w(px(720.0))
+                    .w(px(640.0))
+                    .max_h(px(600.0))
+                    .rounded(px(12.0))
+                    .bg(t.bg_canvas)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow_lg()
+                    .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
                     .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.text_primary)
-                            .child("MiD Settings"),
-                    )
-                    .child(
+                        // Modal header (rounded top corners, zero corner bleed)
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .p(px(16.0))
-                            .rounded(px(10.0))
+                            .items_center()
+                            .justify_between()
+                            .flex_shrink_0()
+                            .px(px(18.0))
+                            .py(px(13.0))
+                            .rounded_t(px(11.0))
                             .bg(t.bg_elevated)
-                            .border_1()
+                            .border_b_1()
                             .border_color(t.border_subtle)
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child("Vault & Image Assets"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .child(format!("Current Vault: {}", self.vault.root.display())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .child(format!(
-                                        "Image Paste Assets Folder: {} ({})",
-                                        self.vault.assets_folder,
-                                        self.vault.assets_dir_abs().display()
-                                    )),
-                            )
-                            .child(
-                                div()
                                     .flex()
+                                    .items_center()
                                     .gap(px(8.0))
-                                    .pt(px(4.0))
+                                    .child(icon(Icon::Settings, px(15.0), t.accent_primary))
                                     .child(
                                         div()
-                                            .id("settings-open-vault")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.accent_primary)
-                                            .text_color(rgb(0xffffff))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_vault_dialog(cx);
-                                            }))
-                                            .child("Open Obsidian Vault..."),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("settings-pick-assets")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.bg_sidebar)
-                                            .border_1()
-                                            .border_color(t.border_strong)
-                                            .hover(|s| s.bg(t.bg_hover))
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
                                             .text_color(t.text_primary)
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pick_assets_folder_dialog(cx);
-                                            }))
-                                            .child("Pick Assets Folder..."),
+                                            .child(self.tr("settings.title")),
                                     ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .p(px(16.0))
-                            .rounded(px(10.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child("Editor & Appearance"),
                             )
                             .child(
                                 div()
+                                    .id("settings-close-btn")
                                     .flex()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .id("settings-vim-toggle")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(if self.config.vim_enabled {
-                                                t.accent_soft
-                                            } else {
-                                                t.bg_sidebar
-                                            })
-                                            .border_1()
-                                            .border_color(if self.config.vim_enabled {
-                                                t.accent_primary
-                                            } else {
-                                                t.border_subtle
-                                            })
-                                            .text_color(t.text_primary)
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_vim(cx);
-                                                cx.notify();
-                                            }))
-                                            .child(if self.config.vim_enabled {
-                                                "✓ Vim Keybindings: ON"
-                                            } else {
-                                                "○ Vim Keybindings: OFF"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("settings-theme-toggle")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.bg_sidebar)
-                                            .border_1()
-                                            .border_color(t.border_subtle)
-                                            .hover(|s| s.bg(t.bg_hover))
-                                            .text_color(t.text_primary)
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_theme();
-                                                cx.notify();
-                                            }))
-                                            .child(if self.config.dark_mode {
-                                                "Theme: Dark (Switch to Light)"
-                                            } else {
-                                                "Theme: Light (Switch to Dark)"
-                                            }),
-                                    ),
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Close, px(13.5), t.text_muted)),
                             ),
                     )
                     .child(
+                        // Scrollable settings body (rounded bottom corners)
                         div()
+                            .id("settings-scroll")
                             .flex()
                             .flex_col()
-                            .gap(px(8.0))
-                            .p(px(16.0))
-                            .rounded(px(10.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_subtle)
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .rounded_b(px(11.0))
+                            .bg(t.bg_canvas)
+                            .p(px(18.0))
+                            .gap(px(14.0))
+                            // Language selector (English / 简体中文)
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child("Keyboard Shortcuts"),
-                            )
-                            .children(shortcuts.into_iter().map(|(keys, desc)| {
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .py(px(3.0))
-                                    .border_b_1()
+                                    .gap(px(12.0))
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
                                     .border_color(t.border_subtle)
-                                    .child(div().text_xs().text_color(t.text_secondary).child(desc))
                                     .child(
                                         div()
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(self.tr("settings.language_section")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .p(px(2.0))
+                                            .rounded(px(7.0))
                                             .bg(t.bg_sidebar)
                                             .border_1()
                                             .border_color(t.border_subtle)
-                                            .font_family("monospace")
-                                            .text_xs()
-                                            .text_color(t.accent_primary)
-                                            .child(keys),
+                                            .children(
+                                                [Language::En, Language::Zh].into_iter().map(
+                                                    |choice| {
+                                                        let active = lang == choice;
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "lang-{:?}",
+                                                                choice
+                                                            )))
+                                                            .px(px(11.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .when(active, |el| {
+                                                                el.bg(t.accent_soft)
+                                                                    .text_color(t.accent_primary)
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                            })
+                                                            .when(!active, |el| {
+                                                                el.text_color(t.text_muted).hover(
+                                                                    |s| s.text_color(t.text_primary),
+                                                                )
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.set_language(choice, cx);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(choice.display_name())
+                                                    },
+                                                ),
+                                            ),
+                                    ),
+                            )
+                            // Vault & Image Assets
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(self.tr("settings.vault_section")),
                                     )
-                            })),
-                    )
-                    .when(!recent.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .p(px(16.0))
-                                .rounded(px(10.0))
-                                .bg(t.bg_elevated)
-                                .border_1()
-                                .border_color(t.border_subtle)
-                                .child(
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_muted)
+                                            .child(format!(
+                                                "{}: {}",
+                                                self.tr("settings.current_vault"),
+                                                self.vault.root.display()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_muted)
+                                            .child(format!(
+                                                "{}: {} ({})",
+                                                self.tr("settings.assets_folder"),
+                                                self.vault.assets_folder,
+                                                self.vault.assets_dir_abs().display()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(8.0))
+                                            .pt(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id("settings-open-vault")
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.accent_primary)
+                                                    .text_color(rgb(0xffffff))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.settings_open = false;
+                                                        this.open_vault_dialog(cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr("settings.open_vault")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-pick-assets")
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.bg_sidebar)
+                                                    .border_1()
+                                                    .border_color(t.border_strong)
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .text_color(t.text_primary)
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.settings_open = false;
+                                                        this.pick_assets_folder_dialog(cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr("settings.pick_assets")),
+                                            ),
+                                    ),
+                            )
+                            // Editor & Appearance
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(self.tr("settings.editor_section")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .id("settings-vim-toggle")
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(if self.config.vim_enabled {
+                                                        t.accent_soft
+                                                    } else {
+                                                        t.bg_sidebar
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if self.config.vim_enabled {
+                                                        t.accent_primary
+                                                    } else {
+                                                        t.border_subtle
+                                                    })
+                                                    .text_color(t.text_primary)
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_vim(cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if self.config.vim_enabled {
+                                                        self.tr("settings.vim_on")
+                                                    } else {
+                                                        self.tr("settings.vim_off")
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-theme-toggle")
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.bg_sidebar)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .text_color(t.text_primary)
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_theme();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if self.config.dark_mode {
+                                                        self.tr("settings.theme_dark")
+                                                    } else {
+                                                        self.tr("settings.theme_light")
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            // Keyboard Shortcuts
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(self.tr("settings.shortcuts_section")),
+                                    )
+                                    .children(shortcuts.into_iter().map(|(keys, desc)| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .py(px(3.0))
+                                            .border_b_1()
+                                            .border_color(t.border_subtle)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_secondary)
+                                                    .child(desc),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.bg_sidebar)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                                    .font_family("monospace")
+                                                    .text_xs()
+                                                    .text_color(t.accent_primary)
+                                                    .child(keys),
+                                            )
+                                    })),
+                            )
+                            .when(!recent.is_empty(), |el| {
+                                el.child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.text_primary)
-                                        .child("Recent Vaults"),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .p(px(14.0))
+                                        .rounded(px(10.0))
+                                        .bg(t.bg_elevated)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .child(self.tr("settings.recent_vaults")),
+                                        )
+                                        .children(recent.into_iter().enumerate().map(|(i, p)| {
+                                            let label = p.display().to_string();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "recent-vault-{}",
+                                                    i
+                                                )))
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .hover(|s| s.bg(t.bg_hover))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(t.text_secondary)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if p.exists() {
+                                                        this.settings_open = false;
+                                                        this.start_vault_load(p.clone(), cx);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(label)
+                                        })),
                                 )
-                                .children(recent.into_iter().enumerate().map(|(i, p)| {
-                                    let label = p.display().to_string();
-                                    div()
-                                        .id(SharedString::from(format!("recent-vault-{}", i)))
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
-                                        .hover(|s| s.bg(t.bg_hover))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(t.text_secondary)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if p.exists() {
-                                                this.start_vault_load(p.clone(), cx);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(label)
-                                })),
-                        )
-                    }),
+                            }),
+                    ),
             )
     }
 
@@ -2617,7 +3006,11 @@ impl MiDWorkspace {
                     };
                     (tab.buffer.mode.label(), bg)
                 };
-                let dirty = if tab.buffer.dirty { " • modified" } else { "" };
+                let dirty = if tab.buffer.dirty {
+                    format!(" • {}", self.tr("editor.modified"))
+                } else {
+                    String::new()
+                };
                 let cmd = if tab.buffer.mode == VimMode::Command {
                     Some(format!(":{}", tab.buffer.command_line))
                 } else if let Some(op) = tab.buffer.pending_op {
@@ -2636,10 +3029,16 @@ impl MiDWorkspace {
                         tab.buffer.row + 1,
                         tab.buffer.lines.len(),
                         tab.buffer.col + 1,
-                        tab.kind.label(),
+                        self.kind_label(tab.kind),
                         dirty
                     ),
-                    format!("{} words · ~{} min read", words, mins),
+                    format!(
+                        "{} {} · ~{} {}",
+                        words,
+                        self.tr("editor.words"),
+                        mins,
+                        self.tr("editor.min_read")
+                    ),
                     cmd,
                 )
             } else {
@@ -2650,8 +3049,8 @@ impl MiDWorkspace {
                         "STD"
                     },
                     t.vim_normal,
-                    format!("{} notes in vault", self.vault.notes.len()),
-                    format!("{} todos", self.todos.items.len()),
+                    format!("{} {}", self.vault.notes.len(), self.tr("sidebar.notes_unit")),
+                    format!("{} {}", self.todos.items.len(), self.tr("nav.todos")),
                     None,
                 )
             };
@@ -2740,6 +3139,208 @@ impl MiDWorkspace {
     }
 }
 
+impl EntityInputHandler for MiDWorkspace {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (text, _, _) = self.active_ime_target()?;
+        let utf8 = utf16_range_to_utf8(text, range_utf16);
+        *adjusted_range = Some(range_to_utf16(text, utf8.clone()));
+        Some(text[utf8].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let (text, sel_utf8, _) = self.active_ime_target()?;
+        Some(UTF16Selection {
+            range: range_to_utf16(text, sel_utf8),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let (text, _, marked) = self.active_ime_target()?;
+        marked.map(|m| range_to_utf16(text, m))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.palette_query.unmark();
+        } else if let Some(inp) = self.focused_text_input_mut() {
+            inp.unmark();
+        } else if let Some(tab) = self.active_tab_mut() {
+            tab.buffer.ime_unmark();
+        }
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_open {
+            return;
+        }
+        if self.palette_open {
+            let range_utf8 = range_utf16.map(|r| utf16_range_to_utf8(&self.palette_query.text, r));
+            self.palette_query.ime_replace_text(range_utf8, text);
+            self.palette_selected = 0;
+            self.refresh_palette_results();
+            self.palette_scroll_handle.scroll_to_item(0);
+            cx.notify();
+            return;
+        }
+
+        let focus = self.input_focus;
+        if focus != InputFocus::Editor {
+            if let Some(inp) = self.focused_text_input_mut() {
+                let range_utf8 = range_utf16.map(|r| utf16_range_to_utf8(&inp.text, r));
+                inp.ime_replace_text(range_utf8, text);
+            }
+            match focus {
+                InputFocus::SidebarFilter => self.rebuild_sidebar_rows(),
+                InputFocus::GlobalSearch => self.run_global_search(true, cx),
+                InputFocus::Palette => {
+                    self.palette_selected = 0;
+                    self.refresh_palette_results();
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.nav == ActiveNav::Notes && self.editor_mode != EditorMode::View {
+            if let Some(idx) = self.active_tab {
+                if self.tabs[idx].buffer.accepts_ime_input() {
+                    let range_utf8 = range_utf16
+                        .map(|r| utf16_range_to_utf8(self.tabs[idx].buffer.ime_active_text(), r));
+                    self.tabs[idx].buffer.ime_replace_text(range_utf8, text);
+                    self.sync_active_tab_after_edit(cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_open {
+            return;
+        }
+        let new_sel_utf8 = new_selected_range_utf16.map(|r| utf16_range_to_utf8(new_text, r));
+
+        if self.palette_open {
+            let range_utf8 = range_utf16.map(|r| utf16_range_to_utf8(&self.palette_query.text, r));
+            self.palette_query
+                .ime_replace_and_mark(range_utf8, new_text, new_sel_utf8);
+            self.palette_selected = 0;
+            self.refresh_palette_results();
+            self.palette_scroll_handle.scroll_to_item(0);
+            cx.notify();
+            return;
+        }
+
+        let focus = self.input_focus;
+        if focus != InputFocus::Editor {
+            if let Some(inp) = self.focused_text_input_mut() {
+                let range_utf8 = range_utf16.map(|r| utf16_range_to_utf8(&inp.text, r));
+                inp.ime_replace_and_mark(range_utf8, new_text, new_sel_utf8);
+            }
+            match focus {
+                InputFocus::SidebarFilter => self.rebuild_sidebar_rows(),
+                InputFocus::GlobalSearch => self.run_global_search(true, cx),
+                InputFocus::Palette => {
+                    self.palette_selected = 0;
+                    self.refresh_palette_results();
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.nav == ActiveNav::Notes && self.editor_mode != EditorMode::View {
+            if let Some(idx) = self.active_tab {
+                if self.tabs[idx].buffer.accepts_ime_input() {
+                    let range_utf8 = range_utf16
+                        .map(|r| utf16_range_to_utf8(self.tabs[idx].buffer.ime_active_text(), r));
+                    self.tabs[idx]
+                        .buffer
+                        .ime_replace_and_mark(range_utf8, new_text, new_sel_utf8);
+                    self.sync_active_tab_after_edit(cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let anchor = *self.ime_anchor_bounds.borrow();
+        if anchor.size.width > px(1.0) && anchor.size.height > px(1.0) {
+            let max_dx = (f32::from(anchor.size.width) - 16.0).max(0.0);
+            let dx = (range_utf16.start as f32 * 8.0).min(max_dx);
+            return Some(Bounds::new(
+                point(anchor.origin.x + px(dx), anchor.origin.y),
+                size(px(12.0), anchor.size.height),
+            ));
+        }
+        Some(Bounds::new(
+            point(element_bounds.origin.x + px(120.0), element_bounds.origin.y + px(120.0)),
+            size(px(12.0), px(22.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+/// Zero-cost invisible canvas that records the screen bounds of the active focused input/line
+/// so macOS positions the Chinese/CJK Pinyin candidate window directly beneath the cursor.
+pub fn track_ime_bounds(anchor: Rc<RefCell<Bounds<Pixels>>>) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| {
+            *anchor.borrow_mut() = bounds;
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 impl Render for MiDWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.applied_dark_mode != self.config.dark_mode {
@@ -2748,6 +3349,8 @@ impl Render for MiDWorkspace {
         }
         let t = self.theme;
         let show_sidebar = self.sidebar_visible;
+        let focus_for_ime = self.focus_handle.clone();
+        let entity_for_ime = cx.entity().clone();
 
         div()
             .id("mid-root")
@@ -2759,14 +3362,28 @@ impl Render for MiDWorkspace {
             .bg(t.bg_vibrancy)
             .text_color(t.text_primary)
             .track_focus(&self.focus_handle)
+            // Register native OS IME / EntityInputHandler (enables Chinese/CJK Pinyin everywhere!)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus_for_ime,
+                            ElementInputHandler::new(bounds, entity_for_ime.clone()),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             // Wire standard macOS application menu bar actions
             .on_action(cx.listener(|this, _: &actions::About, _, cx| {
                 this.notify_toast("MiD v0.1.0 — Native GPUI Markdown & Obsidian Vault App", cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::OpenPreferences, _, cx| {
-                this.nav = ActiveNav::Settings;
-                this.input_focus = InputFocus::Editor;
+                this.toggle_settings();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::NewMarkdownNote, _, cx| {
@@ -2900,6 +3517,10 @@ impl Render for MiDWorkspace {
                 this.toggle_theme();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &actions::ToggleLanguage, _, cx| {
+                this.toggle_language(cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|_, _: &actions::Minimize, window, _| {
                 window.minimize_window();
             }))
@@ -2979,9 +3600,6 @@ impl Render for MiDWorkspace {
                                         ActiveNav::Search => {
                                             self.render_search_workspace(cx).into_any_element()
                                         }
-                                        ActiveNav::Settings => {
-                                            self.render_settings(cx).into_any_element()
-                                        }
                                     })
                                     .child(self.render_statusbar(cx)),
                             ),
@@ -2990,7 +3608,36 @@ impl Render for MiDWorkspace {
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
             })
+            .when(self.settings_open, |el| {
+                el.child(self.render_settings_overlay(cx))
+            })
     }
+}
+
+pub fn offset_to_utf16(text: &str, byte_offset: usize) -> usize {
+    let b = clamp_char_boundary(text, byte_offset);
+    text[..b].chars().map(|c| c.len_utf16()).sum()
+}
+
+pub fn utf16_to_offset(text: &str, utf16_offset: usize) -> usize {
+    let mut u16_count = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if u16_count >= utf16_offset {
+            return byte_idx;
+        }
+        u16_count += ch.len_utf16();
+    }
+    text.len()
+}
+
+pub fn range_to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
+    offset_to_utf16(text, range.start)..offset_to_utf16(text, range.end)
+}
+
+pub fn utf16_range_to_utf8(text: &str, range: Range<usize>) -> Range<usize> {
+    let s = utf16_to_offset(text, range.start);
+    let e = utf16_to_offset(text, range.end).max(s);
+    s..e
 }
 
 fn flatten_folder_node(
@@ -3086,4 +3733,32 @@ fn read_clipboard_text(cx: &Context<MiDWorkspace>) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn utf16_utf8_roundtrip_ascii_cjk_and_emoji() {
+        let s = "a你好🙂b";
+        // UTF-8 byte offsets: 'a'=0..1, '你'=1..4, '好'=4..7, '🙂'=7..11, 'b'=11..12
+        // UTF-16 offsets:     'a'=0..1, '你'=1..2, '好'=2..3, '🙂'=3..5, 'b'=5..6
+        assert_eq!(offset_to_utf16(s, 0), 0);
+        assert_eq!(offset_to_utf16(s, 1), 1);
+        assert_eq!(offset_to_utf16(s, 4), 2);
+        assert_eq!(offset_to_utf16(s, 7), 3);
+        assert_eq!(offset_to_utf16(s, 11), 5);
+        assert_eq!(offset_to_utf16(s, 12), 6);
+
+        assert_eq!(utf16_to_offset(s, 0), 0);
+        assert_eq!(utf16_to_offset(s, 1), 1);
+        assert_eq!(utf16_to_offset(s, 2), 4);
+        assert_eq!(utf16_to_offset(s, 3), 7);
+        assert_eq!(utf16_to_offset(s, 5), 11);
+        assert_eq!(utf16_to_offset(s, 6), 12);
+
+        let r = utf16_range_to_utf8(s, 1..3);
+        assert_eq!(&s[r], "你好");
+    }
 }

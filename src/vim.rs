@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VimMode {
@@ -52,6 +53,8 @@ pub struct VimBuffer {
     pub vim_enabled: bool,
     pub visual_anchor: Option<(usize, usize)>,
     pub command_line: String,
+    pub marked_range: Option<Range<usize>>,
+    pub command_marked_range: Option<Range<usize>>,
     pub pending_op: Option<char>,
     pub register: String,
     pub register_linewise: bool,
@@ -84,6 +87,8 @@ impl VimBuffer {
             vim_enabled,
             visual_anchor: None,
             command_line: String::new(),
+            marked_range: None,
+            command_marked_range: None,
             pending_op: None,
             register: String::new(),
             register_linewise: false,
@@ -101,12 +106,159 @@ impl VimBuffer {
         self.pending_op = None;
         self.visual_anchor = None;
         self.command_line.clear();
+        self.marked_range = None;
+        self.command_marked_range = None;
         self.mode = if enabled {
             VimMode::Normal
         } else {
             VimMode::Insert
         };
         self.clamp_cursor();
+    }
+
+    pub fn accepts_ime_input(&self) -> bool {
+        !self.vim_enabled || matches!(self.mode, VimMode::Insert | VimMode::Command)
+    }
+
+    pub fn ime_active_text(&self) -> &str {
+        if self.vim_enabled && self.mode == VimMode::Command {
+            &self.command_line
+        } else {
+            self.lines.get(self.row).map(|s| s.as_str()).unwrap_or("")
+        }
+    }
+
+    pub fn ime_selection_byte_range(&self) -> Range<usize> {
+        if self.vim_enabled && self.mode == VimMode::Command {
+            let end = self.command_line.len();
+            end..end
+        } else {
+            let line = self.lines.get(self.row).map(|s| s.as_str()).unwrap_or("");
+            let b = Self::char_to_byte_idx(line, self.col);
+            b..b
+        }
+    }
+
+    pub fn ime_marked_range(&self) -> Option<Range<usize>> {
+        if self.vim_enabled && self.mode == VimMode::Command {
+            self.command_marked_range.clone()
+        } else {
+            self.marked_range.clone()
+        }
+    }
+
+    pub fn ime_unmark(&mut self) {
+        self.marked_range = None;
+        self.command_marked_range = None;
+    }
+
+    fn clamp_byte(s: &str, idx: usize) -> usize {
+        let mut i = idx.min(s.len());
+        while i > 0 && !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    /// Commit text from OS IME / EntityInputHandler into the current line or Vim command line.
+    pub fn ime_replace_text(&mut self, range_utf8: Option<Range<usize>>, new_text: &str) {
+        if self.vim_enabled && self.mode == VimMode::Command {
+            let range = range_utf8
+                .or_else(|| self.command_marked_range.take())
+                .unwrap_or_else(|| {
+                    let end = self.command_line.len();
+                    end..end
+                });
+            let s = Self::clamp_byte(&self.command_line, range.start);
+            let e = Self::clamp_byte(&self.command_line, range.end).max(s);
+            let clean = new_text.replace(['\r', '\n'], "");
+            self.command_line.replace_range(s..e, &clean);
+            self.command_marked_range = None;
+            return;
+        }
+
+        let range = range_utf8
+            .or_else(|| self.marked_range.take())
+            .unwrap_or_else(|| self.ime_selection_byte_range());
+
+        if new_text.contains('\n') || new_text.contains('\r') {
+            self.push_undo();
+            let s = Self::clamp_byte(&self.lines[self.row], range.start);
+            let e = Self::clamp_byte(&self.lines[self.row], range.end).max(s);
+            if s < e {
+                self.lines[self.row].replace_range(s..e, "");
+            }
+            self.col = self.lines[self.row][..s].chars().count();
+            self.marked_range = None;
+            self.insert_str(new_text);
+            return;
+        }
+
+        let breaks_word = new_text.chars().any(|c| c.is_whitespace());
+        if breaks_word {
+            self.push_undo();
+        } else {
+            self.push_undo_coalesced(EditGroup::InsertChars);
+        }
+        let line = &mut self.lines[self.row];
+        let s = Self::clamp_byte(line, range.start);
+        let e = Self::clamp_byte(line, range.end).max(s);
+        line.replace_range(s..e, new_text);
+        self.col = line[..s + new_text.len()].chars().count();
+        self.marked_range = None;
+        self.mark_mutated();
+    }
+
+    /// Update IME marked/composing text (e.g. Chinese pinyin) on the active line or command line.
+    pub fn ime_replace_and_mark(
+        &mut self,
+        range_utf8: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_utf8: Option<Range<usize>>,
+    ) {
+        if self.vim_enabled && self.mode == VimMode::Command {
+            let range = range_utf8
+                .or_else(|| self.command_marked_range.take())
+                .unwrap_or_else(|| {
+                    let end = self.command_line.len();
+                    end..end
+                });
+            let s = Self::clamp_byte(&self.command_line, range.start);
+            let e = Self::clamp_byte(&self.command_line, range.end).max(s);
+            let clean = new_text.replace(['\r', '\n'], "");
+            self.command_line.replace_range(s..e, &clean);
+            self.command_marked_range = if clean.is_empty() {
+                None
+            } else {
+                Some(s..s + clean.len())
+            };
+            return;
+        }
+
+        let was_marked = self.marked_range.is_some();
+        let range = range_utf8
+            .or_else(|| self.marked_range.take())
+            .unwrap_or_else(|| self.ime_selection_byte_range());
+        if !was_marked {
+            self.push_undo_coalesced(EditGroup::InsertChars);
+        }
+        let clean = new_text.replace(['\r', '\n'], "");
+        let line = &mut self.lines[self.row];
+        let s = Self::clamp_byte(line, range.start);
+        let e = Self::clamp_byte(line, range.end).max(s);
+        line.replace_range(s..e, &clean);
+        self.marked_range = if clean.is_empty() {
+            None
+        } else {
+            Some(s..s + clean.len())
+        };
+        let target_byte = if let Some(sel) = new_selected_utf8 {
+            Self::clamp_byte(line, s + sel.end)
+        } else {
+            s + clean.len()
+        };
+        self.col = line[..target_byte].chars().count();
+        self.mark_mutated();
     }
 
     pub fn to_text(&self) -> String {
@@ -288,26 +440,53 @@ impl VimBuffer {
         shift: bool,
         alt: bool,
     ) -> VimCommandResult {
+        self.handle_key_inner(key, key_char, ctrl, shift, alt, true).1
+    }
+
+    /// UI keydown handler that cooperates with OS IME / EntityInputHandler.
+    /// Returns `(handled, command_result)`: when `handled == false`, printable characters are
+    /// left unconsumed so macOS/Windows IME (`NSTextInputContext`) handles them cleanly.
+    pub fn handle_key_ime(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> (bool, VimCommandResult) {
+        self.handle_key_inner(key, key_char, ctrl, shift, alt, false)
+    }
+
+    fn handle_key_inner(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        insert_printable: bool,
+    ) -> (bool, VimCommandResult) {
         self.status_hint.clear();
 
         if !self.vim_enabled {
-            return self.handle_insert_key(key, key_char, ctrl, alt);
+            return self.handle_insert_key(key, key_char, ctrl, alt, insert_printable);
         }
 
         match self.mode {
-            VimMode::Normal => self.handle_normal_key(key, key_char, ctrl, shift),
+            VimMode::Normal => (true, self.handle_normal_key(key, key_char, ctrl, shift)),
             VimMode::Insert => {
                 if key == "escape" || (ctrl && key == "[") {
+                    self.marked_range = None;
                     self.mode = VimMode::Normal;
                     self.last_edit_group = None;
                     self.col = self.col.saturating_sub(1);
                     self.clamp_cursor();
-                    return VimCommandResult::None;
+                    return (true, VimCommandResult::None);
                 }
-                self.handle_insert_key(key, key_char, ctrl, alt)
+                self.handle_insert_key(key, key_char, ctrl, alt, insert_printable)
             }
-            VimMode::Visual => self.handle_visual_key(key, key_char, ctrl, shift),
-            VimMode::Command => self.handle_command_key(key, key_char),
+            VimMode::Visual => (true, self.handle_visual_key(key, key_char, ctrl, shift)),
+            VimMode::Command => self.handle_command_key(key, key_char, insert_printable),
         }
     }
 
@@ -317,21 +496,22 @@ impl VimBuffer {
         key_char: Option<&str>,
         ctrl: bool,
         alt: bool,
-    ) -> VimCommandResult {
+        insert_printable: bool,
+    ) -> (bool, VimCommandResult) {
         if ctrl {
-            return VimCommandResult::None;
+            return (false, VimCommandResult::None);
         }
         if alt {
             match key {
                 "left" => {
                     self.last_edit_group = None;
                     self.move_word_backward();
-                    return VimCommandResult::None;
+                    return (true, VimCommandResult::None);
                 }
                 "right" => {
                     self.last_edit_group = None;
                     self.move_word_forward();
-                    return VimCommandResult::None;
+                    return (true, VimCommandResult::None);
                 }
                 "backspace" => {
                     if self.col > 0 {
@@ -354,7 +534,7 @@ impl VimBuffer {
                         self.col = target_col;
                         self.mark_mutated();
                     }
-                    return VimCommandResult::None;
+                    return (true, VimCommandResult::None);
                 }
                 _ => {}
             }
@@ -368,6 +548,7 @@ impl VimBuffer {
                     self.row -= 1;
                     self.col = self.line_char_len(self.row);
                 }
+                (true, VimCommandResult::None)
             }
             "right" => {
                 self.last_edit_group = None;
@@ -378,11 +559,13 @@ impl VimBuffer {
                     self.row += 1;
                     self.col = 0;
                 }
+                (true, VimCommandResult::None)
             }
             "up" => {
                 self.last_edit_group = None;
                 self.row = self.row.saturating_sub(1);
                 self.clamp_cursor();
+                (true, VimCommandResult::None)
             }
             "down" => {
                 self.last_edit_group = None;
@@ -390,24 +573,29 @@ impl VimBuffer {
                     self.row += 1;
                 }
                 self.clamp_cursor();
+                (true, VimCommandResult::None)
             }
             "home" => {
                 self.last_edit_group = None;
                 self.col = 0;
+                (true, VimCommandResult::None)
             }
             "end" => {
                 self.last_edit_group = None;
                 self.col = self.line_char_len(self.row);
+                (true, VimCommandResult::None)
             }
             "pageup" => {
                 self.last_edit_group = None;
                 self.row = self.row.saturating_sub(15);
                 self.clamp_cursor();
+                (true, VimCommandResult::None)
             }
             "pagedown" => {
                 self.last_edit_group = None;
                 self.row = (self.row + 15).min(self.lines.len().saturating_sub(1));
                 self.clamp_cursor();
+                (true, VimCommandResult::None)
             }
             "enter" => {
                 self.push_undo();
@@ -418,6 +606,7 @@ impl VimBuffer {
                 self.lines.insert(self.row, tail);
                 self.col = 0;
                 self.mark_mutated();
+                (true, VimCommandResult::None)
             }
             "backspace" => {
                 if self.col > 0 {
@@ -436,6 +625,7 @@ impl VimBuffer {
                     self.lines[self.row].push_str(&cur);
                     self.mark_mutated();
                 }
+                (true, VimCommandResult::None)
             }
             "delete" => {
                 let len = self.line_char_len(self.row);
@@ -452,23 +642,28 @@ impl VimBuffer {
                     self.lines[self.row].push_str(&next);
                     self.mark_mutated();
                 }
+                (true, VimCommandResult::None)
             }
             "tab" => {
                 self.insert_inline_text("  ");
+                (true, VimCommandResult::None)
             }
             _ => {
-                if let Some(ch) = key_char {
-                    if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                        if !ch.contains('\n') && !ch.contains('\r') {
-                            self.insert_inline_text(ch);
-                        } else {
-                            self.insert_str(ch);
+                if insert_printable {
+                    if let Some(ch) = key_char {
+                        if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+                            if !ch.contains('\n') && !ch.contains('\r') {
+                                self.insert_inline_text(ch);
+                            } else {
+                                self.insert_str(ch);
+                            }
+                            return (true, VimCommandResult::None);
                         }
                     }
                 }
+                (false, VimCommandResult::None)
             }
         }
-        VimCommandResult::None
     }
 
     fn handle_normal_key(
@@ -819,25 +1014,32 @@ impl VimBuffer {
         VimCommandResult::None
     }
 
-    fn handle_command_key(&mut self, key: &str, key_char: Option<&str>) -> VimCommandResult {
+    fn handle_command_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        insert_printable: bool,
+    ) -> (bool, VimCommandResult) {
         match key {
             "escape" => {
                 self.mode = VimMode::Normal;
                 self.command_line.clear();
-                VimCommandResult::None
+                self.command_marked_range = None;
+                (true, VimCommandResult::None)
             }
             "backspace" => {
                 self.command_line.pop();
                 if self.command_line.is_empty() {
                     self.mode = VimMode::Normal;
                 }
-                VimCommandResult::None
+                (true, VimCommandResult::None)
             }
             "enter" => {
                 let cmd = self.command_line.trim().to_string();
                 self.command_line.clear();
+                self.command_marked_range = None;
                 self.mode = VimMode::Normal;
-                match cmd.as_str() {
+                let res = match cmd.as_str() {
                     "w" => VimCommandResult::Save,
                     "q" | "q!" => VimCommandResult::QuitTab,
                     "wq" | "x" => VimCommandResult::SaveAndQuit,
@@ -847,15 +1049,19 @@ impl VimBuffer {
                     "todo" | "todos" => VimCommandResult::OpenTodos,
                     "" => VimCommandResult::None,
                     other => VimCommandResult::Message(format!("Unknown Vim command :{}", other)),
-                }
+                };
+                (true, res)
             }
             _ => {
-                if let Some(ch) = key_char {
-                    if !ch.chars().all(|c| c.is_control()) {
-                        self.command_line.push_str(ch);
+                if insert_printable {
+                    if let Some(ch) = key_char {
+                        if !ch.chars().all(|c| c.is_control()) {
+                            self.command_line.push_str(ch);
+                            return (true, VimCommandResult::None);
+                        }
                     }
                 }
-                VimCommandResult::None
+                (false, VimCommandResult::None)
             }
         }
     }
@@ -1003,5 +1209,24 @@ mod tests {
         // Alt+Backspace deletes "world"
         buf.handle_key_ext("backspace", None, false, false, true);
         assert_eq!(buf.lines[0], "hello ");
+    }
+
+    #[test]
+    fn vim_ime_composing_and_chinese_commit() {
+        let mut buf = VimBuffer::from_text("# 标题", false);
+        buf.set_cursor(0, 4);
+
+        // Simulate Pinyin composition: "ni" -> "nihao" -> commit "你好"
+        buf.ime_replace_and_mark(None, "ni", None);
+        assert_eq!(buf.lines[0], "# 标题ni");
+        assert!(buf.marked_range.is_some());
+
+        buf.ime_replace_and_mark(None, "nihao", None);
+        assert_eq!(buf.lines[0], "# 标题nihao");
+
+        buf.ime_replace_text(None, "你好");
+        assert_eq!(buf.lines[0], "# 标题你好");
+        assert!(buf.marked_range.is_none());
+        assert_eq!(buf.col, 6);
     }
 }

@@ -1,5 +1,5 @@
 use crate::icons::{Icon, icon};
-use crate::ui::{ActiveNav, InputFocus, MiDWorkspace, SidebarRow, SidebarTab};
+use crate::ui::{ActiveNav, InputFocus, MiDWorkspace, SidebarRow, SidebarTab, track_ime_bounds};
 use crate::vault::NoteKind;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -37,7 +37,7 @@ impl MiDWorkspace {
                     .child(self.sidebar_nav_pill(
                         "nav-notes",
                         Icon::Notes,
-                        "Notes",
+                        self.tr("nav.notes"),
                         ActiveNav::Notes,
                         None,
                         cx,
@@ -45,7 +45,7 @@ impl MiDWorkspace {
                     .child(self.sidebar_nav_pill(
                         "nav-todos",
                         Icon::Todos,
-                        "Todos",
+                        self.tr("nav.todos"),
                         ActiveNav::Todos,
                         if active_todos > 0 {
                             Some(active_todos)
@@ -57,7 +57,7 @@ impl MiDWorkspace {
                     .child(self.sidebar_nav_pill(
                         "nav-search",
                         Icon::Search,
-                        "Search",
+                        self.tr("nav.search"),
                         ActiveNav::Search,
                         None,
                         cx,
@@ -75,10 +75,23 @@ impl MiDWorkspace {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .child(self.sidebar_tab_btn("Files", Icon::Folder, SidebarTab::Files, cx))
-                            .child(self.sidebar_tab_btn("Tags", Icon::Tag, SidebarTab::Tags, cx))
                             .child(self.sidebar_tab_btn(
-                                "Marks",
+                                "files",
+                                self.tr("sidebar.files"),
+                                Icon::Folder,
+                                SidebarTab::Files,
+                                cx,
+                            ))
+                            .child(self.sidebar_tab_btn(
+                                "tags",
+                                self.tr("sidebar.tags"),
+                                Icon::Tag,
+                                SidebarTab::Tags,
+                                cx,
+                            ))
+                            .child(self.sidebar_tab_btn(
+                                "marks",
+                                self.tr("sidebar.marks"),
                                 Icon::Bookmark,
                                 SidebarTab::Bookmarks,
                                 cx,
@@ -115,6 +128,7 @@ impl MiDWorkspace {
                         .child(
                             div()
                                 .id("sidebar-filter-input")
+                                .relative()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -133,6 +147,9 @@ impl MiDWorkspace {
                                 })
                                 .cursor_text()
                                 .text_xs()
+                                .when(filter_focused, |d| {
+                                    d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if this.rename_target.is_some() {
                                         this.commit_rename(cx);
@@ -142,7 +159,7 @@ impl MiDWorkspace {
                                 }))
                                 .child(icon(Icon::Search, px(12.0), t.text_muted))
                                 .child(self.sidebar_filter.render_content(
-                                    "Filter files...",
+                                    self.tr("sidebar.filter_placeholder"),
                                     filter_focused,
                                     t,
                                     px(13.0),
@@ -208,7 +225,7 @@ impl MiDWorkspace {
                             .p(px(10.0))
                             .text_xs()
                             .text_color(t.accent_primary)
-                            .child("Scanning vault folders...")
+                            .child(self.tr("sidebar.scanning"))
                             .into_any_element()
                     } else {
                         match self.sidebar_tab {
@@ -220,7 +237,7 @@ impl MiDWorkspace {
                         }
                     }),
             )
-            // 5. Bottom footer: Note count on left + Settings button on bottom-right!
+            // 5. Bottom footer: Note count on left + Settings popup toggle on bottom-right!
             .child(
                 div()
                     .flex()
@@ -234,9 +251,10 @@ impl MiDWorkspace {
                             .text_size(px(11.0))
                             .text_color(t.text_muted)
                             .child(format!(
-                                "{} notes · {}",
+                                "{} {} · {}",
                                 self.vault.notes.len(),
-                                self.file_sort.label()
+                                self.tr("sidebar.notes_unit"),
+                                self.sort_label(self.file_sort)
                             )),
                     )
                     .child(
@@ -249,23 +267,22 @@ impl MiDWorkspace {
                             .h(px(28.0))
                             .rounded(px(7.0))
                             .cursor_pointer()
-                            .when(self.nav == ActiveNav::Settings, |el| {
+                            .when(self.settings_open, |el| {
                                 el.bg(t.bg_glass_selected)
                                     .border_1()
                                     .border_color(t.border_glass)
                             })
-                            .when(self.nav != ActiveNav::Settings, |el| {
+                            .when(!self.settings_open, |el| {
                                 el.hover(|s| s.bg(t.bg_glass_hover))
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.nav = ActiveNav::Settings;
-                                this.input_focus = InputFocus::Editor;
+                                this.toggle_settings();
                                 cx.notify();
                             }))
                             .child(icon(
                                 Icon::Settings,
                                 px(15.0),
-                                if self.nav == ActiveNav::Settings {
+                                if self.settings_open {
                                     t.accent_primary
                                 } else {
                                     t.text_secondary
@@ -349,6 +366,7 @@ impl MiDWorkspace {
 
     fn sidebar_tab_btn(
         &self,
+        id_key: &'static str,
         label: &'static str,
         ic: Icon,
         tab: SidebarTab,
@@ -357,7 +375,7 @@ impl MiDWorkspace {
         let t = self.theme;
         let active = self.sidebar_tab == tab;
         div()
-            .id(SharedString::from(format!("sbtab-{}", label)))
+            .id(SharedString::from(format!("sbtab-{}", id_key)))
             .flex()
             .items_center()
             .gap(px(4.0))
@@ -400,7 +418,7 @@ impl MiDWorkspace {
             let empty_msg = if !self.sidebar_filter.is_empty() {
                 format!("No notes matching \"{}\"", self.sidebar_filter.text)
             } else {
-                "No notes yet. Click + to create one.".to_string()
+                self.tr("sidebar.no_notes").to_string()
             };
             return div()
                 .p(px(10.0))
@@ -520,8 +538,10 @@ impl MiDWorkspace {
 
                             if is_renaming {
                                 // Inline renaming mode right inside the sidebar file row!
+                                let ren_focused = this.input_focus == InputFocus::RenameNote;
                                 div()
                                     .id(SharedString::from(format!("file-ren-{}", idx)))
+                                    .relative()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
@@ -535,6 +555,9 @@ impl MiDWorkspace {
                                     .border_color(t.accent_primary)
                                     .text_xs()
                                     .cursor_text()
+                                    .when(ren_focused, |d| {
+                                        d.child(track_ime_bounds(this.ime_anchor_bounds.clone()))
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.input_focus = InputFocus::RenameNote;
                                         cx.notify();
@@ -542,7 +565,7 @@ impl MiDWorkspace {
                                     .child(icon(file_ic, px(13.5), icon_color))
                                     .child(this.rename_input.render_content(
                                         "filename.md",
-                                        this.input_focus == InputFocus::RenameNote,
+                                        ren_focused,
                                         t,
                                         px(13.0),
                                     ))
@@ -671,7 +694,7 @@ impl MiDWorkspace {
             let msg = if let Some((done, total)) = self.index_progress {
                 format!("Indexing tags ({}/{})...", done, total)
             } else {
-                "No tags found. Add #tags or YAML frontmatter tags to notes.".to_string()
+                self.tr("sidebar.no_tags").to_string()
             };
             return div()
                 .p(px(10.0))
@@ -812,7 +835,7 @@ impl MiDWorkspace {
                 .p(px(10.0))
                 .text_xs()
                 .text_color(t.text_muted)
-                .child("No bookmarks yet. Click the star next to any note or press Cmd/Ctrl+D.")
+                .child(self.tr("sidebar.no_bookmarks"))
                 .into_any_element();
         }
 

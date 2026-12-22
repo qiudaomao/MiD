@@ -1,3 +1,4 @@
+use crate::i18n::Language;
 use crate::parser::split_frontmatter;
 use crate::todo::TodoStore;
 use crate::vault::{NoteKind, Vault};
@@ -348,12 +349,12 @@ pub enum PaletteAction {
     OpenVault,
     PickAssetsFolder,
     NewMarkdownNote,
-    NewPlainTextNote,
     ModeEdit,
     ModeDual,
     ModeView,
     ToggleVim,
     ToggleTheme,
+    ToggleLanguage,
     ToggleBookmark,
     OpenTodos,
     OpenGlobalSearch,
@@ -371,7 +372,12 @@ pub struct PaletteItem {
     pub score: i32,
 }
 
-pub fn query_palette(vault: &Vault, todos: &TodoStore, raw_query: &str) -> Vec<PaletteItem> {
+pub fn query_palette(
+    vault: &Vault,
+    todos: &TodoStore,
+    raw_query: &str,
+    lang: Language,
+) -> Vec<PaletteItem> {
     let trimmed = raw_query.trim();
     let (filter_prefix, q) = if let Some(rest) = trimmed.strip_prefix('>') {
         (Some('>'), rest.trim())
@@ -387,22 +393,40 @@ pub fn query_palette(vault: &Vault, todos: &TodoStore, raw_query: &str) -> Vec<P
     let mut items = Vec::new();
 
     if filter_prefix.is_none() || filter_prefix == Some('>') {
-        let actions = [
-            ("Open Obsidian Vault Folder...", "Choose a vault directory on disk", "Action", "Cmd+O", PaletteAction::OpenVault),
-            ("Pick Image Assets Folder...", "Choose where pasted screenshots are saved", "Action", "", PaletteAction::PickAssetsFolder),
-            ("New Markdown Note (.md)", "Create a new note in the vault", "Action", "Cmd+N", PaletteAction::NewMarkdownNote),
-            ("New Plain Text Note (.txt)", "Create a new plain-text note", "Action", "", PaletteAction::NewPlainTextNote),
-            ("Editor Mode: Edit", "Switch to distraction-free editor", "Mode", "Cmd+E", PaletteAction::ModeEdit),
-            ("Editor Mode: Dual Column", "Side-by-side editor and live preview", "Mode", "Cmd+E", PaletteAction::ModeDual),
-            ("Editor Mode: View", "Clean rendered Markdown reading view", "Mode", "Cmd+E", PaletteAction::ModeView),
-            ("Toggle Vim Keybindings", "Switch between Vim modal and standard editing", "Editor", "", PaletteAction::ToggleVim),
-            ("Toggle Dark / Light Theme", "Switch UI color theme", "Theme", "", PaletteAction::ToggleTheme),
-            ("Toggle Bookmark on Active Note", "Pin/unpin note in Obsidian bookmarks", "Bookmark", "Cmd+D", PaletteAction::ToggleBookmark),
-            ("Open Todos & Timeline", "Switch to color-tagged Todo List & Timeline", "View", "Cmd+T", PaletteAction::OpenTodos),
-            ("Quick Global Search", "Search across all .md, .txt, and YAML", "Search", "Cmd+Shift+F", PaletteAction::OpenGlobalSearch),
-            ("Paste Clipboard Image to Assets", "Save clipboard image into assets folder & insert link", "Assets", "Cmd+V", PaletteAction::PasteClipboardImage),
-            ("Reload Vault", "Rescan files, tags, and bookmarks from disk", "Vault", "Cmd+R", PaletteAction::ReloadVault),
-        ];
+        let actions: [(&str, &str, &str, &str, PaletteAction); 14] = match lang {
+            Language::En => [
+                ("Open Obsidian Vault Folder...", "Choose a vault directory on disk", "Action", "Cmd+O", PaletteAction::OpenVault),
+                ("Pick Image Assets Folder...", "Choose where pasted screenshots are saved", "Action", "", PaletteAction::PickAssetsFolder),
+                ("New Note", "Create a new note and rename inline", "Action", "Cmd+N", PaletteAction::NewMarkdownNote),
+                ("Editor Mode: Edit", "Switch to distraction-free editor", "Mode", "Cmd+E", PaletteAction::ModeEdit),
+                ("Editor Mode: Dual Column", "Side-by-side editor and live preview", "Mode", "Cmd+E", PaletteAction::ModeDual),
+                ("Editor Mode: View", "Clean rendered Markdown reading view", "Mode", "Cmd+E", PaletteAction::ModeView),
+                ("Toggle Vim Keybindings", "Switch between Vim modal and standard editing", "Editor", "", PaletteAction::ToggleVim),
+                ("Toggle Dark / Light Theme", "Switch UI color theme", "Theme", "", PaletteAction::ToggleTheme),
+                ("Switch Language (English / 简体中文)", "Change interface language", "Language", "", PaletteAction::ToggleLanguage),
+                ("Toggle Bookmark on Active Note", "Pin/unpin note in Obsidian bookmarks", "Bookmark", "Cmd+D", PaletteAction::ToggleBookmark),
+                ("Open Todos & Timeline", "Switch to color-tagged Todo List & Timeline", "View", "Cmd+T", PaletteAction::OpenTodos),
+                ("Quick Global Search", "Search across all .md, .txt, and YAML", "Search", "Cmd+Shift+F", PaletteAction::OpenGlobalSearch),
+                ("Paste Clipboard Image to Assets", "Save clipboard image into assets folder & insert link", "Assets", "Cmd+V", PaletteAction::PasteClipboardImage),
+                ("Reload Vault", "Rescan files, tags, and bookmarks from disk", "Vault", "Cmd+R", PaletteAction::ReloadVault),
+            ],
+            Language::Zh => [
+                ("打开 Obsidian 仓库目录…", "从磁盘选择本地仓库文件夹", "操作", "Cmd+O", PaletteAction::OpenVault),
+                ("选择图片资源目录…", "设置剪贴板截图保存路径", "操作", "", PaletteAction::PickAssetsFolder),
+                ("新建笔记", "立即创建新笔记并内联重命名", "操作", "Cmd+N", PaletteAction::NewMarkdownNote),
+                ("编辑模式 (Edit)", "切换为纯编辑视图", "模式", "Cmd+E", PaletteAction::ModeEdit),
+                ("双栏模式 (Dual)", "左右分栏编辑与实时预览", "模式", "Cmd+E", PaletteAction::ModeDual),
+                ("预览模式 (View)", "切换为纯净 Markdown 阅读视图", "模式", "Cmd+E", PaletteAction::ModeView),
+                ("开启/关闭 Vim 快捷键", "在 Vim 模式与标准编辑之间切换", "编辑器", "", PaletteAction::ToggleVim),
+                ("切换深色 / 浅色主题", "切换界面配色外观", "主题", "", PaletteAction::ToggleTheme),
+                ("切换语言 (简体中文 / English)", "切换界面显示语言", "语言", "", PaletteAction::ToggleLanguage),
+                ("收藏/取消收藏当前笔记", "同步写入 Obsidian 书签", "收藏", "Cmd+D", PaletteAction::ToggleBookmark),
+                ("打开待办与时间轴", "切换到彩色标签待办与时间轴视图", "视图", "Cmd+T", PaletteAction::OpenTodos),
+                ("全局快速搜索", "搜索所有 .md、.txt 与 YAML 元数据", "搜索", "Cmd+Shift+F", PaletteAction::OpenGlobalSearch),
+                ("粘贴剪贴板图片到资源目录", "保存剪贴板截图并插入 Markdown 链接", "资源", "Cmd+V", PaletteAction::PasteClipboardImage),
+                ("重新加载仓库", "重新扫描磁盘文件、标签与收藏", "仓库", "Cmd+R", PaletteAction::ReloadVault),
+            ],
+        };
 
         for (title, sub, badge, sc, act) in actions {
             if let Some(score) = fuzzy_score_lower(&q_lower, title) {
@@ -442,15 +466,21 @@ pub fn query_palette(vault: &Vault, todos: &TodoStore, raw_query: &str) -> Vec<P
 
     if filter_prefix.is_none() || filter_prefix == Some('#') {
         let mut added_tags = 0usize;
+        let tag_badge = if lang == Language::Zh { "标签" } else { "Tag" };
         for (tag, files) in &vault.tags {
             if q_lower.is_empty() && added_tags >= 12 {
                 break;
             }
             if let Some(score) = fuzzy_score_lower(&q_lower, tag) {
+                let sub = if lang == Language::Zh {
+                    format!("{} 篇笔记", files.len())
+                } else {
+                    format!("{} note(s)", files.len())
+                };
                 items.push(PaletteItem {
                     title: format!("#{}", tag),
-                    subtitle: format!("{} note(s)", files.len()),
-                    badge: "Tag".to_string(),
+                    subtitle: sub,
+                    badge: tag_badge.to_string(),
                     shortcut: String::new(),
                     kind: PaletteItemKind::Tag(tag.clone()),
                     score,
@@ -463,10 +493,16 @@ pub fn query_palette(vault: &Vault, todos: &TodoStore, raw_query: &str) -> Vec<P
     if filter_prefix.is_none() || filter_prefix == Some('@') {
         for todo in &todos.items {
             if let Some(score) = fuzzy_score_lower(&q_lower, &todo.title) {
+                let badge = match (lang, todo.done) {
+                    (Language::Zh, true) => "已完成",
+                    (Language::Zh, false) => "待办",
+                    (Language::En, true) => "Done",
+                    (Language::En, false) => "Todo",
+                };
                 items.push(PaletteItem {
                     title: todo.title.clone(),
                     subtitle: format!("{} · {}", todo.category, todo.tags.join(", ")),
-                    badge: if todo.done { "Done" } else { "Todo" }.to_string(),
+                    badge: badge.to_string(),
                     shortcut: String::new(),
                     kind: PaletteItemKind::Todo(todo.id.clone()),
                     score,

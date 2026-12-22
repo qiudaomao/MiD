@@ -18,16 +18,6 @@ pub enum FileSortOrder {
     NameAsc,
 }
 
-impl FileSortOrder {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::ModifiedDesc => "Latest Modified",
-            Self::CreatedDesc => "Latest Created",
-            Self::NameAsc => "Name (A–Z)",
-        }
-    }
-}
-
 fn system_time_to_secs(t: Result<SystemTime, std::io::Error>) -> i64 {
     t.ok()
         .and_then(|st| st.duration_since(UNIX_EPOCH).ok())

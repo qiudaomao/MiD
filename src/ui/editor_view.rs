@@ -4,7 +4,7 @@ use crate::parser::{
 };
 use crate::ui::{
     EditorMode, InputFocus, MiDWorkspace, PreviewPos, PreviewSelection, clamp_char_boundary,
-    word_bounds_at,
+    track_ime_bounds, word_bounds_at,
 };
 use crate::vault::NoteKind;
 use crate::vim::{VimBuffer, VimMode};
@@ -49,16 +49,16 @@ impl MiDWorkspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text_primary)
                         .child(if self.vault_loading {
-                            "Loading vault..."
+                            self.tr("editor.loading_vault")
                         } else {
-                            "No note open"
+                            self.tr("editor.no_note")
                         }),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(t.text_muted)
-                        .child("Select a note in the sidebar, press Cmd/Ctrl+Shift+P, or create a new note"),
+                        .child(self.tr("editor.empty_hint")),
                 )
                 .when(!self.vault_loading, |el| {
                     el.child(
@@ -85,7 +85,7 @@ impl MiDWorkspace {
                                         cx.notify();
                                     }))
                                     .child(icon(Icon::Plus, px(13.0), rgb(0xffffff)))
-                                    .child("New Note"),
+                                    .child(self.tr("editor.new_note")),
                             )
                             .child(
                                 div()
@@ -108,7 +108,7 @@ impl MiDWorkspace {
                                         cx.notify();
                                     }))
                                     .child(icon(Icon::Search, px(13.0), t.text_muted))
-                                    .child("Goto Anywhere"),
+                                    .child(self.tr("editor.goto_anywhere")),
                             ),
                     )
                 })
@@ -265,7 +265,7 @@ impl MiDWorkspace {
                                     px(11.0),
                                     t.text_muted,
                                 ))
-                                .child("Properties"),
+                                .child(self.tr("editor.properties")),
                         )
                     })
                     .child(
@@ -276,7 +276,7 @@ impl MiDWorkspace {
                             .bg(t.bg_elevated)
                             .text_size(px(10.0))
                             .text_color(t.text_muted)
-                            .child(kind.label()),
+                            .child(self.kind_label(kind)),
                     )
                     .child(
                         div()
@@ -333,7 +333,7 @@ impl MiDWorkspace {
                                 cx.notify();
                             }))
                             .child(icon(Icon::Image, px(12.5), t.text_muted))
-                            .child("Paste"),
+                            .child(self.tr("editor.paste")),
                     )
                     .child(
                         div()
@@ -355,7 +355,7 @@ impl MiDWorkspace {
                                 cx.notify();
                             }))
                             .child(icon(Icon::Save, px(12.0), t.accent_primary))
-                            .child("Save"),
+                            .child(self.tr("editor.save")),
                     ),
             )
     }
@@ -466,36 +466,15 @@ impl MiDWorkspace {
                             );
 
                             let line_content: AnyElement = if is_cur && is_focused {
-                                let chars: Vec<char> = line.chars().collect();
-                                let col = buf.col.min(chars.len());
-                                let before: String = chars[..col].iter().collect();
-                                if buf.vim_enabled && buf.mode != VimMode::Insert {
-                                    let under = chars.get(col).copied().unwrap_or(' ');
-                                    let after: String = if col < chars.len() {
-                                        chars[col + 1..].iter().collect()
-                                    } else {
-                                        String::new()
-                                    };
+                                let anchor = this.ime_anchor_bounds.clone();
+                                if let Some(ref marked) = buf.marked_range {
+                                    let s = clamp_char_boundary(line, marked.start);
+                                    let e = clamp_char_boundary(line, marked.end).max(s);
+                                    let before = line[..s].to_string();
+                                    let composing = line[s..e].to_string();
+                                    let after = line[e..].to_string();
                                     div()
-                                        .flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .when(is_heading, |d| d.font_weight(FontWeight::BOLD))
-                                        .child(div().text_color(t.text_primary).child(before))
-                                        .child(
-                                            div()
-                                                .bg(cursor_color)
-                                                .text_color(rgb(0x0d1016))
-                                                .font_weight(FontWeight::BOLD)
-                                                .child(under.to_string()),
-                                        )
-                                        .child(div().text_color(t.text_primary).child(after))
-                                        .into_any_element()
-                                } else {
-                                    let after: String = chars[col..].iter().collect();
-                                    div()
+                                        .relative()
                                         .flex()
                                         .items_center()
                                         .flex_1()
@@ -503,10 +482,65 @@ impl MiDWorkspace {
                                         .whitespace_nowrap()
                                         .overflow_hidden()
                                         .when(is_heading, |d| d.font_weight(FontWeight::BOLD))
+                                        .child(track_ime_bounds(anchor))
                                         .child(div().text_color(t.text_primary).child(before))
+                                        .child(
+                                            div()
+                                                .underline()
+                                                .bg(t.accent_soft)
+                                                .text_color(t.text_primary)
+                                                .child(composing),
+                                        )
                                         .child(div().w(px(2.0)).h(px(16.0)).bg(cursor_color))
                                         .child(div().text_color(t.text_primary).child(after))
                                         .into_any_element()
+                                } else {
+                                    let chars: Vec<char> = line.chars().collect();
+                                    let col = buf.col.min(chars.len());
+                                    let before: String = chars[..col].iter().collect();
+                                    if buf.vim_enabled && buf.mode != VimMode::Insert {
+                                        let under = chars.get(col).copied().unwrap_or(' ');
+                                        let after: String = if col < chars.len() {
+                                            chars[col + 1..].iter().collect()
+                                        } else {
+                                            String::new()
+                                        };
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .when(is_heading, |d| d.font_weight(FontWeight::BOLD))
+                                            .child(track_ime_bounds(anchor))
+                                            .child(div().text_color(t.text_primary).child(before))
+                                            .child(
+                                                div()
+                                                    .bg(cursor_color)
+                                                    .text_color(rgb(0x0d1016))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(under.to_string()),
+                                            )
+                                            .child(div().text_color(t.text_primary).child(after))
+                                            .into_any_element()
+                                    } else {
+                                        let after: String = chars[col..].iter().collect();
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .items_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .when(is_heading, |d| d.font_weight(FontWeight::BOLD))
+                                            .child(track_ime_bounds(anchor))
+                                            .child(div().text_color(t.text_primary).child(before))
+                                            .child(div().w(px(2.0)).h(px(16.0)).bg(cursor_color))
+                                            .child(div().text_color(t.text_primary).child(after))
+                                            .into_any_element()
+                                    }
                                 }
                             } else {
                                 div()
@@ -611,7 +645,7 @@ impl MiDWorkspace {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text_muted)
-                            .child("PROPERTIES"),
+                            .child(self.tr("editor.properties_upper")),
                     )
                     .child(
                         div()
@@ -633,9 +667,9 @@ impl MiDWorkspace {
                                         cx.notify();
                                     }))
                                     .child(if self.show_raw_yaml {
-                                        "Structured"
+                                        self.tr("editor.structured")
                                     } else {
-                                        "Raw YAML"
+                                        self.tr("editor.raw_yaml")
                                     }),
                             )
                             .child(
@@ -652,7 +686,7 @@ impl MiDWorkspace {
                                         this.yaml_collapsed = true;
                                         cx.notify();
                                     }))
-                                    .child("Hide"),
+                                    .child(self.tr("editor.hide")),
                             ),
                     ),
             )

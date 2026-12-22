@@ -1,7 +1,7 @@
 use crate::icons::{Icon, icon};
 use crate::text_input::TextInputState;
 use crate::todo::{PRESET_TAGS, TimelineZoom, TodoColor, compute_timeline_bar};
-use crate::ui::{InputFocus, MiDWorkspace, TodoLayout};
+use crate::ui::{InputFocus, MiDWorkspace, TodoLayout, track_ime_bounds};
 use chrono::{Duration, Local};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -59,7 +59,7 @@ impl MiDWorkspace {
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.text_primary)
-                                    .child("Todos & Timeline"),
+                                    .child(self.tr("todo.title")),
                             )
                             .child(
                                 div()
@@ -71,7 +71,13 @@ impl MiDWorkspace {
                                     .border_color(t.border_subtle)
                                     .text_xs()
                                     .text_color(t.text_muted)
-                                    .child(format!("{} active · {} done", active_count, done_count)),
+                                    .child(format!(
+                                        "{} {} · {} {}",
+                                        active_count,
+                                        self.tr("todo.active"),
+                                        done_count,
+                                        self.tr("todo.done")
+                                    )),
                             )
                             .when(total_count > 0, |el| {
                                 el.child(
@@ -129,7 +135,11 @@ impl MiDWorkspace {
                                         this.todo_sort = this.todo_sort.next();
                                         cx.notify();
                                     }))
-                                    .child(format!("Sort: {}", self.todo_sort.label())),
+                                    .child(format!(
+                                        "{}: {}",
+                                        self.tr("todo.sort"),
+                                        self.todo_sort.label()
+                                    )),
                             )
                             .child(
                                 div()
@@ -139,10 +149,21 @@ impl MiDWorkspace {
                                     .bg(t.bg_input)
                                     .border_1()
                                     .border_color(t.border_subtle)
-                                    .child(self.todo_layout_pill("List", TodoLayout::ListOnly, cx))
-                                    .child(self.todo_layout_pill("Split", TodoLayout::Split, cx))
                                     .child(self.todo_layout_pill(
-                                        "Timeline",
+                                        "list",
+                                        self.tr("todo.list"),
+                                        TodoLayout::ListOnly,
+                                        cx,
+                                    ))
+                                    .child(self.todo_layout_pill(
+                                        "split",
+                                        self.tr("todo.split"),
+                                        TodoLayout::Split,
+                                        cx,
+                                    ))
+                                    .child(self.todo_layout_pill(
+                                        "timeline",
+                                        self.tr("todo.timeline"),
                                         TodoLayout::TimelineOnly,
                                         cx,
                                     )),
@@ -176,6 +197,7 @@ impl MiDWorkspace {
 
     fn todo_layout_pill(
         &self,
+        id_key: &'static str,
         label: &'static str,
         layout: TodoLayout,
         cx: &mut Context<Self>,
@@ -183,7 +205,7 @@ impl MiDWorkspace {
         let t = self.theme;
         let active = self.todo_layout == layout;
         div()
-            .id(SharedString::from(format!("td-lay-{}", label)))
+            .id(SharedString::from(format!("td-lay-{}", id_key)))
             .px(px(8.0))
             .py(px(2.0))
             .rounded(px(4.0))
@@ -227,7 +249,7 @@ impl MiDWorkspace {
                     .child(self.todo_input_box(
                         "todo-title-in",
                         &d.title,
-                        "New todo title... (Enter to add, Tab for next)",
+                        self.tr("todo.add_placeholder"),
                         self.input_focus == InputFocus::TodoTitle,
                         InputFocus::TodoTitle,
                         true,
@@ -237,7 +259,7 @@ impl MiDWorkspace {
                     .child(self.todo_input_box(
                         "todo-cat-in",
                         &d.category,
-                        "Category",
+                        self.tr("todo.category_placeholder"),
                         self.input_focus == InputFocus::TodoCategory,
                         InputFocus::TodoCategory,
                         false,
@@ -247,7 +269,7 @@ impl MiDWorkspace {
                     .child(self.todo_input_box(
                         "todo-start-in",
                         &d.start_input,
-                        "Start (-3d, now)",
+                        self.tr("todo.start_placeholder"),
                         self.input_focus == InputFocus::TodoStartTime,
                         InputFocus::TodoStartTime,
                         false,
@@ -269,7 +291,7 @@ impl MiDWorkspace {
                                 this.add_todo_from_draft(cx);
                                 cx.notify();
                             }))
-                            .child("+ Add Todo"),
+                            .child(self.tr("todo.add_btn")),
                     ),
             )
             .child(
@@ -290,7 +312,7 @@ impl MiDWorkspace {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .child(div().text_xs().text_color(t.text_muted).child("Color:"))
+                                    .child(div().text_xs().text_color(t.text_muted).child(self.tr("todo.color")))
                                     .children(TodoColor::ALL.iter().copied().map(|color| {
                                         let selected = d.color == color;
                                         div()
@@ -314,7 +336,7 @@ impl MiDWorkspace {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .child(div().text_xs().text_color(t.text_muted).child("Tags:"))
+                                    .child(div().text_xs().text_color(t.text_muted).child(self.tr("todo.tags")))
                                     .children(PRESET_TAGS.iter().copied().map(|tag| {
                                         let on = d
                                             .tags
@@ -373,7 +395,7 @@ impl MiDWorkspace {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(div().text_xs().text_color(t.text_muted).child("Start:"))
+                            .child(div().text_xs().text_color(t.text_muted).child(self.tr("todo.start")))
                             .children(
                                 [
                                     ("-3d", "-3d"),
@@ -429,6 +451,7 @@ impl MiDWorkspace {
 
         div()
             .id(id)
+            .relative()
             .flex()
             .items_center()
             .when(grow, |el| el.flex_1().min_w(width))
@@ -445,6 +468,9 @@ impl MiDWorkspace {
             })
             .cursor_text()
             .text_xs()
+            .when(focused, |d| {
+                d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.input_focus = focus_target;
                 cx.notify();
@@ -461,7 +487,7 @@ impl MiDWorkspace {
         let has_filters = self.todo_category_filter.is_some() || self.todo_tag_filter.is_some();
 
         let mut cat_chips: Vec<AnyElement> = Vec::with_capacity(categories.len() + 1);
-        cat_chips.push(self.cat_filter_chip("All", None, cx).into_any_element());
+        cat_chips.push(self.cat_filter_chip(self.tr("todo.all"), None, cx).into_any_element());
         for cat in categories {
             cat_chips.push(
                 self.cat_filter_chip(cat, Some(cat.clone()), cx)
@@ -486,7 +512,7 @@ impl MiDWorkspace {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().text_xs().text_color(t.text_muted).child("Category:"))
+                    .child(div().text_xs().text_color(t.text_muted).child(self.tr("todo.category")))
                     .children(cat_chips),
             )
             .child(
@@ -494,7 +520,7 @@ impl MiDWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().text_xs().text_color(t.text_muted).child("Tag:"))
+                    .child(div().text_xs().text_color(t.text_muted).child(self.tr("todo.tag")))
                     .children(PRESET_TAGS.iter().copied().map(|tag| {
                         let active = self
                             .todo_tag_filter
@@ -550,7 +576,7 @@ impl MiDWorkspace {
                                     this.todo_tag_filter = None;
                                     cx.notify();
                                 }))
-                                .child("Clear"),
+                                .child(self.tr("todo.clear")),
                         )
                     })
                     .child(
@@ -571,9 +597,9 @@ impl MiDWorkspace {
                                 cx.notify();
                             }))
                             .child(if self.todo_show_done {
-                                "Hide Done"
+                                self.tr("todo.hide_done")
                             } else {
-                                "Show Done"
+                                self.tr("todo.show_done")
                             }),
                     ),
             )
@@ -629,7 +655,7 @@ impl MiDWorkspace {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text_muted)
-                    .child(format!("TODO LIST ({})", indices.len())),
+                    .child(format!("{} ({})", self.tr("todo.list_header"), indices.len())),
             )
             .when(indices.is_empty(), |el| {
                 el.child(
@@ -641,7 +667,7 @@ impl MiDWorkspace {
                         .border_color(t.border_subtle)
                         .text_xs()
                         .text_color(t.text_muted)
-                        .child("No matching todos. Add one above or clear filters."),
+                        .child(self.tr("todo.empty")),
                 )
             })
             .children(indices.iter().map(|&idx| {
@@ -884,7 +910,7 @@ impl MiDWorkspace {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text_muted)
-                                    .child("TIMELINE VIEW"),
+                                    .child(self.tr("todo.timeline_header")),
                             )
                             .child(
                                 div()
@@ -947,7 +973,7 @@ impl MiDWorkspace {
                             .w(px(220.0))
                             .text_xs()
                             .text_color(t.text_muted)
-                            .child("Task (click bar to toggle)"),
+                            .child(self.tr("todo.task_hint")),
                     )
                     .child(
                         div()
@@ -963,7 +989,7 @@ impl MiDWorkspace {
                             .w(px(60.0))
                             .text_xs()
                             .text_color(t.text_muted)
-                            .child("Span"),
+                            .child(self.tr("todo.span")),
                     ),
             )
             .children(indices.iter().map(|&idx| {
@@ -1067,7 +1093,7 @@ impl MiDWorkspace {
                             .text_color(if item.done { t.success } else { color })
                             .font_weight(FontWeight::MEDIUM)
                             .child(if item.done {
-                                "Done".to_string()
+                                self.tr("todo.done_badge").to_string()
                             } else {
                                 rel_label
                             }),

@@ -1,5 +1,5 @@
 use crate::icons::{Icon, icon};
-use crate::ui::{InputFocus, MiDWorkspace};
+use crate::ui::{InputFocus, MiDWorkspace, track_ime_bounds};
 use crate::vault::NoteKind;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -50,6 +50,7 @@ impl MiDWorkspace {
                     .child(
                         div()
                             .id("global-search-input")
+                            .relative()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -67,6 +68,9 @@ impl MiDWorkspace {
                                 t.border_subtle
                             })
                             .cursor_text()
+                            .when(focused, |d| {
+                                d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.input_focus = InputFocus::GlobalSearch;
                                 cx.notify();
@@ -85,7 +89,7 @@ impl MiDWorkspace {
                                             .min_w_0()
                                             .text_sm()
                                             .child(self.search_query.render_content(
-                                                "Search across all .md, .txt, and YAML frontmatter...",
+                                                self.tr("search.placeholder"),
                                                 focused,
                                                 t,
                                                 px(15.0),
@@ -152,12 +156,14 @@ impl MiDWorkspace {
                                     .text_xs()
                                     .text_color(t.text_muted)
                                     .child(if self.search_loading {
-                                        "Searching...".to_string()
+                                        self.tr("search.searching").to_string()
                                     } else {
                                         format!(
-                                            "{} hits · {} files",
+                                            "{} {} · {} {}",
                                             total_matches,
-                                            self.search_hits.len()
+                                            self.tr("search.hits"),
+                                            self.search_hits.len(),
+                                            self.tr("search.files")
                                         )
                                     }),
                             ),
@@ -202,7 +208,7 @@ impl MiDWorkspace {
                                         .bg(t.bg_elevated)
                                         .text_xs()
                                         .text_color(t.text_muted)
-                                        .child("Start typing to search instantly across Markdown notes, plain-text (.txt) files, and YAML frontmatter. Use ↑↓ and Enter to jump."),
+                                        .child(self.tr("search.empty_prompt")),
                                 )
                             })
                             .when(
@@ -217,7 +223,7 @@ impl MiDWorkspace {
                                             .bg(t.bg_elevated)
                                             .text_xs()
                                             .text_color(t.text_muted)
-                                            .child("No matches found."),
+                                            .child(self.tr("search.no_matches")),
                                     )
                                 },
                             )
@@ -368,7 +374,7 @@ impl MiDWorkspace {
                                                     this.open_note(&open_rel, None);
                                                     cx.notify();
                                                 }))
-                                                .child("Open in Editor"),
+                                                .child(self.tr("search.open_in_editor")),
                                         ),
                                 )
                                 .child(
@@ -427,7 +433,7 @@ impl MiDWorkspace {
                                     div()
                                         .text_xs()
                                         .text_color(t.text_muted)
-                                        .child("Click any search hit to preview or open at that line."),
+                                        .child(self.tr("search.preview_hint")),
                                 )
                             }),
                     ),
