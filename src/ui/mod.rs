@@ -7,8 +7,9 @@ pub mod todo_view;
 
 use crate::actions;
 use crate::ai::{
-    ActiveNoteSnapshot, AiChatMessage, AiRole, AiSessionSummary, append_chat_message,
-    delete_chat_session, list_chat_sessions, load_chat_session, new_session_id, run_agent_turn,
+    ActiveNoteSnapshot, AiChatMessage, AiRole, AiSessionSummary, AiToolProgress, OpenTabSnapshot,
+    WorkspaceStateSnapshot, append_chat_message, delete_chat_session, fetch_available_models,
+    list_chat_sessions, load_chat_session, new_session_id, run_agent_turn, save_workspace_state,
 };
 use crate::config::{AppConfig, SyncMode};
 use crate::i18n::{Language, LanguagePref};
@@ -631,6 +632,11 @@ pub struct MiDWorkspace {
     pub ai_sessions: Vec<AiSessionSummary>,
     pub ai_history_open: bool,
     pub ai_messages: Vec<AiChatMessage>,
+    pub ai_live_tools: Vec<AiToolProgress>,
+    pub ai_expanded_tool_msgs: BTreeSet<usize>,
+    pub ai_models: Vec<String>,
+    pub ai_models_loading: bool,
+    pub ai_model_picker_open: bool,
     pub ai_input: TextInputState,
     pub ai_loading: bool,
 
@@ -800,6 +806,11 @@ impl MiDWorkspace {
             ai_sessions: initial_sessions,
             ai_history_open: false,
             ai_messages: initial_messages,
+            ai_live_tools: Vec::new(),
+            ai_expanded_tool_msgs: BTreeSet::new(),
+            ai_models: Vec::new(),
+            ai_models_loading: false,
+            ai_model_picker_open: false,
             ai_input: TextInputState::default(),
             ai_loading: false,
             palette_open: false,
@@ -917,6 +928,7 @@ impl MiDWorkspace {
                 self.tabs[idx].ensure_preview_cache(vault);
             }
         }
+        self.persist_open_tabs_state();
     }
 
     pub fn ensure_sidebar_open(&mut self) {
@@ -2034,6 +2046,95 @@ impl MiDWorkspace {
         self.sync_active_tab_after_edit(cx);
     }
 
+    pub fn open_tabs_snapshot(&self) -> Vec<OpenTabSnapshot> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| OpenTabSnapshot {
+                rel_path: tab.rel_path.clone(),
+                kind: tab.kind.label().to_string(),
+                is_active: self.active_tab == Some(i),
+                dirty: tab.buffer.dirty,
+            })
+            .collect()
+    }
+
+    /// Persist live open tabs to `<vault>/.mid/workspace-state.local.json` so external MCP clients
+    /// can inspect `get_open_tabs` and `get_active_note` in real time.
+    pub fn persist_open_tabs_state(&self) {
+        if self.vault_loading || !self.vault.root.exists() {
+            return;
+        }
+        let state = WorkspaceStateSnapshot {
+            active_tab: self.active_tab_ref().map(|t| t.rel_path.clone()),
+            active_todo_rel: self.active_todo_rel.clone(),
+            open_tabs: self.open_tabs_snapshot(),
+        };
+        save_workspace_state(&self.vault.root, &state);
+    }
+
+    pub fn fetch_ai_models(&mut self, cx: &mut Context<Self>) {
+        if self.ai_models_loading {
+            return;
+        }
+        let cfg = self.config.ai.clone();
+        if cfg.base_url.trim().is_empty() {
+            self.notify_toast("Configure AI Base URL first", cx);
+            return;
+        }
+        self.ai_models_loading = true;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_available_models(&cfg) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.ai_models_loading = false;
+                match res {
+                    Ok(models) => {
+                        let count = models.len();
+                        if ws.config.ai.model.trim().is_empty() {
+                            if let Some(first) = models.first().cloned() {
+                                ws.config.ai.model = first.clone();
+                                ws.settings_ai_model.set_text(first);
+                                let root = ws.vault.root.clone();
+                                ws.config.save_vault_settings(&root);
+                            }
+                        }
+                        ws.ai_models = models;
+                        ws.notify_toast(format!("Loaded {} model(s)", count), cx);
+                    }
+                    Err(err) => ws.notify_toast(err, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_ai_model(&mut self, model: String, cx: &mut Context<Self>) {
+        self.config.ai.model = model.clone();
+        self.settings_ai_model.set_text(model.clone());
+        let root = self.vault.root.clone();
+        self.config.save_vault_settings(&root);
+        self.notify_toast(format!("Model: {}", model), cx);
+    }
+
+    pub fn mcp_config_snippet(&self) -> String {
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "/Applications/MiD.app/Contents/MacOS/mid".to_string());
+        serde_json::json!({
+            "mcpServers": {
+                "mid": {
+                    "command": exe,
+                    "args": ["--mcp", "--vault", self.vault.root.display().to_string()]
+                }
+            }
+        })
+        .to_string()
+    }
+
     // --- Right-Side AI Chat Sidebar (JSONL persistence in `.mid/chats/`) ---
 
     pub fn refresh_ai_sessions(&mut self) {
@@ -2043,6 +2144,7 @@ impl MiDWorkspace {
     pub fn start_new_ai_session(&mut self) {
         self.ai_session_id = new_session_id();
         self.ai_messages.clear();
+        self.ai_expanded_tool_msgs.clear();
         self.ai_history_open = false;
         self.input_focus = InputFocus::AiChat;
     }
@@ -2050,6 +2152,7 @@ impl MiDWorkspace {
     pub fn select_ai_session(&mut self, session_id: &str) {
         self.ai_session_id = session_id.to_string();
         self.ai_messages = load_chat_session(&self.vault.root, session_id);
+        self.ai_expanded_tool_msgs.clear();
         self.input_focus = InputFocus::AiChat;
     }
 
@@ -2065,13 +2168,20 @@ impl MiDWorkspace {
         }
     }
 
-    pub fn toggle_ai_sidebar(&mut self, _cx: &mut Context<Self>) {
+    pub fn toggle_ai_sidebar(&mut self, cx: &mut Context<Self>) {
         self.ai_sidebar_open = !self.ai_sidebar_open;
         if self.ai_sidebar_open {
             self.refresh_ai_sessions();
             self.input_focus = InputFocus::AiChat;
-        } else if self.input_focus == InputFocus::AiChat {
-            self.input_focus = InputFocus::Editor;
+            if self.ai_models.is_empty() && !self.config.ai.base_url.trim().is_empty() {
+                self.fetch_ai_models(cx);
+            }
+        } else {
+            self.ai_model_picker_open = false;
+            self.ai_history_open = false;
+            if self.input_focus == InputFocus::AiChat {
+                self.input_focus = InputFocus::Editor;
+            }
         }
     }
 
@@ -2098,15 +2208,55 @@ impl MiDWorkspace {
         append_chat_message(&self.vault.root, &session_id, &user_msg);
         self.ai_messages.push(user_msg);
         self.refresh_ai_sessions();
+        self.ai_live_tools.clear();
         self.ai_loading = true;
 
         let cfg = self.config.ai.clone();
         let vault_root = self.vault.root.clone();
         let todo_file = self.todos.file_path.clone();
+        let open_tabs = self.open_tabs_snapshot();
         let active_note = self.active_tab_ref().map(|t| ActiveNoteSnapshot {
             rel_path: t.rel_path.clone(),
             content: t.buffer.to_text(),
         });
+
+        let live_tracker = std::sync::Arc::new(std::sync::Mutex::new(Vec::<AiToolProgress>::new()));
+        let tracker_for_poll = live_tracker.clone();
+
+        // Live UI updater while tool calls are running (auto-stops as soon as `ai_loading` becomes false)
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let snapshot = tracker_for_poll
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let still_loading = this
+                    .update(cx, |ws, cx| {
+                        if !ws.ai_loading {
+                            return false;
+                        }
+                        if ws.ai_live_tools.len() != snapshot.len()
+                            || ws
+                                .ai_live_tools
+                                .iter()
+                                .zip(snapshot.iter())
+                                .any(|(a, b)| a.done != b.done || a.summary != b.summary)
+                        {
+                            ws.ai_live_tools = snapshot;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_loading {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -2117,14 +2267,17 @@ impl MiDWorkspace {
                         &vault_root,
                         &todo_file,
                         active_note.as_ref(),
+                        &open_tabs,
                         &history,
                         &prompt,
+                        Some(live_tracker),
                     )
                 })
                 .await;
 
             let _ = this.update(cx, |ws, cx| {
                 ws.ai_loading = false;
+                ws.ai_live_tools.clear();
                 let assistant_msg = match res {
                     Ok(run) => {
                         if !run.modified_files.is_empty() {
@@ -2156,6 +2309,7 @@ impl MiDWorkspace {
                 };
                 append_chat_message(&ws.vault.root, &session_id, &assistant_msg);
                 if ws.ai_session_id == session_id {
+                    // Tool trace is auto-collapsed by default (not inserted into `ai_expanded_tool_msgs`)
                     ws.ai_messages.push(assistant_msg);
                 }
                 ws.refresh_ai_sessions();
@@ -2432,6 +2586,7 @@ impl MiDWorkspace {
         if kind == NoteKind::PlainText && self.editor_mode == EditorMode::View {
             self.editor_mode = EditorMode::Edit;
         }
+        self.persist_open_tabs_state();
     }
 
     pub fn open_wikilink(&mut self, target: &str, cx: &mut Context<Self>) {
@@ -2465,6 +2620,7 @@ impl MiDWorkspace {
                 self.active_tab = Some(cur - 1);
             }
         }
+        self.persist_open_tabs_state();
     }
 
     pub fn save_active_note(&mut self, cx: &mut Context<Self>) {
@@ -5574,6 +5730,7 @@ impl MiDWorkspace {
                                     .child(
                                         div()
                                             .flex()
+                                            .items_center()
                                             .gap(px(8.0))
                                             .child(div().flex_1().min_w_0().child(
                                                 self.render_settings_text_field(
@@ -5585,7 +5742,7 @@ impl MiDWorkspace {
                                                     cx,
                                                 ),
                                             ))
-                                            .child(div().w(px(180.0)).flex_shrink_0().child(
+                                            .child(div().w(px(164.0)).flex_shrink_0().child(
                                                 self.render_settings_text_field(
                                                     "settings-ai-model",
                                                     &self.settings_ai_model,
@@ -5594,13 +5751,143 @@ impl MiDWorkspace {
                                                     false,
                                                     cx,
                                                 ),
-                                            )),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .id("settings-fetch-models-btn")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(9.0))
+                                                    .py(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(7.0))
+                                                    .bg(t.accent_soft)
+                                                    .hover(|s| s.bg(t.bg_selected))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.accent_primary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.commit_settings_inputs();
+                                                        this.fetch_ai_models(cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon(
+                                                        Icon::Refresh,
+                                                        px(11.5),
+                                                        t.accent_primary,
+                                                    ))
+                                                    .child(if self.ai_models_loading {
+                                                        self.tr("settings.fetching_models")
+                                                    } else {
+                                                        self.tr("settings.fetch_models")
+                                                    }),
+                                            ),
                                     )
+                                    .when(!self.ai_models.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(5.0))
+                                                .max_h(px(96.0))
+                                                .overflow_hidden()
+                                                .children(
+                                                    self.ai_models.iter().take(24).enumerate().map(
+                                                        |(mi, m)| {
+                                                            let active = m == &self.config.ai.model;
+                                                            let chosen = m.clone();
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "settings-mdl-chip-{}",
+                                                                    mi
+                                                                )))
+                                                                .px(px(8.0))
+                                                                .py(px(3.0))
+                                                                .rounded_full()
+                                                                .cursor_pointer()
+                                                                .text_size(px(10.5))
+                                                                .when(active, |d| {
+                                                                    d.bg(t.accent_primary)
+                                                                        .text_color(rgb(0xffffff))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                })
+                                                                .when(!active, |d| {
+                                                                    d.bg(t.bg_sidebar)
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            t.border_subtle,
+                                                                        )
+                                                                        .text_color(
+                                                                            t.text_secondary,
+                                                                        )
+                                                                        .hover(|s| {
+                                                                            s.bg(t.bg_hover)
+                                                                                .text_color(
+                                                                                    t.text_primary,
+                                                                                )
+                                                                        })
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.select_ai_model(
+                                                                            chosen.clone(),
+                                                                            cx,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(m.clone())
+                                                        },
+                                                    ),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .text_color(t.text_muted)
-                                            .child(self.tr("settings.local_only_hint")),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .pt(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_muted)
+                                                    .child(self.tr("settings.local_only_hint")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-copy-mcp-btn")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(8.0))
+                                                    .py(px(3.5))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.bg_sidebar)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_secondary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let snippet = this.mcp_config_snippet();
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(snippet),
+                                                        );
+                                                        this.notify_toast(
+                                                            "Copied MCP stdio JSON config",
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon(Icon::Copy, px(11.0), t.text_muted))
+                                                    .child(self.tr("settings.copy_mcp")),
+                                            ),
                                     ),
                             )
                             // Keyboard Shortcuts
@@ -6669,7 +6956,7 @@ impl Render for MiDWorkspace {
                             .min_w_0()
                             .h_full()
                             .pt(px(2.0))
-                            .pr(px(10.0))
+                            .pr(px(if self.ai_sidebar_open { 2.0 } else { 10.0 }))
                             .pb(px(10.0))
                             .pl(px(card_pl))
                             .child(
@@ -6708,9 +6995,6 @@ impl Render for MiDWorkspace {
                             div()
                                 .flex_shrink_0()
                                 .h_full()
-                                .pt(px(2.0))
-                                .pr(px(10.0))
-                                .pb(px(10.0))
                                 .child(self.render_ai_sidebar(cx)),
                         )
                     })

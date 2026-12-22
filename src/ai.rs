@@ -12,6 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use walkdir::WalkDir;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +141,50 @@ pub fn delete_chat_session(vault_root: &Path, session_id: &str) {
 pub struct ActiveNoteSnapshot {
     pub rel_path: String,
     pub content: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenTabSnapshot {
+    pub rel_path: String,
+    pub kind: String,
+    pub is_active: bool,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WorkspaceStateSnapshot {
+    #[serde(default)]
+    pub active_tab: Option<String>,
+    #[serde(default)]
+    pub active_todo_rel: Option<String>,
+    #[serde(default)]
+    pub open_tabs: Vec<OpenTabSnapshot>,
+}
+
+/// Live tool-call progress row shown while the AI is actively calling tools.
+#[derive(Clone, Debug)]
+pub struct AiToolProgress {
+    pub label: String,
+    pub done: bool,
+    pub summary: String,
+}
+
+/// Persist live open tabs to `<vault>/.mid/workspace-state.local.json` (excluded from Git/WebDAV sync)
+/// so external MCP clients can also inspect currently open tabs and the active note.
+pub fn save_workspace_state(vault_root: &Path, state: &WorkspaceStateSnapshot) {
+    let dir = crate::config::ensure_mid_dir(vault_root);
+    let path = dir.join("workspace-state.local.json");
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = fs::write(path, json);
+    }
+}
+
+pub fn load_workspace_state(vault_root: &Path) -> WorkspaceStateSnapshot {
+    let path = vault_root.join(".mid").join("workspace-state.local.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -299,6 +344,14 @@ fn tool_definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "get_open_tabs",
+                "description": "Get the list of all tabs currently open in MiD (relative path, note type, whether active, and dirty status).",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "list_tags",
                 "description": "List all tags used across the vault along with note counts.",
                 "parameters": { "type": "object", "properties": {} }
@@ -323,11 +376,31 @@ fn tool_definitions() -> Value {
     ])
 }
 
+/// Convert MiD's OpenAI tool definitions into standard MCP `tools/list` descriptors (`inputSchema`).
+pub fn mcp_tool_definitions() -> Vec<Value> {
+    let defs = tool_definitions();
+    defs.as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            let f = item.get("function")?;
+            Some(json!({
+                "name": f.get("name")?.clone(),
+                "description": f.get("description")?.clone(),
+                "inputSchema": f.get("parameters")?.clone(),
+            }))
+        })
+        .collect()
+}
+
 /// Execute a single native tool call directly against the vault on disk.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_native_tool(
     vault_root: &Path,
     todo_file: &Path,
     active_note: Option<&ActiveNoteSnapshot>,
+    open_tabs: &[OpenTabSnapshot],
     name: &str,
     args: &Value,
     modified_files: &mut Vec<String>,
@@ -346,6 +419,18 @@ pub fn execute_native_tool(
             }
             None => json!({ "error": "No note is currently open" }).to_string(),
         },
+        "get_open_tabs" => {
+            let active_tab = open_tabs
+                .iter()
+                .find(|t| t.is_active)
+                .map(|t| t.rel_path.clone());
+            json!({
+                "active_tab": active_tab,
+                "count": open_tabs.len(),
+                "tabs": open_tabs,
+            })
+            .to_string()
+        }
         "list_tags" => tool_list_tags(vault_root),
         "manage_todos" => tool_manage_todos(todo_file, args, modified_files, vault_root, todo_modified),
         other => json!({ "error": format!("Unknown tool: {}", other) }).to_string(),
@@ -733,14 +818,122 @@ fn tool_manage_todos(
     }
 }
 
-/// Run a multi-step OpenAI-compatible chat turn with native vault tool calling (up to 8 tool hops).
+/// Fetch available model IDs from an OpenAI-compatible `/models` endpoint.
+pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
+    let base_url = cfg.base_url.trim().trim_end_matches('/');
+    if base_url.is_empty() {
+        return Err("AI Base URL is empty".to_string());
+    }
+    let trimmed_base = base_url
+        .strip_suffix("/chat/completions")
+        .unwrap_or(base_url)
+        .trim_end_matches('/');
+    let endpoint = format!("{}/models", trimmed_base);
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "-H",
+        "Accept: application/json",
+    ]);
+    if !cfg.api_key.trim().is_empty() {
+        cmd.arg("-H")
+            .arg(format!("Authorization: Bearer {}", cfg.api_key.trim()));
+    }
+    cmd.arg(&endpoint);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to invoke curl: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to fetch models: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let body = String::from_utf8_lossy(&output.stdout);
+    parse_models_json(&body)
+}
+
+pub fn parse_models_json(body: &str) -> Result<Vec<String>, String> {
+    let val: Value = serde_json::from_str(body).map_err(|e| {
+        let preview: String = body.chars().take(200).collect();
+        format!("Invalid /models response ({}): {}", e, preview)
+    })?;
+    if let Some(msg) = val
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+    {
+        return Err(msg.to_string());
+    }
+    let mut models = Vec::new();
+    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                if !id.trim().is_empty() {
+                    models.push(id.trim().to_string());
+                }
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(id) = item
+                .as_str()
+                .or_else(|| item.get("id").and_then(|s| s.as_str()))
+            {
+                if !id.trim().is_empty() {
+                    models.push(id.trim().to_string());
+                }
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        return Err("No models returned by endpoint".to_string());
+    }
+    Ok(models)
+}
+
+fn summarize_tool_output(fn_name: &str, tool_out: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(tool_out) else {
+        return "done".to_string();
+    };
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        let short: String = err.chars().take(48).collect();
+        return format!("error: {}", short);
+    }
+    match fn_name {
+        "search_vault" => format!("{} file(s)", v["hits_count"].as_u64().unwrap_or(0)),
+        "list_files" => format!("{} file(s)", v["returned"].as_u64().unwrap_or(0)),
+        "get_open_tabs" => format!("{} tab(s)", v["count"].as_u64().unwrap_or(0)),
+        "read_note" => format!("{} lines", v["total_lines"].as_u64().unwrap_or(0)),
+        "edit_note" | "write_note" => "saved".to_string(),
+        "list_tags" => format!(
+            "{} tag(s)",
+            v["tags"].as_array().map(|a| a.len()).unwrap_or(0)
+        ),
+        _ => "ok".to_string(),
+    }
+}
+
+/// Run a multi-step OpenAI-compatible chat turn with native vault tool calling (up to 8 tool hops)
+/// and optional live tool-call progress reporting.
+#[allow(clippy::too_many_arguments)]
 pub fn run_agent_turn(
     cfg: &AiConfig,
     vault_root: &Path,
     todo_file: &Path,
     active_note: Option<&ActiveNoteSnapshot>,
+    open_tabs: &[OpenTabSnapshot],
     history: &[AiChatMessage],
     user_prompt: &str,
+    live_tools: Option<Arc<Mutex<Vec<AiToolProgress>>>>,
 ) -> Result<AiRunResult, String> {
     let base_url = cfg.base_url.trim().trim_end_matches('/');
     if base_url.is_empty() {
@@ -760,13 +953,18 @@ pub fn run_agent_turn(
 
     let mut messages: Vec<Value> = Vec::new();
     let active_hint = active_note
-        .map(|a| format!(" Currently open note: `{}`.", a.rel_path))
+        .map(|a| format!(" Currently open active note: `{}`.", a.rel_path))
         .unwrap_or_default();
+    let tabs_hint = if !open_tabs.is_empty() {
+        format!(" Total open tabs: {}.", open_tabs.len())
+    } else {
+        String::new()
+    };
     messages.push(json!({
         "role": "system",
         "content": format!(
-            "You are MiD's fast, concise native AI assistant inside a local Markdown & Todo vault.{} Use the provided native tools (`list_files`, `search_vault`, `read_note`, `edit_note`, `write_note`, `get_active_note`, `list_tags`, `manage_todos`) whenever you need to find, read, create, or modify notes. Reply in the user's language.",
-            active_hint
+            "You are MiD's fast, concise native AI assistant inside a local Markdown & Todo vault.{}{} Use the provided native tools (`list_files`, `search_vault`, `read_note`, `edit_note`, `write_note`, `get_active_note`, `get_open_tabs`, `list_tags`, `manage_todos`) whenever you need to inspect open tabs, find, read, create, or modify notes. Reply in the user's language.",
+            active_hint, tabs_hint
         )
     }));
 
@@ -857,17 +1055,40 @@ pub fn run_agent_turn(
                 ),
                 _ => format!("{}()", fn_name),
             };
-            result.tool_trace.push(trace_label);
+            let progress_idx = if let Some(ref tracker) = live_tools {
+                let mut guard = tracker.lock().unwrap();
+                let idx = guard.len();
+                guard.push(AiToolProgress {
+                    label: trace_label.clone(),
+                    done: false,
+                    summary: String::new(),
+                });
+                Some(idx)
+            } else {
+                None
+            };
 
             let tool_out = execute_native_tool(
                 vault_root,
                 todo_file,
                 active_note,
+                open_tabs,
                 fn_name,
                 &parsed_args,
                 &mut result.modified_files,
                 &mut result.todo_modified,
             );
+
+            let summary = summarize_tool_output(fn_name, &tool_out);
+            result.tool_trace.push(format!("{} → {}", trace_label, summary));
+            if let (Some(tracker), Some(pidx)) = (&live_tools, progress_idx) {
+                if let Ok(mut guard) = tracker.lock() {
+                    if let Some(entry) = guard.get_mut(pidx) {
+                        entry.done = true;
+                        entry.summary = summary;
+                    }
+                }
+            }
 
             messages.push(json!({
                 "role": "tool",
@@ -935,11 +1156,33 @@ mod tests {
         let mut modified = Vec::new();
         let mut todo_mod = false;
 
+        let tabs = vec![OpenTabSnapshot {
+            rel_path: "Notes/spec.md".to_string(),
+            kind: "Markdown".to_string(),
+            is_active: true,
+            dirty: false,
+        }];
+
+        // get_open_tabs
+        let tabs_out = execute_native_tool(
+            &tmp,
+            &todo_path,
+            None,
+            &tabs,
+            "get_open_tabs",
+            &json!({}),
+            &mut modified,
+            &mut todo_mod,
+        );
+        assert!(tabs_out.contains("Notes/spec.md"));
+        assert!(tabs_out.contains("\"count\":1"));
+
         // list_files
         let list_out = execute_native_tool(
             &tmp,
             &todo_path,
             None,
+            &tabs,
             "list_files",
             &json!({ "pattern": "*.md" }),
             &mut modified,
@@ -952,6 +1195,7 @@ mod tests {
             &tmp,
             &todo_path,
             None,
+            &tabs,
             "search_vault",
             &json!({ "query": "native search" }),
             &mut modified,
@@ -964,6 +1208,7 @@ mod tests {
             &tmp,
             &todo_path,
             None,
+            &tabs,
             "edit_note",
             &json!({
                 "rel_path": "Notes/spec.md",
@@ -981,6 +1226,7 @@ mod tests {
             &tmp,
             &todo_path,
             None,
+            &tabs,
             "read_note",
             &json!({ "rel_path": "Notes/spec.md" }),
             &mut modified,
@@ -993,12 +1239,20 @@ mod tests {
             &tmp,
             &todo_path,
             None,
+            &tabs,
             "read_note",
             &json!({ "rel_path": "../secret.md" }),
             &mut modified,
             &mut todo_mod,
         );
         assert!(bad.contains("error"));
+
+        // parse_models_json
+        let models = parse_models_json(
+            r#"{"data":[{"id":"gpt-4o-mini"},{"id":"gpt-4o"},{"id":"gpt-4o"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models, vec!["gpt-4o", "gpt-4o-mini"]);
 
         let _ = fs::remove_dir_all(&tmp);
     }

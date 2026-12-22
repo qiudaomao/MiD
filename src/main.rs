@@ -7,6 +7,7 @@ mod i18n;
 mod icons;
 mod macos_menu;
 mod macos_vibrancy;
+mod mcp;
 mod parser;
 mod search;
 mod sync;
@@ -21,6 +22,21 @@ use gpui::*;
 use ui::MiDWorkspace;
 
 fn main() {
+    // Headless MCP (Model Context Protocol) stdio server mode: `mid --mcp [--vault <dir>]`
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mcp") {
+        let explicit_vault = args
+            .windows(2)
+            .find(|w| w[0] == "--vault")
+            .map(|w| std::path::PathBuf::from(&w[1]));
+        let vault_path = explicit_vault
+            .or_else(|| config::AppConfig::load().last_vault)
+            .filter(|p| p.exists() && p.is_dir())
+            .unwrap_or_else(vault::Vault::default_starter_vault);
+        mcp::run_stdio_server(&vault_path);
+        return;
+    }
+
     Application::new()
         .with_assets(icons::IconAssets)
         .run(|cx: &mut App| {

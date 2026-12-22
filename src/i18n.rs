@@ -218,6 +218,10 @@ fn tr_en(key: &str) -> &'static str {
         "settings.ai_base_url" => "Base URL (https://api.openai.com/v1)",
         "settings.ai_api_key" => "API Key (local only)",
         "settings.ai_model" => "Model (e.g. gpt-4o-mini)",
+        "settings.fetch_models" => "Fetch Models",
+        "settings.fetching_models" => "Loading…",
+        "settings.mcp_section" => "MCP Server (stdio)",
+        "settings.copy_mcp" => "Copy MCP JSON",
         // Conflict Modal
         "conflict.title" => "Sync Conflict Detected",
         "conflict.subtitle" => "Automatic 3-way merge could not resolve overlapping changes. Choose how to resolve:",
@@ -235,6 +239,8 @@ fn tr_en(key: &str) -> &'static str {
         "ai.placeholder" => "Ask AI to search, summarize, or edit notes…",
         "ai.empty_hint" => "Chats auto-save as JSONL in .mid/chats/. Native high-speed vault tools enabled (search, read, edit, create, tags, todos — no embeddings).",
         "ai.thinking" => "Thinking & running tools…",
+        "ai.tools_used" => "tool calls",
+        "ai.running_tool" => "Running",
         "ai.send" => "Send",
         // Context menus
         "ctx.copy" => "Copy",
@@ -458,6 +464,10 @@ fn tr_zh(key: &str) -> &'static str {
         "settings.ai_base_url" => "Base URL (https://api.openai.com/v1)",
         "settings.ai_api_key" => "API Key（仅存本机）",
         "settings.ai_model" => "模型名（如 gpt-4o-mini）",
+        "settings.fetch_models" => "获取模型",
+        "settings.fetching_models" => "获取中…",
+        "settings.mcp_section" => "对外 MCP 服务 (stdio)",
+        "settings.copy_mcp" => "复制 MCP 配置",
         // Conflict Modal
         "conflict.title" => "同步冲突处理",
         "conflict.subtitle" => "自动三方合并无法解决重叠修改，请手动选择保留版本：",
@@ -475,6 +485,8 @@ fn tr_zh(key: &str) -> &'static str {
         "ai.placeholder" => "让 AI 搜索、查找、总结或直接编辑笔记…",
         "ai.empty_hint" => "对话自动以 JSONL 保存在 .mid/chats/。已内置高性能本地工具（搜索、读取、编辑、创建、标签、待办，无需向量化）。",
         "ai.thinking" => "正在思考并调用工具…",
+        "ai.tools_used" => "次工具调用",
+        "ai.running_tool" => "执行中",
         "ai.send" => "发送",
         // Context menus
         "ctx.copy" => "复制",
