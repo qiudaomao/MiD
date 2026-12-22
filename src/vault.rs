@@ -1,0 +1,809 @@
+use crate::parser::{ParsedFrontmatter, extract_all_tags, split_frontmatter};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use walkdir::WalkDir;
+
+const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024; // Skip >2 MB files during background indexing
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteKind {
+    Markdown,
+    PlainText,
+}
+
+impl NoteKind {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "md" | "markdown" => Some(Self::Markdown),
+            "txt" | "text" | "log" => Some(Self::PlainText),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Markdown => "Markdown",
+            Self::PlainText => "Plain Text",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NoteEntry {
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub file_name: String,
+    pub title: String,
+    pub kind: NoteKind,
+    pub tags: Vec<String>,
+    pub frontmatter: Option<Arc<ParsedFrontmatter>>,
+    pub content: Arc<str>,
+    pub content_loaded: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NoteIndexUpdate {
+    pub rel_path: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub frontmatter: Option<Arc<ParsedFrontmatter>>,
+    pub content: Arc<str>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderNode {
+    pub name: String,
+    pub rel_path: String,
+    pub total_files: usize,
+    pub folders: Vec<FolderNode>,
+    pub files: Vec<String>, // rel_paths into Vault::notes
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ObsidianBookmarksFile {
+    #[serde(default)]
+    items: Vec<ObsidianBookmarkItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ObsidianBookmarkItem {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Vault {
+    pub root: PathBuf,
+    pub name: String,
+    pub assets_folder: String,
+    pub notes: Vec<NoteEntry>,
+    note_index: HashMap<String, usize>,
+    pub tree: FolderNode,
+    pub tags: BTreeMap<String, Vec<String>>,
+    pub bookmarks: BTreeSet<String>,
+}
+
+impl Vault {
+    /// Instant empty placeholder while a background scan runs.
+    pub fn empty(root: PathBuf, assets_folder: String) -> Self {
+        let name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Vault")
+            .to_string();
+        Self {
+            root,
+            name: name.clone(),
+            assets_folder,
+            notes: Vec::new(),
+            note_index: HashMap::new(),
+            tree: FolderNode {
+                name,
+                rel_path: String::new(),
+                total_files: 0,
+                folders: Vec::new(),
+                files: Vec::new(),
+            },
+            tags: BTreeMap::new(),
+            bookmarks: BTreeSet::new(),
+        }
+    }
+
+    /// Synchronous full open (used by unit tests). UI uses `scan_structure` + background indexing.
+    #[cfg(test)]
+    pub fn open(root: PathBuf, assets_folder: String) -> Self {
+        let mut vault = Self::scan_structure(root, assets_folder);
+        let jobs = vault.indexing_jobs();
+        let updates = index_notes_batch(&jobs);
+        vault.apply_index_batch(updates);
+        vault
+    }
+
+    /// Phase 1 (runs on background thread): fast metadata-only directory walk + bookmarks.
+    /// Does NOT read `.md`/`.txt` file contents so even 10,000-note vaults scan rapidly.
+    pub fn scan_structure(root: PathBuf, assets_folder: String) -> Self {
+        let mut vault = Self::empty(root, assets_folder);
+        let mut entries = Vec::new();
+
+        for entry in WalkDir::new(&vault.root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                if e.depth() > 0 && name.starts_with('.') {
+                    return false;
+                }
+                !matches!(
+                    name.as_ref(),
+                    "node_modules" | "target" | ".git" | ".trash" | ".venv" | "__pycache__"
+                )
+            })
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(kind) = NoteKind::from_path(path) else {
+                continue;
+            };
+            let Ok(rel) = path.strip_prefix(&vault.root) else {
+                continue;
+            };
+            let rel_path = normalize_rel_path(rel);
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel_path)
+                .to_string();
+            let title = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&file_name)
+                .to_string();
+
+            entries.push(NoteEntry {
+                rel_path,
+                abs_path: path.to_path_buf(),
+                file_name,
+                title,
+                kind,
+                tags: Vec::new(),
+                frontmatter: None,
+                content: Arc::from(""),
+                content_loaded: false,
+            });
+        }
+
+        entries.sort_by(|a, b| cmp_ignore_ascii_case(&a.rel_path, &b.rel_path));
+        vault.notes = entries;
+        vault.rebuild_note_index();
+        vault.tree = build_folder_tree(&vault.name, &vault.notes);
+        vault.load_bookmarks();
+        vault
+    }
+
+    pub fn indexing_jobs(&self) -> Vec<(String, PathBuf, NoteKind)> {
+        self.notes
+            .iter()
+            .map(|n| (n.rel_path.clone(), n.abs_path.clone(), n.kind))
+            .collect()
+    }
+
+    /// Merge a chunk of background-indexed notes into the vault and incrementally update tag index (O(batch)).
+    pub fn apply_index_batch(&mut self, updates: Vec<NoteIndexUpdate>) {
+        for upd in updates {
+            if let Some(&idx) = self.note_index.get(&upd.rel_path) {
+                let note = &mut self.notes[idx];
+                // Don't overwrite if user already edited/loaded this note on demand
+                if !note.content_loaded {
+                    let rel = note.rel_path.clone();
+                    let new_tags = upd.tags;
+                    note.title = upd.title;
+                    note.tags = new_tags.clone();
+                    note.frontmatter = upd.frontmatter;
+                    note.content = upd.content;
+                    note.content_loaded = true;
+                    for tag in new_tags {
+                        let list = self.tags.entry(tag).or_default();
+                        if !list.iter().any(|p| p == &rel) {
+                            list.push(rel.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collect all folder relative paths in the tree (useful for auto-collapsing huge vaults).
+    pub fn all_folder_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_folder_paths(&self.tree, &mut out);
+        out
+    }
+
+    fn rebuild_note_index(&mut self) {
+        self.note_index.clear();
+        self.note_index.reserve(self.notes.len());
+        for (idx, note) in self.notes.iter().enumerate() {
+            self.note_index.insert(note.rel_path.clone(), idx);
+        }
+    }
+
+    /// O(1) note lookup by relative path.
+    pub fn note(&self, rel_path: &str) -> Option<&NoteEntry> {
+        let &idx = self.note_index.get(rel_path)?;
+        self.notes.get(idx)
+    }
+
+    /// Resolve an Obsidian `[[wikilink]]` target (stem, filename, or relative path) to a note `rel_path`.
+    pub fn resolve_note_link(&self, target: &str) -> Option<String> {
+        let clean = target
+            .split('#')
+            .next()
+            .unwrap_or(target)
+            .trim()
+            .replace('\\', "/");
+        if clean.is_empty() {
+            return None;
+        }
+        if self.note_index.contains_key(&clean) {
+            return Some(clean);
+        }
+        let with_md = if clean.ends_with(".md") {
+            clean.clone()
+        } else {
+            format!("{}.md", clean)
+        };
+        if self.note_index.contains_key(&with_md) {
+            return Some(with_md);
+        }
+        // Match by file stem or filename (case-insensitive, Obsidian convention)
+        let target_lower = clean.to_ascii_lowercase();
+        let target_md_lower = with_md.to_ascii_lowercase();
+        for note in &self.notes {
+            let fname_lower = note.file_name.to_ascii_lowercase();
+            let stem_lower = fname_lower
+                .strip_suffix(".md")
+                .or_else(|| fname_lower.strip_suffix(".markdown"))
+                .or_else(|| fname_lower.strip_suffix(".txt"))
+                .unwrap_or(&fname_lower);
+            if fname_lower == target_lower
+                || fname_lower == target_md_lower
+                || stem_lower == target_lower
+                || note.title.eq_ignore_ascii_case(&clean)
+            {
+                return Some(note.rel_path.clone());
+            }
+        }
+        None
+    }
+
+    /// Incrementally update tag index when a single note's tags change.
+    fn update_note_tags_incremental(&mut self, rel_path: &str, old_tags: &[String], new_tags: &[String]) {
+        for old in old_tags {
+            if !new_tags.iter().any(|t| t == old) {
+                if let Some(list) = self.tags.get_mut(old) {
+                    list.retain(|p| p != rel_path);
+                    if list.is_empty() {
+                        self.tags.remove(old);
+                    }
+                }
+            }
+        }
+        for tag in new_tags {
+            if !old_tags.iter().any(|t| t == tag) {
+                let list = self.tags.entry(tag.clone()).or_default();
+                if !list.iter().any(|p| p == rel_path) {
+                    list.push(rel_path.to_string());
+                }
+            }
+        }
+    }
+
+    /// Load a single note's contents on demand from disk if background indexing hasn't reached it yet.
+    pub fn ensure_note_loaded(&mut self, rel_path: &str) -> Option<String> {
+        let &idx = self.note_index.get(rel_path)?;
+        if self.notes[idx].content_loaded {
+            return Some(self.notes[idx].content.to_string());
+        }
+
+        let abs = self.notes[idx].abs_path.clone();
+        let kind = self.notes[idx].kind;
+        let content = fs::read_to_string(&abs).unwrap_or_default();
+        let (fm, _) = if kind == NoteKind::Markdown {
+            split_frontmatter(&content)
+        } else {
+            (None, content.as_str())
+        };
+        let tags = extract_all_tags(&content);
+        let title = fm
+            .as_ref()
+            .and_then(|f| f.title.clone())
+            .unwrap_or_else(|| {
+                abs.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&self.notes[idx].file_name)
+                    .to_string()
+            });
+
+        let old_tags = std::mem::replace(&mut self.notes[idx].tags, tags.clone());
+        let note = &mut self.notes[idx];
+        note.title = title;
+        note.frontmatter = fm.map(Arc::new);
+        note.content = Arc::from(content.as_str());
+        note.content_loaded = true;
+        self.update_note_tags_incremental(rel_path, &old_tags, &tags);
+        Some(content)
+    }
+
+    pub fn update_note_content(&mut self, rel_path: &str, new_content: String) -> Result<(), String> {
+        let &idx = self
+            .note_index
+            .get(rel_path)
+            .ok_or_else(|| format!("Note not found: {}", rel_path))?;
+        let abs_path = self.notes[idx].abs_path.clone();
+
+        fs::write(&abs_path, &new_content).map_err(|e| format!("Failed to save: {}", e))?;
+
+        let (fm, _) = if self.notes[idx].kind == NoteKind::Markdown {
+            split_frontmatter(&new_content)
+        } else {
+            (None, new_content.as_str())
+        };
+        let new_tags = extract_all_tags(&new_content);
+        let title = fm
+            .as_ref()
+            .and_then(|f| f.title.clone())
+            .unwrap_or_else(|| {
+                abs_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&self.notes[idx].file_name)
+                    .to_string()
+            });
+
+        let old_tags = std::mem::replace(&mut self.notes[idx].tags, new_tags.clone());
+        let note = &mut self.notes[idx];
+        note.title = title;
+        note.frontmatter = fm.map(Arc::new);
+        note.content = Arc::from(new_content.as_str());
+        note.content_loaded = true;
+
+        self.update_note_tags_incremental(rel_path, &old_tags, &new_tags);
+        Ok(())
+    }
+
+    pub fn create_note(&mut self, rel_path: &str, initial_content: &str) -> Result<String, String> {
+        let clean_rel = rel_path.trim().trim_start_matches('/').replace('\\', "/");
+        if clean_rel.is_empty() {
+            return Err("Empty filename".to_string());
+        }
+        let abs = self.root.join(&clean_rel);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if !abs.exists() {
+            fs::write(&abs, initial_content).map_err(|e| e.to_string())?;
+        }
+
+        if !self.note_index.contains_key(&clean_rel) {
+            let kind = NoteKind::from_path(&abs).unwrap_or(NoteKind::Markdown);
+            let file_name = abs
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&clean_rel)
+                .to_string();
+            let (fm, _) = if kind == NoteKind::Markdown {
+                split_frontmatter(initial_content)
+            } else {
+                (None, initial_content)
+            };
+            let tags = extract_all_tags(initial_content);
+            let title = fm
+                .as_ref()
+                .and_then(|f| f.title.clone())
+                .unwrap_or_else(|| {
+                    abs.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&file_name)
+                        .to_string()
+                });
+            self.notes.push(NoteEntry {
+                rel_path: clean_rel.clone(),
+                abs_path: abs,
+                file_name,
+                title,
+                kind,
+                tags: tags.clone(),
+                frontmatter: fm.map(Arc::new),
+                content: Arc::from(initial_content),
+                content_loaded: true,
+            });
+            self.notes
+                .sort_by(|a, b| cmp_ignore_ascii_case(&a.rel_path, &b.rel_path));
+            self.rebuild_note_index();
+            self.tree = build_folder_tree(&self.name, &self.notes);
+            self.update_note_tags_incremental(&clean_rel, &[], &tags);
+        }
+
+        Ok(clean_rel)
+    }
+
+    fn bookmarks_path(&self) -> PathBuf {
+        let obsidian = self.root.join(".obsidian").join("bookmarks.json");
+        if obsidian.exists() || self.root.join(".obsidian").exists() {
+            obsidian
+        } else {
+            self.root.join(".mid-bookmarks.json")
+        }
+    }
+
+    fn load_bookmarks(&mut self) {
+        self.bookmarks.clear();
+        let candidates = [
+            self.root.join(".obsidian").join("bookmarks.json"),
+            self.root.join(".mid-bookmarks.json"),
+        ];
+        for path in candidates {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<ObsidianBookmarksFile>(&raw) {
+                    for item in parsed.items {
+                        if item.kind == "file" && !item.path.is_empty() {
+                            self.bookmarks.insert(item.path.replace('\\', "/"));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn toggle_bookmark(&mut self, rel_path: &str) -> bool {
+        let added = if self.bookmarks.contains(rel_path) {
+            self.bookmarks.remove(rel_path);
+            false
+        } else {
+            self.bookmarks.insert(rel_path.to_string());
+            true
+        };
+        self.save_bookmarks();
+        added
+    }
+
+    fn save_bookmarks(&self) {
+        let path = self.bookmarks_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file = ObsidianBookmarksFile {
+            items: self
+                .bookmarks
+                .iter()
+                .map(|p| ObsidianBookmarkItem {
+                    kind: "file".to_string(),
+                    path: p.clone(),
+                    title: None,
+                })
+                .collect(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&file) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn assets_dir_abs(&self) -> PathBuf {
+        let p = PathBuf::from(&self.assets_folder);
+        if p.is_absolute() {
+            p
+        } else {
+            self.root.join(p)
+        }
+    }
+
+    pub fn set_assets_folder_from_path(&mut self, picked: PathBuf) -> String {
+        if let Ok(rel) = picked.strip_prefix(&self.root) {
+            let s = normalize_rel_path(rel);
+            self.assets_folder = if s.is_empty() {
+                ".".to_string()
+            } else {
+                s
+            };
+        } else {
+            self.assets_folder = picked.to_string_lossy().to_string();
+        }
+        self.assets_folder.clone()
+    }
+
+    /// Resolve a markdown image path (e.g. `assets/foo.png` or `foo.png`) to an existing local file.
+    pub fn resolve_image_path(&self, current_note_rel: Option<&str>, img_ref: &str) -> Option<PathBuf> {
+        let cleaned = img_ref.trim().trim_matches('"').trim_matches('\'');
+        if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            return None;
+        }
+        let p = PathBuf::from(cleaned);
+        if p.is_absolute() && p.exists() {
+            return Some(p);
+        }
+        if let Some(note_rel) = current_note_rel {
+            if let Some(parent) = Path::new(note_rel).parent() {
+                let rel_to_note = self.root.join(parent).join(cleaned);
+                if rel_to_note.exists() {
+                    return Some(rel_to_note);
+                }
+            }
+        }
+        let from_root = self.root.join(cleaned);
+        if from_root.exists() {
+            return Some(from_root);
+        }
+        let from_assets = self.assets_dir_abs().join(cleaned);
+        if from_assets.exists() {
+            return Some(from_assets);
+        }
+        None
+    }
+
+    /// Read image from OS clipboard (macOS / Windows) and save as PNG into the configured assets folder.
+    /// Returns `(markdown_link_path, abs_saved_path)`.
+    pub fn save_clipboard_image(&self, note_stem: &str) -> Result<(String, PathBuf), String> {
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|e| format!("Clipboard unavailable: {}", e))?;
+        let img_data = clipboard
+            .get_image()
+            .map_err(|_| "No image in clipboard".to_string())?;
+
+        let rgba = image::RgbaImage::from_raw(
+            img_data.width as u32,
+            img_data.height as u32,
+            img_data.bytes.into_owned(),
+        )
+        .ok_or_else(|| "Invalid clipboard image dimensions".to_string())?;
+
+        let assets_dir = self.assets_dir_abs();
+        fs::create_dir_all(&assets_dir)
+            .map_err(|e| format!("Cannot create assets folder: {}", e))?;
+
+        let slug: String = note_stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let prefix = if slug.is_empty() { "paste" } else { slug };
+        let stamp = Local::now().format("%Y%m%d-%H%M%S");
+        let filename = format!("{}-{}.png", prefix, stamp);
+        let abs_path = assets_dir.join(&filename);
+
+        rgba.save_with_format(&abs_path, image::ImageFormat::Png)
+            .map_err(|e| format!("Failed saving PNG: {}", e))?;
+
+        let link = if let Ok(rel) = abs_path.strip_prefix(&self.root) {
+            normalize_rel_path(rel)
+        } else {
+            abs_path.to_string_lossy().to_string()
+        };
+
+        Ok((link, abs_path))
+    }
+
+    /// Create or open a clean starter vault in user's data dir when no vault has been opened yet.
+    pub fn default_starter_vault() -> PathBuf {
+        let base = dirs::document_dir()
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let vault_dir = base.join("MiD-Vault");
+        if !vault_dir.exists() {
+            let _ = fs::create_dir_all(vault_dir.join("Projects").join("MiD"));
+            let _ = fs::create_dir_all(vault_dir.join("Daily"));
+            let _ = fs::create_dir_all(vault_dir.join("assets"));
+
+            let welcome = "---\ntitle: Welcome to MiD\nstatus: active\nauthor: MiD\ntags:\n  - gpui\n  - markdown\n  - welcome\ncreated: 2026-12-22\n---\n\n# Welcome to MiD\n\n**MiD** is a fast, native GPU-accelerated Markdown, Plain-Text, and Todo-Timeline app built with **GPUI** and compatible with **Obsidian** vaults.\n\n## Quick Shortcuts\n\n- `Cmd+Shift+P` (macOS) / `Ctrl+Shift+P` (Windows): **Goto Anywhere** (files, actions, tags, todos)\n- `Cmd+Shift+F` / `Ctrl+Shift+F`: **Quick Global Search** across `.md`, `.txt`, and YAML\n- `Cmd+E` / `Ctrl+E`: Cycle **Edit / Dual / View** modes\n- `Cmd+O` / `Ctrl+O`: **Open an Obsidian Vault** folder\n- `Cmd+S` / `Ctrl+S`: Save active note\n- `Cmd+V` / `Ctrl+V`: Paste text — or **auto-save clipboard screenshots** straight into your chosen assets folder!\n\n## Checklist\n\n- [x] Native GPUI rendering on macOS & Windows\n- [x] YAML frontmatter metadata parser\n- [x] Vim modal editor (`i`, `Esc`, `h/j/k/l`, `w/b`, `dd`, `yy`, `p`, `u`, `:w`)\n- [ ] Open your own Obsidian vault with `Open Vault`\n\n> Tip: Switch to the **Todos & Timeline** tab in the left rail to color-code tasks (`Emergency`, `Important`, `Hard`, `Easy`) and set start times like *3 days ago to now*.\n\n#productivity #notes\n";
+            let _ = fs::write(vault_dir.join("Welcome.md"), welcome);
+
+            let arch = "---\ntitle: MiD Architecture\nstatus: in-progress\ntags:\n  - gpui\n  - rust\n  - design\n---\n\n# MiD Architecture\n\n## Core Modules\n\n1. **Vault Engine** — Reads Obsidian folders, `.obsidian/bookmarks.json`, `.md`, and `.txt`.\n2. **YAML & Markdown Parser** — Extracts structured metadata cards and renders live preview.\n3. **Vim Buffer** — Supports `NORMAL`, `INSERT`, `VISUAL`, and `:command` modes.\n4. **Todo & Timeline** — Tracks urgency, difficulty, color tags, and duration bars.\n\n```rust\n// Fast native GPU rendering with GPUI\nfn main() {\n    println!(\"Hello from MiD!\");\n}\n```\n";
+            let _ = fs::write(
+                vault_dir.join("Projects").join("MiD").join("architecture.md"),
+                arch,
+            );
+
+            let scratch = "Plain-text scratchpad (.txt)\n=============================\n\nMiD natively edits and searches plain-text notes right alongside Markdown.\n\nIdeas:\n- Pick an assets folder from the top bar so pasted images land cleanly inside it.\n- Use #tags even inside .txt files to group them in the sidebar.\n\n#scratch #ideas\n";
+            let _ = fs::write(
+                vault_dir.join("Projects").join("MiD").join("scratch.txt"),
+                scratch,
+            );
+
+            let daily = "---\ntitle: 2026-12-22 Daily Log\ntags:\n  - daily\n---\n\n# Daily Log — 2026-12-22\n\n- [ ] Review roadmap tasks in Timeline view\n- [ ] Test image paste into `assets/`\n- [x] Launch MiD on macOS and Windows\n";
+            let _ = fs::write(vault_dir.join("Daily").join("2026-12-22.md"), daily);
+        }
+        vault_dir
+    }
+}
+
+/// Phase 2 worker (runs on background executor): read & parse a chunk of notes without blocking UI.
+pub fn index_notes_batch(jobs: &[(String, PathBuf, NoteKind)]) -> Vec<NoteIndexUpdate> {
+    let mut updates = Vec::with_capacity(jobs.len());
+    for (rel_path, abs_path, kind) in jobs {
+        // Skip unexpectedly large files (>2 MB) to keep indexing instantaneous
+        let size_ok = fs::metadata(abs_path)
+            .map(|m| m.len() <= MAX_INDEX_FILE_BYTES)
+            .unwrap_or(false);
+        if !size_ok {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(abs_path) else {
+            continue;
+        };
+        let (frontmatter, _) = if *kind == NoteKind::Markdown {
+            split_frontmatter(&content)
+        } else {
+            (None, content.as_str())
+        };
+        let tags = extract_all_tags(&content);
+        let title = frontmatter
+            .as_ref()
+            .and_then(|fm| fm.title.clone())
+            .unwrap_or_else(|| {
+                abs_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(rel_path)
+                    .to_string()
+            });
+
+        updates.push(NoteIndexUpdate {
+            rel_path: rel_path.clone(),
+            title,
+            tags,
+            frontmatter: frontmatter.map(Arc::new),
+            content: Arc::from(content.as_str()),
+        });
+    }
+    updates
+}
+
+pub fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ca, cb) in a.bytes().zip(b.bytes()) {
+        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+pub fn normalize_rel_path(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn collect_folder_paths(node: &FolderNode, out: &mut Vec<String>) {
+    for f in &node.folders {
+        out.push(f.rel_path.clone());
+        collect_folder_paths(f, out);
+    }
+}
+
+fn build_folder_tree(root_name: &str, notes: &[NoteEntry]) -> FolderNode {
+    let mut root = FolderNode {
+        name: root_name.to_string(),
+        rel_path: String::new(),
+        total_files: 0,
+        folders: Vec::new(),
+        files: Vec::new(),
+    };
+
+    for note in notes {
+        let parts: Vec<&str> = note.rel_path.split('/').collect();
+        insert_into_tree(&mut root, &parts, &note.rel_path, "");
+    }
+
+    sort_and_count_tree(&mut root);
+    root
+}
+
+fn insert_into_tree(node: &mut FolderNode, parts: &[&str], full_rel: &str, prefix: &str) {
+    if parts.len() <= 1 {
+        node.files.push(full_rel.to_string());
+        return;
+    }
+    let dir_name = parts[0];
+    let next_prefix = if prefix.is_empty() {
+        dir_name.to_string()
+    } else {
+        format!("{}/{}", prefix, dir_name)
+    };
+    let child = if let Some(existing) = node.folders.iter_mut().find(|f| f.name == dir_name) {
+        existing
+    } else {
+        node.folders.push(FolderNode {
+            name: dir_name.to_string(),
+            rel_path: next_prefix.clone(),
+            total_files: 0,
+            folders: Vec::new(),
+            files: Vec::new(),
+        });
+        node.folders.last_mut().unwrap()
+    };
+    insert_into_tree(child, &parts[1..], full_rel, &next_prefix);
+}
+
+fn sort_and_count_tree(node: &mut FolderNode) -> usize {
+    node.folders
+        .sort_by(|a, b| cmp_ignore_ascii_case(&a.name, &b.name));
+    node.files
+        .sort_by(|a, b| cmp_ignore_ascii_case(a, b));
+    let mut total = node.files.len();
+    for f in &mut node.folders {
+        total += sort_and_count_tree(f);
+    }
+    node.total_files = total;
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_markdown_and_plain_text_and_bookmarks() {
+        let tmp = std::env::temp_dir().join(format!("mid_vault_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("Sub")).unwrap();
+        fs::write(
+            tmp.join("hello.md"),
+            "---\ntitle: Hello\ntags: [work]\n---\n# Hi #rust\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("Sub").join("plain.txt"), "Plain text note #ideas\n").unwrap();
+
+        let mut vault = Vault::open(tmp.clone(), "assets".to_string());
+        assert_eq!(vault.notes.len(), 2);
+        assert!(vault.tags.contains_key("work"));
+        assert!(vault.tags.contains_key("rust"));
+        assert!(vault.tags.contains_key("ideas"));
+
+        assert!(vault.toggle_bookmark("hello.md"));
+        assert!(vault.bookmarks.contains("hello.md"));
+        let reloaded = Vault::open(tmp.clone(), "assets".to_string());
+        assert!(reloaded.bookmarks.contains("hello.md"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn two_phase_structure_scan_and_on_demand_load() {
+        let tmp = std::env::temp_dir().join(format!("mid_vault_lazy_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("note.md"), "# Lazy Note\n#fast\n").unwrap();
+
+        let mut vault = Vault::scan_structure(tmp.clone(), "assets".to_string());
+        assert_eq!(vault.notes.len(), 1);
+        assert!(!vault.notes[0].content_loaded);
+
+        // On-demand read works immediately before background index finishes
+        let content = vault.ensure_note_loaded("note.md").unwrap();
+        assert!(content.contains("Lazy Note"));
+        assert!(vault.tags.contains_key("fast"));
+        assert_eq!(vault.resolve_note_link("note").as_deref(), Some("note.md"));
+        assert_eq!(vault.resolve_note_link("NOTE").as_deref(), Some("note.md"));
+
+        // Incremental tag update removes old tags and adds new tags
+        vault
+            .update_note_content("note.md", "# Lazy Note\n#updated\n".to_string())
+            .unwrap();
+        assert!(!vault.tags.contains_key("fast"));
+        assert!(vault.tags.contains_key("updated"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

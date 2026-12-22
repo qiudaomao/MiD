@@ -1,0 +1,1084 @@
+use crate::todo::{PRESET_TAGS, TimelineZoom, TodoColor, compute_timeline_bar};
+use crate::ui::{InputFocus, MiDWorkspace, TodoLayout};
+use chrono::{Duration, Local};
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+
+impl MiDWorkspace {
+    pub fn render_todo_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let now = Local::now();
+        let categories = self.todos.categories();
+        // Zero-clone index list instead of cloning every TodoItem on each render!
+        let item_indices = self.todos.filtered_sorted_indices(
+            self.todo_category_filter.as_deref(),
+            self.todo_tag_filter.as_deref(),
+            self.todo_show_done,
+            self.todo_sort,
+        );
+
+        let (active_count, done_count) = self.todos.completion_stats();
+        let total_count = active_count + done_count;
+        let completion_frac = if total_count == 0 {
+            0.0
+        } else {
+            done_count as f32 / total_count as f32
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(t.bg_canvas)
+            .child(
+                // Header bar: Title + completion progress + layout switcher + sort cycle
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(18.0))
+                    .py(px(10.0))
+                    .bg(t.bg_sidebar)
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text_primary)
+                                    .child("Todos & Timeline"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(99.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(format!("{} active · {} done", active_count, done_count)),
+                            )
+                            .when(total_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .w(px(80.0))
+                                                .h(px(6.0))
+                                                .rounded(px(99.0))
+                                                .bg(t.bg_input)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(completion_frac))
+                                                        .rounded(px(99.0))
+                                                        .bg(t.success),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.success)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(format!(
+                                                    "{}%",
+                                                    (completion_frac * 100.0).round() as usize
+                                                )),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("todo-sort-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .hover(|s| s.bg(t.bg_hover).border_color(t.border_strong))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(t.text_primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.todo_sort = this.todo_sort.next();
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Sort: {}", self.todo_sort.label())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(self.todo_layout_pill("List", TodoLayout::ListOnly, cx))
+                                    .child(self.todo_layout_pill("Split", TodoLayout::Split, cx))
+                                    .child(self.todo_layout_pill(
+                                        "Timeline",
+                                        TodoLayout::TimelineOnly,
+                                        cx,
+                                    )),
+                            ),
+                    ),
+            )
+            .child(self.render_todo_quick_add(cx))
+            .child(self.render_todo_filter_bar(&categories, cx))
+            .child(
+                div()
+                    .id("todo-main-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(16.0))
+                    .gap(px(16.0))
+                    .when(
+                        self.todo_layout == TodoLayout::ListOnly
+                            || self.todo_layout == TodoLayout::Split,
+                        |el| el.child(self.render_todo_list_section(&item_indices, now, cx)),
+                    )
+                    .when(
+                        self.todo_layout == TodoLayout::TimelineOnly
+                            || self.todo_layout == TodoLayout::Split,
+                        |el| el.child(self.render_timeline_section(&item_indices, now, cx)),
+                    ),
+            )
+    }
+
+    fn todo_layout_pill(
+        &self,
+        label: &'static str,
+        layout: TodoLayout,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let active = self.todo_layout == layout;
+        div()
+            .id(SharedString::from(format!("td-lay-{}", label)))
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_xs()
+            .when(active, |el| {
+                el.bg(t.accent_soft)
+                    .text_color(t.accent_primary)
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |el| {
+                el.text_color(t.text_muted)
+                    .hover(|s| s.text_color(t.text_primary))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.todo_layout = layout;
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn render_todo_quick_add(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let d = &self.todo_draft;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(18.0))
+            .py(px(12.0))
+            .bg(t.bg_elevated)
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .child(
+                // Row 1: Title + Category + Start Time + Add button
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(self.todo_input_box(
+                        "todo-title-in",
+                        if d.title.is_empty() {
+                            "New todo title... (press Enter to add, Tab for next field)"
+                        } else {
+                            d.title.as_str()
+                        },
+                        d.title.is_empty(),
+                        self.input_focus == InputFocus::TodoTitle,
+                        InputFocus::TodoTitle,
+                        true,
+                        px(240.0),
+                        cx,
+                    ))
+                    .child(self.todo_input_box(
+                        "todo-cat-in",
+                        if d.category.is_empty() {
+                            "Category"
+                        } else {
+                            d.category.as_str()
+                        },
+                        d.category.is_empty(),
+                        self.input_focus == InputFocus::TodoCategory,
+                        InputFocus::TodoCategory,
+                        false,
+                        px(110.0),
+                        cx,
+                    ))
+                    .child(self.todo_input_box(
+                        "todo-start-in",
+                        if d.start_input.is_empty() {
+                            "Start (-3d, now)"
+                        } else {
+                            d.start_input.as_str()
+                        },
+                        d.start_input.is_empty(),
+                        self.input_focus == InputFocus::TodoStartTime,
+                        InputFocus::TodoStartTime,
+                        false,
+                        px(120.0),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("todo-add-submit")
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(t.accent_primary)
+                            .text_color(rgb(0xffffff))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.add_todo_from_draft(cx);
+                                cx.notify();
+                            }))
+                            .child("+ Add Todo"),
+                    ),
+            )
+            .child(
+                // Row 2: Color swatches + Tag toggles + Custom tag + Start presets
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(div().text_xs().text_color(t.text_muted).child("Color:"))
+                                    .children(TodoColor::ALL.iter().copied().map(|color| {
+                                        let selected = d.color == color;
+                                        div()
+                                            .id(SharedString::from(format!("col-{}", color.name())))
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .rounded(px(99.0))
+                                            .bg(color.rgb())
+                                            .cursor_pointer()
+                                            .when(selected, |el| {
+                                                el.border_2().border_color(t.text_primary)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.todo_draft.color = color;
+                                                cx.notify();
+                                            }))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(div().text_xs().text_color(t.text_muted).child("Tags:"))
+                                    .children(PRESET_TAGS.iter().copied().map(|tag| {
+                                        let on = d
+                                            .tags
+                                            .iter()
+                                            .any(|x| x.eq_ignore_ascii_case(tag));
+                                        let c = t.tag_color(tag);
+                                        div()
+                                            .id(SharedString::from(format!("draft-tag-{}", tag)))
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(99.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .when(on, |el| {
+                                                el.bg(t.soft_bg(c))
+                                                    .text_color(c)
+                                                    .border_1()
+                                                    .border_color(c)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .when(!on, |el| {
+                                                el.bg(t.bg_sidebar)
+                                                    .text_color(t.text_muted)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(pos) = this
+                                                    .todo_draft
+                                                    .tags
+                                                    .iter()
+                                                    .position(|x| x.eq_ignore_ascii_case(tag))
+                                                {
+                                                    this.todo_draft.tags.remove(pos);
+                                                } else {
+                                                    this.todo_draft.tags.push(tag.to_string());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(tag)
+                                    }))
+                                    .child(self.todo_input_box(
+                                        "todo-custom-tag-in",
+                                        if d.custom_tag.is_empty() {
+                                            "+tag"
+                                        } else {
+                                            d.custom_tag.as_str()
+                                        },
+                                        d.custom_tag.is_empty(),
+                                        self.input_focus == InputFocus::TodoCustomTag,
+                                        InputFocus::TodoCustomTag,
+                                        false,
+                                        px(76.0),
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_xs().text_color(t.text_muted).child("Start:"))
+                            .children(
+                                [
+                                    ("-3d", "-3d"),
+                                    ("-1d", "-1d"),
+                                    ("Now", "now"),
+                                    ("+1d", "+1d"),
+                                    ("+3d", "+3d"),
+                                ]
+                                .into_iter()
+                                .map(|(lbl, val)| {
+                                    let active = d.start_input.eq_ignore_ascii_case(val);
+                                    div()
+                                        .id(SharedString::from(format!("st-pre-{}", val)))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .when(active, |el| {
+                                            el.bg(t.accent_soft)
+                                                .text_color(t.accent_primary)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .when(!active, |el| {
+                                            el.bg(t.bg_sidebar)
+                                                .text_color(t.text_muted)
+                                                .hover(|s| s.text_color(t.text_primary))
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.todo_draft.start_input = val.to_string();
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                }),
+                            ),
+                    ),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn todo_input_box(
+        &self,
+        id: &'static str,
+        display: &str,
+        placeholder: bool,
+        focused: bool,
+        focus_target: InputFocus,
+        grow: bool,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let text = if focused && !placeholder {
+            format!("{}▏", display)
+        } else if focused && placeholder {
+            format!("▏ {}", display)
+        } else {
+            display.to_string()
+        };
+
+        div()
+            .id(id)
+            .when(grow, |el| el.flex_1().min_w(width))
+            .when(!grow, |el| el.w(width))
+            .px(px(9.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(t.bg_input)
+            .border_1()
+            .border_color(if focused {
+                t.accent_primary
+            } else {
+                t.border_subtle
+            })
+            .cursor_text()
+            .text_xs()
+            .truncate()
+            .text_color(if placeholder {
+                t.text_muted
+            } else {
+                t.text_primary
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.input_focus = focus_target;
+                cx.notify();
+            }))
+            .child(text)
+    }
+
+    fn render_todo_filter_bar(
+        &self,
+        categories: &[String],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let has_filters = self.todo_category_filter.is_some() || self.todo_tag_filter.is_some();
+
+        let mut cat_chips: Vec<AnyElement> = Vec::with_capacity(categories.len() + 1);
+        cat_chips.push(self.cat_filter_chip("All", None, cx).into_any_element());
+        for cat in categories {
+            cat_chips.push(
+                self.cat_filter_chip(cat, Some(cat.clone()), cx)
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(18.0))
+            .py(px(8.0))
+            .bg(t.bg_sidebar)
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().text_xs().text_color(t.text_muted).child("Category:"))
+                    .children(cat_chips),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().text_xs().text_color(t.text_muted).child("Tag:"))
+                    .children(PRESET_TAGS.iter().copied().map(|tag| {
+                        let active = self
+                            .todo_tag_filter
+                            .as_deref()
+                            .is_some_and(|x| x.eq_ignore_ascii_case(tag));
+                        let c = t.tag_color(tag);
+                        div()
+                            .id(SharedString::from(format!("flt-tag-{}", tag)))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(99.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(active, |el| {
+                                el.bg(t.soft_bg(c))
+                                    .text_color(c)
+                                    .border_1()
+                                    .border_color(c)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!active, |el| {
+                                el.bg(t.bg_elevated)
+                                    .text_color(t.text_muted)
+                                    .hover(|s| s.text_color(t.text_primary))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this
+                                    .todo_tag_filter
+                                    .as_deref()
+                                    .is_some_and(|x| x.eq_ignore_ascii_case(tag))
+                                {
+                                    this.todo_tag_filter = None;
+                                } else {
+                                    this.todo_tag_filter = Some(tag.to_string());
+                                }
+                                cx.notify();
+                            }))
+                            .child(format!("● {}", tag))
+                    }))
+                    .when(has_filters, |el| {
+                        el.child(
+                            div()
+                                .id("flt-clear-all")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(t.soft_bg(t.tag_emergency))
+                                .text_color(t.tag_emergency)
+                                .cursor_pointer()
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.todo_category_filter = None;
+                                    this.todo_tag_filter = None;
+                                    cx.notify();
+                                }))
+                                .child("Clear"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("flt-show-done")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(t.bg_elevated)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .hover(|s| s.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.todo_show_done = !this.todo_show_done;
+                                cx.notify();
+                            }))
+                            .child(if self.todo_show_done {
+                                "Hide Done"
+                            } else {
+                                "Show Done"
+                            }),
+                    ),
+            )
+    }
+
+    fn cat_filter_chip(
+        &self,
+        label: &str,
+        value: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let active = self.todo_category_filter == value;
+        let lbl = label.to_string();
+        div()
+            .id(SharedString::from(format!("flt-cat-{}", lbl)))
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .text_xs()
+            .when(active, |el| {
+                el.bg(t.accent_soft)
+                    .text_color(t.accent_primary)
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |el| {
+                el.bg(t.bg_elevated)
+                    .text_color(t.text_muted)
+                    .hover(|s| s.text_color(t.text_primary))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.todo_category_filter = value.clone();
+                cx.notify();
+            }))
+            .child(lbl)
+    }
+
+    fn render_todo_list_section(
+        &self,
+        indices: &[usize],
+        now: chrono::DateTime<Local>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_muted)
+                    .child(format!("TODO LIST ({})", indices.len())),
+            )
+            .when(indices.is_empty(), |el| {
+                el.child(
+                    div()
+                        .p(px(16.0))
+                        .rounded(px(8.0))
+                        .bg(t.bg_elevated)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .child("No matching todos. Add one above or clear filters."),
+                )
+            })
+            .children(indices.iter().map(|&idx| {
+                let item = &self.todos.items[idx];
+                let id_done = item.id.clone();
+                let id_col = item.id.clone();
+                let id_minus = item.id.clone();
+                let id_plus = item.id.clone();
+                let id_del = item.id.clone();
+                let rel_label = item.relative_start_label(now);
+                let start_fmt = item.start_time.format("%b %d %H:%M").to_string();
+
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(t.bg_elevated)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .hover(|s| s.border_color(t.border_strong))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("td-chk-{}", item.id)))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(if item.done { t.success } else { t.text_muted })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.todos.toggle_done(&id_done);
+                                        cx.notify();
+                                    }))
+                                    .child(if item.done { "☑" } else { "☐" }),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("td-bar-{}", item.id)))
+                                    .w(px(5.0))
+                                    .h(px(24.0))
+                                    .rounded(px(3.0))
+                                    .bg(item.color.rgb())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.todos.cycle_color(&id_col);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.5))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if item.done {
+                                                t.text_muted
+                                            } else {
+                                                t.text_primary
+                                            })
+                                            .when(item.done, |el| el.line_through())
+                                            .child(item.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.bg_sidebar)
+                                                    .text_xs()
+                                                    .text_color(t.text_secondary)
+                                                    .child(item.category.clone()),
+                                            )
+                                            .children(item.tags.iter().map(|tag| {
+                                                let c = t.tag_color(tag);
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(t.soft_bg(c))
+                                                    .text_color(c)
+                                                    .text_xs()
+                                                    .child(tag.clone())
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(format!("Start: {}", start_fmt)),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.soft_bg(item.color.rgb()))
+                                    .text_color(item.color.rgb())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(rel_label),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("td-m1d-{}", item.id)))
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_sidebar)
+                                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.todos.shift_start_days(&id_minus, -1);
+                                        cx.notify();
+                                    }))
+                                    .child("-1d"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("td-p1d-{}", item.id)))
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_sidebar)
+                                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.todos.shift_start_days(&id_plus, 1);
+                                        cx.notify();
+                                    }))
+                                    .child("+1d"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("td-del-{}", item.id)))
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(t.bg_hover).text_color(t.tag_emergency))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.todos.delete(&id_del);
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+            }))
+    }
+
+    fn render_timeline_section(
+        &self,
+        indices: &[usize],
+        now: chrono::DateTime<Local>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let (past_days, future_days) = self.todo_zoom.span_days();
+        let total_days = (past_days + future_days) as usize;
+        let start_day = now - Duration::days(past_days);
+
+        let tick_count = total_days.clamp(3, 7);
+        let mut ticks = Vec::with_capacity(tick_count + 1);
+        for i in 0..=tick_count {
+            let offset_hours = ((past_days + future_days) * 24 * i as i64) / tick_count as i64;
+            let dt = start_day + Duration::hours(offset_hours);
+            ticks.push(dt.format("%b %d").to_string());
+        }
+
+        let now_frac = past_days as f32 / (past_days + future_days) as f32;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(t.bg_elevated)
+            .border_1()
+            .border_color(t.border_subtle)
+            .child(
+                // Timeline Header + Zoom controls
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_muted)
+                                    .child("TIMELINE VIEW"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.accent_soft)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.accent_primary)
+                                    .child(format!("▼ NOW ({})", now.format("%b %d %H:%M"))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .children(
+                                [TimelineZoom::Day, TimelineZoom::Week, TimelineZoom::Month]
+                                    .into_iter()
+                                    .map(|z| {
+                                        let active = self.todo_zoom == z;
+                                        div()
+                                            .id(SharedString::from(format!("tz-{}", z.label())))
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .when(active, |el| {
+                                                el.bg(t.accent_soft)
+                                                    .text_color(t.accent_primary)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .when(!active, |el| {
+                                                el.bg(t.bg_sidebar)
+                                                    .text_color(t.text_muted)
+                                                    .hover(|s| s.text_color(t.text_primary))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.todo_zoom = z;
+                                                cx.notify();
+                                            }))
+                                            .child(z.label())
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                // Axis date labels row
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .pb(px(4.0))
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .w(px(220.0))
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child("Task (click bar to toggle)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .justify_between()
+                            .children(ticks.into_iter().map(|lbl| {
+                                div().text_xs().text_color(t.text_muted).child(lbl)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(60.0))
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child("Span"),
+                    ),
+            )
+            .children(indices.iter().map(|&idx| {
+                let item = &self.todos.items[idx];
+                let (bar, _) = compute_timeline_bar(item, now, self.todo_zoom);
+                let width_frac = (bar.end_frac - bar.start_frac).max(0.025);
+                let color = item.color.rgb();
+                let rel_label = item.relative_start_label(now);
+                let id_toggle = item.id.clone();
+
+                div()
+                    .id(SharedString::from(format!("tl-row-{}", item.id)))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(4.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .hover(|s| s.bg(t.bg_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.todos.toggle_done(&id_toggle);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .w(px(216.0))
+                            .overflow_hidden()
+                            .child(div().w(px(4.0)).h(px(14.0)).rounded(px(2.0)).bg(color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .when(item.done, |d| d.line_through())
+                                    .text_color(if item.done {
+                                        t.text_muted
+                                    } else {
+                                        t.text_primary
+                                    })
+                                    .child(item.title.clone()),
+                            ),
+                    )
+                    .child(
+                        // Horizontal timeline track with vertical grid ticks, NOW line, and task bar
+                        div()
+                            .relative()
+                            .flex_1()
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .bg(t.bg_sidebar)
+                            .children((1..tick_count).map(|ti| {
+                                let frac = ti as f32 / tick_count as f32;
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .bottom(px(0.0))
+                                    .left(relative(frac))
+                                    .w(px(1.0))
+                                    .bg(t.border_subtle)
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .bottom(px(0.0))
+                                    .left(relative(now_frac))
+                                    .w(px(2.0))
+                                    .bg(t.accent_primary),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.0))
+                                    .h(px(14.0))
+                                    .left(relative(bar.start_frac))
+                                    .w(relative(width_frac))
+                                    .rounded(px(4.0))
+                                    .when(item.done, |el| {
+                                        el.bg(t.soft_bg(t.success))
+                                            .border_1()
+                                            .border_color(t.success)
+                                    })
+                                    .when(!item.done && bar.is_future, |el| {
+                                        el.bg(t.soft_bg(color))
+                                            .border_1()
+                                            .border_color(color)
+                                    })
+                                    .when(!item.done && !bar.is_future, |el| el.bg(color)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(60.0))
+                            .text_xs()
+                            .text_color(if item.done { t.success } else { color })
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(if item.done {
+                                "Done".to_string()
+                            } else {
+                                rel_label
+                            }),
+                    )
+            }))
+    }
+}

@@ -1,0 +1,844 @@
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use regex::Regex;
+use serde_yaml::Value;
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct YamlField {
+    pub key: String,
+    pub value: YamlDisplayValue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum YamlDisplayValue {
+    Scalar(String),
+    List(Vec<String>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedFrontmatter {
+    pub raw: String,
+    pub fields: Vec<YamlField>,
+    pub tags: Vec<String>,
+    pub title: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MdInline {
+    Text(String),
+    Strong(String),
+    Emphasis(String),
+    Strikethrough(String),
+    Code(String),
+    Link { text: String, url: String },
+    WikiLink { target: String, alias: String },
+    Tag(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MdBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph(Vec<MdInline>),
+    ListItem {
+        depth: usize,
+        ordered: Option<u64>,
+        checked: Option<bool>,
+        line_hint: usize,
+        inlines: Vec<MdInline>,
+    },
+    CodeBlock {
+        language: String,
+        code: String,
+    },
+    BlockQuote(String),
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Image {
+        alt: String,
+        path: String,
+    },
+    ThematicBreak,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineSyntaxKind {
+    Normal,
+    Heading(u8),
+    CodeFence,
+    CodeBody,
+    FrontmatterFence,
+    FrontmatterKey,
+    BlockQuote,
+    ListItem,
+    CheckboxDone,
+    CheckboxOpen,
+    ImageEmbed,
+    Rule,
+}
+
+/// Fast single-pass O(N) line classifier for editor syntax highlighting.
+pub fn compute_line_syntax(lines: &[String], is_markdown: bool) -> Vec<LineSyntaxKind> {
+    let mut out = Vec::with_capacity(lines.len());
+    if !is_markdown {
+        out.resize(lines.len(), LineSyntaxKind::Normal);
+        return out;
+    }
+
+    let mut in_frontmatter = lines.first().is_some_and(|l| l.trim() == "---");
+    let mut in_code_block = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if idx == 0 && in_frontmatter {
+            out.push(LineSyntaxKind::FrontmatterFence);
+            continue;
+        }
+        if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." {
+                in_frontmatter = false;
+                out.push(LineSyntaxKind::FrontmatterFence);
+            } else {
+                out.push(LineSyntaxKind::FrontmatterKey);
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_block = !in_code_block;
+            out.push(LineSyntaxKind::CodeFence);
+            continue;
+        }
+        if in_code_block {
+            out.push(LineSyntaxKind::CodeBody);
+            continue;
+        }
+
+        if trimmed.starts_with('#') {
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if hashes > 0 && hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+                out.push(LineSyntaxKind::Heading(hashes as u8));
+                continue;
+            }
+        }
+        if trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") {
+            out.push(LineSyntaxKind::CheckboxDone);
+        } else if trimmed.starts_with("- [ ] ") {
+            out.push(LineSyntaxKind::CheckboxOpen);
+        } else if trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.starts_with("+ ")
+        {
+            out.push(LineSyntaxKind::ListItem);
+        } else if trimmed.starts_with('>') {
+            out.push(LineSyntaxKind::BlockQuote);
+        } else if trimmed.starts_with("![") || trimmed.starts_with("![[") {
+            out.push(LineSyntaxKind::ImageEmbed);
+        } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            out.push(LineSyntaxKind::Rule);
+        } else {
+            out.push(LineSyntaxKind::Normal);
+        }
+    }
+
+    out
+}
+
+/// Split YAML frontmatter (`---` ... `---`) from the markdown body.
+pub fn split_frontmatter(input: &str) -> (Option<ParsedFrontmatter>, &str) {
+    let normalized = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let Some(after_open) = normalized
+        .strip_prefix("---\r\n")
+        .or_else(|| normalized.strip_prefix("---\n"))
+    else {
+        return (None, normalized);
+    };
+
+    let mut offset = 0usize;
+    let mut found_end = None;
+    for line in after_open.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed == "---" || trimmed == "..." {
+            found_end = Some((offset, offset + line.len()));
+            break;
+        }
+        offset += line.len();
+    }
+
+    // Handle EOF closing delimiter without trailing newline
+    if found_end.is_none() {
+        let tail = &after_open[offset..];
+        if tail.trim() == "---" || tail.trim() == "..." {
+            found_end = Some((offset, after_open.len()));
+        }
+    }
+
+    let Some((raw_end, body_start)) = found_end else {
+        return (None, normalized);
+    };
+
+    let raw = after_open[..raw_end].to_string();
+    let body = &after_open[body_start..];
+    let parsed = parse_yaml_frontmatter(&raw);
+    (Some(parsed), body)
+}
+
+pub fn parse_yaml_frontmatter(raw: &str) -> ParsedFrontmatter {
+    let mut result = ParsedFrontmatter {
+        raw: raw.to_string(),
+        ..Default::default()
+    };
+
+    match serde_yaml::from_str::<Value>(raw) {
+        Ok(Value::Mapping(map)) => {
+            for (k, v) in map {
+                let key = yaml_value_to_string(&k);
+                let display = match &v {
+                    Value::Sequence(seq) => {
+                        let items: Vec<String> = seq
+                            .iter()
+                            .map(yaml_value_to_string)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag") {
+                            for item in &items {
+                                let clean = item.trim_start_matches('#').trim().to_string();
+                                if !clean.is_empty() {
+                                    result.tags.push(clean);
+                                }
+                            }
+                        }
+                        YamlDisplayValue::List(items)
+                    }
+                    _ => {
+                        let s = yaml_value_to_string(&v);
+                        if key.eq_ignore_ascii_case("title") && !s.is_empty() {
+                            result.title = Some(s.clone());
+                        }
+                        if key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag") {
+                            for piece in s.split(|c: char| c == ',' || c.is_whitespace()) {
+                                let clean = piece.trim_start_matches('#').trim();
+                                if !clean.is_empty() {
+                                    result.tags.push(clean.to_string());
+                                }
+                            }
+                        }
+                        YamlDisplayValue::Scalar(s)
+                    }
+                };
+                result.fields.push(YamlField {
+                    key,
+                    value: display,
+                });
+            }
+        }
+        Ok(Value::Null) => {}
+        Ok(other) => {
+            result.fields.push(YamlField {
+                key: "metadata".to_string(),
+                value: YamlDisplayValue::Scalar(yaml_value_to_string(&other)),
+            });
+        }
+        Err(err) => {
+            result.error = Some(err.to_string());
+        }
+    }
+
+    result
+}
+
+fn yaml_value_to_string(v: &Value) -> String {
+    match v {
+        Value::Null => "".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Sequence(seq) => seq
+            .iter()
+            .map(yaml_value_to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Mapping(map) => map
+            .iter()
+            .map(|(k, v)| format!("{}: {}", yaml_value_to_string(k), yaml_value_to_string(v)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Tagged(tagged) => yaml_value_to_string(&tagged.value),
+    }
+}
+
+/// Extract all tags from both YAML frontmatter and inline `#tag` occurrences in body.
+pub fn extract_all_tags(content: &str) -> Vec<String> {
+    let mut tags = BTreeSet::new();
+    let (fm, body) = split_frontmatter(content);
+    if let Some(fm) = fm {
+        for t in fm.tags {
+            if !t.is_empty() {
+                tags.insert(t);
+            }
+        }
+    }
+
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TAG_RE.get_or_init(|| {
+        Regex::new(r"(?:^|[\s(])#([A-Za-z][A-Za-z0-9_\-/]*)").unwrap()
+    });
+
+    let mut in_fenced_code = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fenced_code = !in_fenced_code;
+            continue;
+        }
+        if in_fenced_code {
+            continue;
+        }
+        for caps in re.captures_iter(line) {
+            if let Some(m) = caps.get(1) {
+                tags.insert(m.as_str().to_string());
+            }
+        }
+    }
+
+    tags.into_iter().collect()
+}
+
+/// Parse markdown body into renderable blocks (including Obsidian `![[image.png]]` embeds).
+pub fn parse_markdown_blocks(body: &str) -> Vec<MdBlock> {
+    // Expand Obsidian wikilink image embeds `![[path|alt]]` into standard markdown images
+    // on their own paragraph so pulldown-cmark parses them cleanly.
+    let expanded = preprocess_obsidian_embeds(body);
+
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_TABLES);
+
+    let parser = Parser::new_ext(&expanded, opts);
+    let mut blocks = Vec::new();
+
+    let mut heading_level: Option<u8> = None;
+    let mut heading_text = String::new();
+
+    let mut in_paragraph = false;
+    let mut current_inlines: Vec<MdInline> = Vec::new();
+    let mut plain_buf = String::new();
+
+    let flush_plain = |buf: &mut String, in_item: bool, item_inlines: &mut Vec<MdInline>, current_inlines: &mut Vec<MdInline>| {
+        if !buf.is_empty() {
+            let target = if in_item { item_inlines } else { current_inlines };
+            push_text_with_tags_and_wikilinks(target, buf);
+            buf.clear();
+        }
+    };
+
+    let mut in_code_block = false;
+    let mut code_lang = String::new();
+    let mut code_buf = String::new();
+
+    let mut in_blockquote = false;
+    let mut quote_buf = String::new();
+
+    let mut list_stack: Vec<Option<u64>> = Vec::new();
+    let mut in_item = false;
+    let mut item_checked: Option<bool> = None;
+    let mut item_inlines: Vec<MdInline> = Vec::new();
+    let mut task_counter = 0usize;
+
+    let mut in_strong = false;
+    let mut in_emphasis = false;
+    let mut in_strikethrough = false;
+    let mut link_url: Option<String> = None;
+    let mut link_text = String::new();
+
+    let mut in_image = false;
+    let mut image_url = String::new();
+    let mut image_alt = String::new();
+
+    let mut in_table = false;
+    let mut in_table_head = false;
+    let mut table_headers: Vec<String> = Vec::new();
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut current_row: Vec<String> = Vec::new();
+    let mut in_table_cell = false;
+    let mut cell_buf = String::new();
+
+    for event in parser {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                heading_level = Some(match level {
+                    HeadingLevel::H1 => 1,
+                    HeadingLevel::H2 => 2,
+                    HeadingLevel::H3 => 3,
+                    HeadingLevel::H4 => 4,
+                    HeadingLevel::H5 => 5,
+                    HeadingLevel::H6 => 6,
+                });
+                heading_text.clear();
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(level) = heading_level.take() {
+                    blocks.push(MdBlock::Heading {
+                        level,
+                        text: std::mem::take(&mut heading_text),
+                    });
+                }
+            }
+            Event::Start(Tag::Table(_)) => {
+                in_table = true;
+                table_headers.clear();
+                table_rows.clear();
+            }
+            Event::End(TagEnd::Table) => {
+                in_table = false;
+                blocks.push(MdBlock::Table {
+                    headers: std::mem::take(&mut table_headers),
+                    rows: std::mem::take(&mut table_rows),
+                });
+            }
+            Event::Start(Tag::TableHead) => {
+                in_table_head = true;
+                current_row.clear();
+            }
+            Event::End(TagEnd::TableHead) => {
+                in_table_head = false;
+                table_headers = std::mem::take(&mut current_row);
+            }
+            Event::Start(Tag::TableRow) => {
+                current_row.clear();
+            }
+            Event::End(TagEnd::TableRow) => {
+                if !in_table_head && !current_row.is_empty() {
+                    table_rows.push(std::mem::take(&mut current_row));
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                in_table_cell = true;
+                cell_buf.clear();
+            }
+            Event::End(TagEnd::TableCell) => {
+                in_table_cell = false;
+                current_row.push(cell_buf.trim().to_string());
+                cell_buf.clear();
+            }
+            Event::Start(Tag::Paragraph) => {
+                if !in_item && !in_blockquote && !in_table {
+                    in_paragraph = true;
+                    current_inlines.clear();
+                }
+            }
+            Event::End(TagEnd::Paragraph) => {
+                if in_paragraph {
+                    flush_plain(&mut plain_buf, false, &mut item_inlines, &mut current_inlines);
+                    in_paragraph = false;
+                    let inlines = std::mem::take(&mut current_inlines);
+                    if !inlines.is_empty() {
+                        blocks.push(MdBlock::Paragraph(inlines));
+                    }
+                } else if in_blockquote && !quote_buf.is_empty() {
+                    quote_buf.push('\n');
+                }
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                in_code_block = true;
+                code_buf.clear();
+                code_lang = match kind {
+                    CodeBlockKind::Fenced(lang) => lang.to_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+                blocks.push(MdBlock::CodeBlock {
+                    language: std::mem::take(&mut code_lang),
+                    code: std::mem::take(&mut code_buf),
+                });
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                in_blockquote = true;
+                quote_buf.clear();
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                in_blockquote = false;
+                let text = quote_buf.trim().to_string();
+                quote_buf.clear();
+                if !text.is_empty() {
+                    blocks.push(MdBlock::BlockQuote(text));
+                }
+            }
+            Event::Start(Tag::List(start)) => {
+                list_stack.push(start);
+            }
+            Event::End(TagEnd::List(_)) => {
+                list_stack.pop();
+            }
+            Event::Start(Tag::Item) => {
+                in_item = true;
+                item_checked = None;
+                item_inlines.clear();
+            }
+            Event::End(TagEnd::Item) => {
+                flush_plain(&mut plain_buf, true, &mut item_inlines, &mut current_inlines);
+                in_item = false;
+                let depth = list_stack.len().saturating_sub(1);
+                let ordered = list_stack.last_mut().and_then(|n| {
+                    let cur = *n;
+                    if let Some(v) = n {
+                        *v += 1;
+                    }
+                    cur
+                });
+                let hint = if item_checked.is_some() {
+                    let idx = task_counter;
+                    task_counter += 1;
+                    idx
+                } else {
+                    0
+                };
+                blocks.push(MdBlock::ListItem {
+                    depth,
+                    ordered,
+                    checked: item_checked.take(),
+                    line_hint: hint,
+                    inlines: std::mem::take(&mut item_inlines),
+                });
+            }
+            Event::TaskListMarker(checked) => {
+                item_checked = Some(checked);
+            }
+            Event::Start(Tag::Strong) => {
+                flush_plain(&mut plain_buf, in_item, &mut item_inlines, &mut current_inlines);
+                in_strong = true;
+            }
+            Event::End(TagEnd::Strong) => in_strong = false,
+            Event::Start(Tag::Emphasis) => {
+                flush_plain(&mut plain_buf, in_item, &mut item_inlines, &mut current_inlines);
+                in_emphasis = true;
+            }
+            Event::End(TagEnd::Emphasis) => in_emphasis = false,
+            Event::Start(Tag::Strikethrough) => {
+                flush_plain(&mut plain_buf, in_item, &mut item_inlines, &mut current_inlines);
+                in_strikethrough = true;
+            }
+            Event::End(TagEnd::Strikethrough) => in_strikethrough = false,
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                flush_plain(&mut plain_buf, in_item, &mut item_inlines, &mut current_inlines);
+                link_url = Some(dest_url.to_string());
+                link_text.clear();
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some(url) = link_url.take() {
+                    let inline = MdInline::Link {
+                        text: if link_text.is_empty() {
+                            url.clone()
+                        } else {
+                            std::mem::take(&mut link_text)
+                        },
+                        url,
+                    };
+                    if in_table_cell {
+                        if let MdInline::Link { text, .. } = inline {
+                            cell_buf.push_str(&text);
+                        }
+                    } else if in_item {
+                        item_inlines.push(inline);
+                    } else if in_paragraph {
+                        current_inlines.push(inline);
+                    }
+                }
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                flush_plain(&mut plain_buf, in_item, &mut item_inlines, &mut current_inlines);
+                in_image = true;
+                image_url = dest_url.to_string();
+                image_alt.clear();
+            }
+            Event::End(TagEnd::Image) => {
+                in_image = false;
+                let url = std::mem::take(&mut image_url);
+                let alt = std::mem::take(&mut image_alt);
+                if in_paragraph && !current_inlines.is_empty() {
+                    let flushed = std::mem::take(&mut current_inlines);
+                    blocks.push(MdBlock::Paragraph(flushed));
+                }
+                blocks.push(MdBlock::Image { alt, path: url });
+            }
+            Event::Rule => {
+                blocks.push(MdBlock::ThematicBreak);
+            }
+            Event::Code(code) => {
+                let s = code.to_string();
+                if in_table_cell {
+                    cell_buf.push_str(&s);
+                } else if heading_level.is_some() {
+                    heading_text.push_str(&s);
+                } else if in_blockquote {
+                    quote_buf.push('`');
+                    quote_buf.push_str(&s);
+                    quote_buf.push('`');
+                } else {
+                    flush_plain(&mut plain_buf, in_item, &mut item_inlines, &mut current_inlines);
+                    if in_item {
+                        item_inlines.push(MdInline::Code(s));
+                    } else {
+                        current_inlines.push(MdInline::Code(s));
+                    }
+                }
+            }
+            Event::Text(text) => {
+                let s = text.as_ref();
+                if in_image {
+                    image_alt.push_str(s);
+                } else if in_code_block {
+                    code_buf.push_str(s);
+                } else if in_table_cell {
+                    cell_buf.push_str(s);
+                } else if heading_level.is_some() {
+                    heading_text.push_str(s);
+                } else if in_blockquote {
+                    quote_buf.push_str(s);
+                } else if link_url.is_some() {
+                    link_text.push_str(s);
+                } else if in_strikethrough {
+                    let target = if in_item {
+                        &mut item_inlines
+                    } else {
+                        &mut current_inlines
+                    };
+                    target.push(MdInline::Strikethrough(s.to_string()));
+                } else if in_strong {
+                    let target = if in_item {
+                        &mut item_inlines
+                    } else {
+                        &mut current_inlines
+                    };
+                    target.push(MdInline::Strong(s.to_string()));
+                } else if in_emphasis {
+                    let target = if in_item {
+                        &mut item_inlines
+                    } else {
+                        &mut current_inlines
+                    };
+                    target.push(MdInline::Emphasis(s.to_string()));
+                } else {
+                    plain_buf.push_str(s);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if in_table_cell {
+                    cell_buf.push(' ');
+                } else if in_blockquote {
+                    quote_buf.push('\n');
+                } else if in_item || in_paragraph {
+                    plain_buf.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    blocks
+}
+
+fn push_text_with_tags_and_wikilinks(target: &mut Vec<MdInline>, s: &str) {
+    // Fast-path: no `#` and no `[[` means plain text with zero regex work!
+    if !s.contains('#') && !s.contains("[[") {
+        target.push(MdInline::Text(s.to_string()));
+        return;
+    }
+
+    if s.contains("[[") {
+        static WIKI_RE: OnceLock<Regex> = OnceLock::new();
+        let re = WIKI_RE.get_or_init(|| Regex::new(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]").unwrap());
+        let mut last = 0usize;
+        for caps in re.captures_iter(s) {
+            let full = caps.get(0).unwrap();
+            if full.start() > last {
+                push_text_with_tags(target, &s[last..full.start()]);
+            }
+            let tgt = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let alias = caps.get(2).map(|m| m.as_str().trim()).unwrap_or(tgt);
+            target.push(MdInline::WikiLink {
+                target: tgt.to_string(),
+                alias: alias.to_string(),
+            });
+            last = full.end();
+        }
+        if last < s.len() {
+            push_text_with_tags(target, &s[last..]);
+        }
+        return;
+    }
+
+    push_text_with_tags(target, s);
+}
+
+fn push_text_with_tags(target: &mut Vec<MdInline>, s: &str) {
+    if !s.contains('#') {
+        target.push(MdInline::Text(s.to_string()));
+        return;
+    }
+    static INLINE_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = INLINE_TAG_RE.get_or_init(|| {
+        Regex::new(r"(^|[\s(])(#[A-Za-z][A-Za-z0-9_\-/]*)").unwrap()
+    });
+
+    let mut last = 0usize;
+    for caps in re.captures_iter(s) {
+        let full = caps.get(0).unwrap();
+        let prefix = caps.get(1).unwrap();
+        let tag = caps.get(2).unwrap();
+        let before_end = full.start() + prefix.as_str().len();
+        if before_end > last {
+            target.push(MdInline::Text(s[last..before_end].to_string()));
+        }
+        target.push(MdInline::Tag(tag.as_str().to_string()));
+        last = tag.end();
+    }
+    if last < s.len() {
+        target.push(MdInline::Text(s[last..].to_string()));
+    }
+}
+
+fn preprocess_obsidian_embeds(body: &str) -> Cow<'_, str> {
+    if !body.contains("![[") {
+        return Cow::Borrowed(body);
+    }
+    static EMBED_RE: OnceLock<Regex> = OnceLock::new();
+    let re = EMBED_RE.get_or_init(|| Regex::new(r"!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]").unwrap());
+    re.replace_all(body, |caps: &regex::Captures| {
+        let path = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let alt = caps.get(2).map(|m| m.as_str().trim()).unwrap_or(path);
+        format!("![{}]({})", alt, path)
+    })
+}
+
+/// Toggle the N-th markdown checkbox (`- [ ]` / `- [x]`) in raw document text.
+pub fn toggle_checkbox_at(content: &str, checkbox_index: usize) -> Option<String> {
+    let mut count = 0usize;
+    let mut out = String::with_capacity(content.len());
+    let mut toggled = false;
+    let mut in_frontmatter = false;
+
+    for (line_idx, line) in content.split_inclusive('\n').enumerate() {
+        let trimmed = line.trim_start();
+        if line_idx == 0 && (trimmed.starts_with("---\n") || trimmed.starts_with("---\r\n")) {
+            in_frontmatter = true;
+            out.push_str(line);
+            continue;
+        }
+        if in_frontmatter {
+            if trimmed == "---\n" || trimmed == "---\r\n" || trimmed == "---" {
+                in_frontmatter = false;
+            }
+            out.push_str(line);
+            continue;
+        }
+
+        if !toggled {
+            if let Some(pos) = line.find("- [ ] ") {
+                if count == checkbox_index {
+                    out.push_str(&line[..pos]);
+                    out.push_str("- [x] ");
+                    out.push_str(&line[pos + 6..]);
+                    toggled = true;
+                    continue;
+                }
+                count += 1;
+            } else if let Some(pos) = line.find("- [x] ")
+                .or_else(|| line.find("- [X] "))
+            {
+                if count == checkbox_index {
+                    out.push_str(&line[..pos]);
+                    out.push_str("- [ ] ");
+                    out.push_str(&line[pos + 6..]);
+                    toggled = true;
+                    continue;
+                }
+                count += 1;
+            }
+        }
+        out.push_str(line);
+    }
+
+    if toggled { Some(out) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_yaml_frontmatter_and_tags() {
+        let doc = "---\ntitle: MiD Architecture\nstatus: in-progress\ntags:\n  - gpui\n  - rust/native\n---\n# Hello\nBody with #design and #todo/urgent.\n```rust\n// #not-a-tag\n```\n";
+        let (fm, body) = split_frontmatter(doc);
+        let fm = fm.expect("frontmatter should exist");
+        assert_eq!(fm.title.as_deref(), Some("MiD Architecture"));
+        assert_eq!(fm.tags, vec!["gpui", "rust/native"]);
+        assert!(body.starts_with("# Hello"));
+
+        let all_tags = extract_all_tags(doc);
+        assert!(all_tags.contains(&"gpui".to_string()));
+        assert!(all_tags.contains(&"rust/native".to_string()));
+        assert!(all_tags.contains(&"design".to_string()));
+        assert!(all_tags.contains(&"todo/urgent".to_string()));
+        assert!(!all_tags.contains(&"not-a-tag".to_string()));
+    }
+
+    #[test]
+    fn parses_obsidian_image_embeds_and_tasks() {
+        let md = "# Title\n\n![[assets/shot.png|Architecture]]\n\n- [ ] Build editor\n- [x] Setup GPUI\n";
+        let blocks = parse_markdown_blocks(md);
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Image { path, alt } if path == "assets/shot.png" && alt == "Architecture")));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::ListItem { checked: Some(false), .. })));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::ListItem { checked: Some(true), .. })));
+    }
+
+    #[test]
+    fn toggles_markdown_checkbox() {
+        let md = "- [ ] First\n- [x] Second\n";
+        let next = toggle_checkbox_at(md, 0).unwrap();
+        assert_eq!(next, "- [x] First\n- [x] Second\n");
+    }
+
+    #[test]
+    fn parses_tables_strikethrough_wikilinks_and_syntax_lines() {
+        let md = "---\ntitle: Spec\n---\n# Heading\n\nSee [[Architecture|Arch]] and ~~old~~ #rust.\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nlet x = 1;\n```\n";
+        let (fm, body) = split_frontmatter(md);
+        assert!(fm.is_some());
+        let blocks = parse_markdown_blocks(body);
+
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Table { headers, rows }
+            if headers == &vec!["Col A".to_string(), "Col B".to_string()]
+                && rows == &vec![vec!["1".to_string(), "2".to_string()]]
+        )));
+
+        assert!(blocks.iter().any(|b| match b {
+            MdBlock::Paragraph(inlines) => {
+                inlines.iter().any(|i| matches!(i, MdInline::WikiLink { target, alias } if target == "Architecture" && alias == "Arch"))
+                    && inlines.iter().any(|i| matches!(i, MdInline::Strikethrough(s) if s == "old"))
+                    && inlines.iter().any(|i| matches!(i, MdInline::Tag(t) if t == "#rust"))
+            }
+            _ => false,
+        }));
+
+        let lines: Vec<String> = md.lines().map(|l| l.to_string()).collect();
+        let syntax = compute_line_syntax(&lines, true);
+        assert_eq!(syntax[0], LineSyntaxKind::FrontmatterFence);
+        assert_eq!(syntax[1], LineSyntaxKind::FrontmatterKey);
+        assert_eq!(syntax[2], LineSyntaxKind::FrontmatterFence);
+        assert_eq!(syntax[3], LineSyntaxKind::Heading(1));
+        assert_eq!(syntax[11], LineSyntaxKind::CodeFence);
+        assert_eq!(syntax[12], LineSyntaxKind::CodeBody);
+    }
+}
