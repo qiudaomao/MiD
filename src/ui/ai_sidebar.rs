@@ -5,7 +5,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 impl MiDWorkspace {
-    /// Right-side collapsible AI Assistant sidebar (native high-speed vault tools, zero vectorization).
+    /// Right-side collapsible AI Assistant sidebar with `.mid/chats/*.jsonl` session persistence.
     pub fn render_ai_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let input_focused = self.input_focus == InputFocus::AiChat;
@@ -15,6 +15,7 @@ impl MiDWorkspace {
         } else {
             self.config.ai.model.clone()
         };
+        let local_dev = self.config.effective_device_name();
 
         div()
             .flex()
@@ -69,25 +70,55 @@ impl MiDWorkspace {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .when(!self.ai_messages.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .id("ai-clear-btn")
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .hover(|s| s.bg(t.bg_hover))
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_muted)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ai_messages.clear();
-                                            cx.notify();
-                                        }))
-                                        .child(self.tr("ai.clear")),
-                                )
-                            })
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .id("ai-new-chat-btn")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .px(px(6.0))
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_new_ai_session();
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Plus, px(11.0), t.text_secondary))
+                                    .child(self.tr("ai.new_chat")),
+                            )
+                            .child(
+                                div()
+                                    .id("ai-history-toggle")
+                                    .px(px(6.0))
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .when(self.ai_history_open, |el| {
+                                        el.bg(t.accent_soft).text_color(t.accent_primary)
+                                    })
+                                    .when(!self.ai_history_open, |el| {
+                                        el.hover(|s| s.bg(t.bg_hover))
+                                            .text_color(t.text_muted)
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_history_open = !this.ai_history_open;
+                                        if this.ai_history_open {
+                                            this.refresh_ai_sessions();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(format!(
+                                        "{} ({})",
+                                        self.tr("ai.history"),
+                                        self.ai_sessions.len()
+                                    )),
+                            )
                             .child(
                                 div()
                                     .id("ai-settings-shortcut")
@@ -124,6 +155,101 @@ impl MiDWorkspace {
                             ),
                     ),
             )
+            // Collapsible `.mid/chats/*.jsonl` session switcher
+            .when(self.ai_history_open, |el| {
+                el.child(
+                    div()
+                        .id("ai-history-list")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(180.0))
+                        .overflow_y_scroll()
+                        .p(px(8.0))
+                        .gap(px(3.0))
+                        .bg(t.bg_sidebar)
+                        .border_b_1()
+                        .border_color(t.border_subtle)
+                        .when(self.ai_sessions.is_empty(), |inner| {
+                            inner.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(self.tr("ai.no_sessions")),
+                            )
+                        })
+                        .children(self.ai_sessions.iter().enumerate().map(|(si, sess)| {
+                            let active = sess.id == self.ai_session_id;
+                            let sid_open = sess.id.clone();
+                            let sid_del = sess.id.clone();
+                            div()
+                                .id(SharedString::from(format!("ai-sess-{}", si)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .when(active, |d| {
+                                    d.bg(t.accent_soft)
+                                        .text_color(t.accent_primary)
+                                        .font_weight(FontWeight::MEDIUM)
+                                })
+                                .when(!active, |d| {
+                                    d.hover(|s| s.bg(t.bg_hover))
+                                        .text_color(t.text_secondary)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_ai_session(&sid_open);
+                                    this.ai_history_open = false;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .child(sess.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(t.text_muted)
+                                                .child(format!("{}", sess.message_count)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "ai-sess-del-{}",
+                                                    si
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(16.0))
+                                                .h(px(16.0))
+                                                .rounded(px(4.0))
+                                                .hover(|s| s.bg(t.bg_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.remove_ai_session(&sid_del);
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(Icon::Close, px(9.5), t.text_muted)),
+                                        ),
+                                )
+                        })),
+                )
+            })
             // Messages transcript
             .child(
                 div()
@@ -177,6 +303,8 @@ impl MiDWorkspace {
                     })
                     .children(self.ai_messages.iter().enumerate().map(|(mi, msg)| {
                         let is_user = msg.role == AiRole::User;
+                        let show_dev =
+                            !msg.device.is_empty() && msg.device != local_dev;
                         div()
                             .id(SharedString::from(format!("ai-msg-{}", mi)))
                             .flex()
@@ -184,6 +312,14 @@ impl MiDWorkspace {
                             .gap(px(4.0))
                             .w_full()
                             .when(is_user, |el| el.items_end())
+                            .when(show_dev, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(t.text_muted)
+                                        .child(msg.device.clone()),
+                                )
+                            })
                             .when(!is_user && !msg.tool_trace.is_empty(), |el| {
                                 el.child(
                                     div()

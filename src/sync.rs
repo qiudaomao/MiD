@@ -1,4 +1,5 @@
-use crate::config::{SyncConfig, SyncMode};
+use crate::config::{SyncConfig, SyncMode, ensure_mid_dir, sanitize_device_slug};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -212,12 +213,21 @@ fn diff_hunks<'a>(base: &[&'a str], target: &[&'a str]) -> Vec<DiffHunk<'a>> {
     hunks
 }
 
-/// Run synchronization according to `cfg.mode` (WebDAV or Git).
-pub fn run_sync(vault_root: &Path, cfg: &SyncConfig) -> Result<SyncReport, String> {
+/// Run synchronization according to `cfg.mode` (WebDAV or Git), tagging commits & heartbeats with `device_name`.
+pub fn run_sync(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+) -> Result<SyncReport, String> {
+    let dev = if device_name.trim().is_empty() {
+        "MiD-Device"
+    } else {
+        device_name.trim()
+    };
     match cfg.mode {
         SyncMode::Off => Err("Sync is disabled in Settings".to_string()),
-        SyncMode::WebDav => run_webdav_sync(vault_root, cfg),
-        SyncMode::Git => run_git_sync(vault_root, cfg),
+        SyncMode::WebDav => run_webdav_sync(vault_root, cfg, dev),
+        SyncMode::Git => run_git_sync(vault_root, cfg, dev),
     }
 }
 
@@ -225,9 +235,15 @@ pub fn run_sync(vault_root: &Path, cfg: &SyncConfig) -> Result<SyncReport, Strin
 pub fn resolve_conflict(
     vault_root: &Path,
     cfg: &SyncConfig,
+    device_name: &str,
     conflict: &SyncConflict,
     choice: ConflictChoice,
 ) -> Result<String, String> {
+    let dev = if device_name.trim().is_empty() {
+        "MiD-Device"
+    } else {
+        device_name.trim()
+    };
     let resolved_text = match choice {
         ConflictChoice::KeepLocal => conflict.local_text.clone(),
         ConflictChoice::UseRemote => conflict.remote_text.clone(),
@@ -248,7 +264,7 @@ pub fn resolve_conflict(
         ConflictSource::WebDav => {
             if !cfg.webdav_url.trim().is_empty() {
                 let etag = webdav_put(cfg, &conflict.rel_path, &resolved_text)?;
-                let mut state = load_webdav_state(vault_root);
+                let mut state = load_webdav_state(vault_root, dev);
                 state.files.insert(
                     conflict.rel_path.clone(),
                     WebDavFileState {
@@ -257,7 +273,7 @@ pub fn resolve_conflict(
                         base_text: resolved_text.clone(),
                     },
                 );
-                save_webdav_state(vault_root, &state);
+                save_webdav_state(vault_root, dev, &state);
             }
         }
         ConflictSource::Git => {
@@ -266,7 +282,8 @@ pub fn resolve_conflict(
             let remaining = run_git(vault_root, &["diff", "--name-only", "--diff-filter=U"])
                 .unwrap_or_default();
             if remaining.trim().is_empty() {
-                let _ = run_git(vault_root, &["commit", "-m", "MiD: resolve sync conflict"]);
+                let msg = format!("MiD: resolve conflict ({})", dev);
+                let _ = run_git(vault_root, &["commit", "-m", &msg]);
                 let _ = git_push_if_remote(vault_root, cfg);
             }
         }
@@ -279,30 +296,56 @@ pub fn resolve_conflict(
 // WebDAV Sync Implementation (zero extra deps, uses system `curl`)
 // =============================================================================
 
-fn webdav_state_path(vault_root: &Path) -> PathBuf {
-    vault_root.join(".mid-sync-state.json")
+fn webdav_state_path(vault_root: &Path, device_name: &str) -> PathBuf {
+    let slug = sanitize_device_slug(device_name);
+    ensure_mid_dir(vault_root).join(format!("sync-state.{}.json", slug))
 }
 
-fn load_webdav_state(vault_root: &Path) -> WebDavSyncState {
-    fs::read_to_string(webdav_state_path(vault_root))
+fn load_webdav_state(vault_root: &Path, device_name: &str) -> WebDavSyncState {
+    let per_device = webdav_state_path(vault_root, device_name);
+    let legacy = vault_root.join(".mid-sync-state.json");
+    let path = if per_device.exists() {
+        per_device
+    } else {
+        legacy
+    };
+    fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-fn save_webdav_state(vault_root: &Path, state: &WebDavSyncState) {
+fn save_webdav_state(vault_root: &Path, device_name: &str, state: &WebDavSyncState) {
+    let path = webdav_state_path(vault_root, device_name);
     if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = fs::write(webdav_state_path(vault_root), json);
+        let _ = fs::write(path, json);
     }
 }
 
-fn is_syncable_note(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
+/// Shareable files synchronized across devices:
+/// - Notes: `.md`, `.markdown`, `.txt`
+/// - Vault MiD metadata: `.mid/config.json`, `.mid/pins.json`, `.mid/bookmarks.json`, `.mid/chats/*.jsonl`
+/// Strictly EXCLUDES local secrets (`*.local.json`) and per-device sync state (`.mid/sync-state*.json`)!
+pub fn is_syncable_note(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if lower.starts_with(".mid/sync-state")
+        || lower.ends_with(".local.json")
+        || lower == ".mid/.gitignore"
+        || lower.starts_with(".mid/devices/")
+    {
+        return false;
+    }
+    if lower == ".mid/config.json"
+        || lower == ".mid/pins.json"
+        || lower == ".mid/bookmarks.json"
+        || (lower.starts_with(".mid/chats/") && lower.ends_with(".jsonl"))
+    {
+        return true;
+    }
     lower.ends_with(".md")
         || lower.ends_with(".markdown")
         || lower.ends_with(".txt")
-        || lower == ".mid-pins.json"
-        || lower == ".mid-bookmarks.json"
 }
 
 fn collect_local_sync_files(vault_root: &Path) -> BTreeMap<String, String> {
@@ -312,8 +355,11 @@ fn collect_local_sync_files(vault_root: &Path) -> BTreeMap<String, String> {
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
+            if e.depth() == 1 && name == ".mid" {
+                return true;
+            }
             if e.depth() > 0 && name.starts_with('.') {
-                return name == ".mid-pins.json" || name == ".mid-bookmarks.json";
+                return false;
             }
             !matches!(
                 name.as_ref(),
@@ -605,10 +651,14 @@ fn webdav_put(cfg: &SyncConfig, rel_path: &str, content: &str) -> Result<String,
     Ok(etag)
 }
 
-fn run_webdav_sync(vault_root: &Path, cfg: &SyncConfig) -> Result<SyncReport, String> {
+fn run_webdav_sync(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+) -> Result<SyncReport, String> {
     let remote_files = webdav_propfind(cfg)?;
     let local_files = collect_local_sync_files(vault_root);
-    let mut state = load_webdav_state(vault_root);
+    let mut state = load_webdav_state(vault_root, device_name);
     let mut created_dirs = BTreeSet::new();
     let mut report = SyncReport::default();
 
@@ -753,9 +803,21 @@ fn run_webdav_sync(vault_root: &Path, cfg: &SyncConfig) -> Result<SyncReport, St
         }
     }
 
-    save_webdav_state(vault_root, &state);
+    save_webdav_state(vault_root, device_name, &state);
+    // Upload lightweight device heartbeat `.mid/devices/<slug>.json` so other machines can see who last synced
+    let slug = sanitize_device_slug(device_name);
+    let device_rel = format!(".mid/devices/{}.json", slug);
+    let heartbeat = serde_json::json!({
+        "device_name": device_name,
+        "last_sync": Local::now().to_rfc3339(),
+    })
+    .to_string();
+    webdav_ensure_parents(cfg, &device_rel, &mut created_dirs);
+    let _ = webdav_put(cfg, &device_rel, &heartbeat);
+
     report.summary = format!(
-        "WebDAV: ↑{} ↓{} ⚡{} ⚠{}",
+        "[{}] WebDAV: ↑{} ↓{} ⚡{} ⚠{}",
+        device_name,
         report.uploaded,
         report.downloaded,
         report.auto_merged,
@@ -796,8 +858,13 @@ fn git_push_if_remote(vault_root: &Path, cfg: &SyncConfig) -> Result<(), String>
     Ok(())
 }
 
-fn run_git_sync(vault_root: &Path, cfg: &SyncConfig) -> Result<SyncReport, String> {
+fn run_git_sync(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+) -> Result<SyncReport, String> {
     let mut report = SyncReport::default();
+    let _ = ensure_mid_dir(vault_root);
 
     // Ensure git repo exists
     if !vault_root.join(".git").exists() {
@@ -818,11 +885,12 @@ fn run_git_sync(vault_root: &Path, cfg: &SyncConfig) -> Result<SyncReport, Strin
         }
     }
 
-    // 1. Stage & commit local changes if any
+    // 1. Stage & commit local changes if any (tagged with this machine's device name!)
     let status = run_git(vault_root, &["status", "--porcelain"]).unwrap_or_default();
     if !status.trim().is_empty() {
         let _ = run_git(vault_root, &["add", "-A"]);
-        let _ = run_git(vault_root, &["commit", "-m", "MiD auto-sync"]);
+        let commit_msg = format!("MiD sync ({})", device_name);
+        let _ = run_git(vault_root, &["commit", "-m", &commit_msg]);
         report.uploaded += status.lines().count();
     }
 
@@ -862,7 +930,8 @@ fn run_git_sync(vault_root: &Path, cfg: &SyncConfig) -> Result<SyncReport, Strin
                 }
             }
             if report.conflicts.is_empty() {
-                let _ = run_git(vault_root, &["commit", "-m", "MiD auto-merge"]);
+                let merge_msg = format!("MiD auto-merge ({})", device_name);
+                let _ = run_git(vault_root, &["commit", "-m", &merge_msg]);
                 let _ = git_push_if_remote(vault_root, cfg);
             }
         } else {
@@ -878,7 +947,8 @@ fn run_git_sync(vault_root: &Path, cfg: &SyncConfig) -> Result<SyncReport, Strin
     }
 
     report.summary = format!(
-        "Git: ↑{} ↓{} ⚡{} ⚠{}",
+        "[{}] Git: ↑{} ↓{} ⚡{} ⚠{}",
+        device_name,
         report.uploaded,
         report.downloaded,
         report.auto_merged,
@@ -926,5 +996,16 @@ mod tests {
             files.get("Notes/Hello World.md").map(|s| s.as_str()),
             Some("abc123")
         );
+    }
+
+    #[test]
+    fn sync_includes_mid_config_and_jsonl_chats_but_excludes_local_state() {
+        assert!(is_syncable_note(".mid/config.json"));
+        assert!(is_syncable_note(".mid/pins.json"));
+        assert!(is_syncable_note(".mid/chats/20261223-014500-ab12.jsonl"));
+        assert!(is_syncable_note("Notes/plan.md"));
+        assert!(!is_syncable_note(".mid/sync-state.mbp.json"));
+        assert!(!is_syncable_note(".mid/secrets.local.json"));
+        assert!(!is_syncable_note(".mid/.gitignore"));
     }
 }

@@ -6,7 +6,10 @@ pub mod sidebar;
 pub mod todo_view;
 
 use crate::actions;
-use crate::ai::{ActiveNoteSnapshot, AiChatMessage, AiRole, run_agent_turn};
+use crate::ai::{
+    ActiveNoteSnapshot, AiChatMessage, AiRole, AiSessionSummary, append_chat_message,
+    delete_chat_session, list_chat_sessions, load_chat_session, new_session_id, run_agent_turn,
+};
 use crate::config::{AppConfig, SyncMode};
 use crate::i18n::{Language, LanguagePref};
 use crate::icons::{Icon, icon};
@@ -198,6 +201,7 @@ pub enum InputFocus {
     TableCell,
     AiChat,
     SettingsHidden,
+    SettingsDeviceName,
     SettingsWebDavUrl,
     SettingsWebDavUser,
     SettingsWebDavPass,
@@ -621,8 +625,11 @@ pub struct MiDWorkspace {
     pub sync_in_progress: bool,
     pub pending_conflicts: Vec<SyncConflict>,
 
-    // Right-side AI Chat Sidebar (native OpenAI-compatible tool-calling, zero vectorization)
+    // Right-side AI Chat Sidebar (persisted as JSONL in `<vault>/.mid/chats/*.jsonl`)
     pub ai_sidebar_open: bool,
+    pub ai_session_id: String,
+    pub ai_sessions: Vec<AiSessionSummary>,
+    pub ai_history_open: bool,
     pub ai_messages: Vec<AiChatMessage>,
     pub ai_input: TextInputState,
     pub ai_loading: bool,
@@ -637,6 +644,7 @@ pub struct MiDWorkspace {
     // Settings Popup Modal (bottom-right gear / Cmd+,) + live-editable inputs
     pub settings_open: bool,
     pub settings_hidden_input: TextInputState,
+    pub settings_device_name: TextInputState,
     pub settings_webdav_url: TextInputState,
     pub settings_webdav_user: TextInputState,
     pub settings_webdav_pass: TextInputState,
@@ -717,10 +725,12 @@ impl MiDWorkspace {
             .unwrap_or_else(Vault::default_starter_vault);
 
         config.set_last_vault(vault_path.clone());
+        config.load_vault_settings(&vault_path);
         let assets_folder = config.assets_folder_for(&vault_path);
 
         let initial_theme_pref = config.theme_pref;
         let initial_hidden = config.hidden_patterns.join(", ");
+        let initial_device_name = config.effective_device_name();
         let initial_dav_url = config.sync.webdav_url.clone();
         let initial_dav_user = config.sync.webdav_user.clone();
         let initial_dav_pass = config.sync.webdav_password.clone();
@@ -728,6 +738,14 @@ impl MiDWorkspace {
         let initial_ai_url = config.ai.base_url.clone();
         let initial_ai_key = config.ai.api_key.clone();
         let initial_ai_model = config.ai.model.clone();
+        let initial_sessions = list_chat_sessions(&vault_path);
+        let (initial_session_id, initial_messages) = if let Some(latest) = initial_sessions.first()
+        {
+            let msgs = load_chat_session(&vault_path, &latest.id);
+            (latest.id.clone(), msgs)
+        } else {
+            (new_session_id(), Vec::new())
+        };
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
@@ -778,7 +796,10 @@ impl MiDWorkspace {
             sync_in_progress: false,
             pending_conflicts: Vec::new(),
             ai_sidebar_open: false,
-            ai_messages: Vec::new(),
+            ai_session_id: initial_session_id,
+            ai_sessions: initial_sessions,
+            ai_history_open: false,
+            ai_messages: initial_messages,
             ai_input: TextInputState::default(),
             ai_loading: false,
             palette_open: false,
@@ -788,6 +809,7 @@ impl MiDWorkspace {
             palette_scroll_handle: ScrollHandle::new(),
             settings_open: false,
             settings_hidden_input: TextInputState::new(initial_hidden),
+            settings_device_name: TextInputState::new(initial_device_name),
             settings_webdav_url: TextInputState::new(initial_dav_url),
             settings_webdav_user: TextInputState::new(initial_dav_user),
             settings_webdav_pass: TextInputState::new(initial_dav_pass),
@@ -1493,11 +1515,12 @@ impl MiDWorkspace {
         self.set_toast(self.tr("editor.syncing"));
         let vault_root = self.vault.root.clone();
         let sync_cfg = self.config.sync.clone();
+        let device_name = self.config.effective_device_name();
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { run_sync(&vault_root, &sync_cfg) })
+                .spawn(async move { run_sync(&vault_root, &sync_cfg, &device_name) })
                 .await;
 
             let _ = this.update(cx, |ws, cx| {
@@ -1537,7 +1560,8 @@ impl MiDWorkspace {
         let rel = conflict.rel_path.clone();
         let vault_root = self.vault.root.clone();
         let cfg = self.config.sync.clone();
-        match resolve_conflict(&vault_root, &cfg, &conflict, choice) {
+        let device_name = self.config.effective_device_name();
+        match resolve_conflict(&vault_root, &cfg, &device_name, &conflict, choice) {
             Ok(_) => {
                 self.reload_external_changes(&[rel.clone()]);
                 self.notify_toast(format!("Resolved conflict: {}", rel), cx);
@@ -1549,10 +1573,21 @@ impl MiDWorkspace {
         }
     }
 
-    /// Hot-reload vault entries and any open tabs whose files were modified by Sync or AI tools.
+    /// Hot-reload vault entries, `.mid/config.json`, `.mid/chats/*.jsonl`, and any open tabs
+    /// modified by Sync or AI tools.
     pub fn reload_external_changes(&mut self, changed_files: &[String]) {
         let mut need_sidebar_rebuild = false;
+        let mut reload_mid_cfg = false;
+        let mut reload_chats = false;
         for rel in changed_files {
+            if rel == ".mid/config.json" {
+                reload_mid_cfg = true;
+                continue;
+            }
+            if rel.starts_with(".mid/chats/") && rel.ends_with(".jsonl") {
+                reload_chats = true;
+                continue;
+            }
             let abs = self.vault.root.join(rel);
             if !abs.exists() {
                 continue;
@@ -1577,6 +1612,19 @@ impl MiDWorkspace {
                         tab.ensure_preview_cache(vault_ref);
                     }
                 }
+            }
+        }
+        if reload_mid_cfg {
+            let root = self.vault.root.clone();
+            self.config.load_vault_settings(&root);
+            self.sync_settings_inputs_from_config();
+            need_sidebar_rebuild = true;
+        }
+        if reload_chats {
+            self.refresh_ai_sessions();
+            let current_loaded = load_chat_session(&self.vault.root, &self.ai_session_id);
+            if !current_loaded.is_empty() {
+                self.ai_messages = current_loaded;
             }
         }
         if need_sidebar_rebuild {
@@ -1986,11 +2034,41 @@ impl MiDWorkspace {
         self.sync_active_tab_after_edit(cx);
     }
 
-    // --- Right-Side AI Chat Sidebar ---
+    // --- Right-Side AI Chat Sidebar (JSONL persistence in `.mid/chats/`) ---
+
+    pub fn refresh_ai_sessions(&mut self) {
+        self.ai_sessions = list_chat_sessions(&self.vault.root);
+    }
+
+    pub fn start_new_ai_session(&mut self) {
+        self.ai_session_id = new_session_id();
+        self.ai_messages.clear();
+        self.ai_history_open = false;
+        self.input_focus = InputFocus::AiChat;
+    }
+
+    pub fn select_ai_session(&mut self, session_id: &str) {
+        self.ai_session_id = session_id.to_string();
+        self.ai_messages = load_chat_session(&self.vault.root, session_id);
+        self.input_focus = InputFocus::AiChat;
+    }
+
+    pub fn remove_ai_session(&mut self, session_id: &str) {
+        delete_chat_session(&self.vault.root, session_id);
+        self.refresh_ai_sessions();
+        if self.ai_session_id == session_id {
+            if let Some(next) = self.ai_sessions.first().map(|s| s.id.clone()) {
+                self.select_ai_session(&next);
+            } else {
+                self.start_new_ai_session();
+            }
+        }
+    }
 
     pub fn toggle_ai_sidebar(&mut self, _cx: &mut Context<Self>) {
         self.ai_sidebar_open = !self.ai_sidebar_open;
         if self.ai_sidebar_open {
+            self.refresh_ai_sessions();
             self.input_focus = InputFocus::AiChat;
         } else if self.input_focus == InputFocus::AiChat {
             self.input_focus = InputFocus::Editor;
@@ -2008,11 +2086,18 @@ impl MiDWorkspace {
         self.flush_dirty_tabs_silently();
         self.ai_input.clear();
         let history = self.ai_messages.clone();
-        self.ai_messages.push(AiChatMessage {
+        let device_name = self.config.effective_device_name();
+        let session_id = self.ai_session_id.clone();
+        let user_msg = AiChatMessage {
+            ts: Local::now().timestamp(),
             role: AiRole::User,
             content: prompt.clone(),
             tool_trace: Vec::new(),
-        });
+            device: device_name.clone(),
+        };
+        append_chat_message(&self.vault.root, &session_id, &user_msg);
+        self.ai_messages.push(user_msg);
+        self.refresh_ai_sessions();
         self.ai_loading = true;
 
         let cfg = self.config.ai.clone();
@@ -2040,7 +2125,7 @@ impl MiDWorkspace {
 
             let _ = this.update(cx, |ws, cx| {
                 ws.ai_loading = false;
-                match res {
+                let assistant_msg = match res {
                     Ok(run) => {
                         if !run.modified_files.is_empty() {
                             ws.reload_external_changes(&run.modified_files);
@@ -2053,24 +2138,52 @@ impl MiDWorkspace {
                         } else {
                             run.assistant_reply
                         };
-                        ws.ai_messages.push(AiChatMessage {
+                        AiChatMessage {
+                            ts: Local::now().timestamp(),
                             role: AiRole::Assistant,
                             content: reply,
                             tool_trace: run.tool_trace,
-                        });
+                            device: device_name,
+                        }
                     }
-                    Err(err) => {
-                        ws.ai_messages.push(AiChatMessage {
-                            role: AiRole::Assistant,
-                            content: format!("⚠ {}", err),
-                            tool_trace: Vec::new(),
-                        });
-                    }
+                    Err(err) => AiChatMessage {
+                        ts: Local::now().timestamp(),
+                        role: AiRole::Assistant,
+                        content: format!("⚠ {}", err),
+                        tool_trace: Vec::new(),
+                        device: device_name,
+                    },
+                };
+                append_chat_message(&ws.vault.root, &session_id, &assistant_msg);
+                if ws.ai_session_id == session_id {
+                    ws.ai_messages.push(assistant_msg);
                 }
+                ws.refresh_ai_sessions();
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn sync_settings_inputs_from_config(&mut self) {
+        self.settings_hidden_input
+            .set_text(self.config.hidden_patterns.join(", "));
+        self.settings_device_name
+            .set_text(self.config.effective_device_name());
+        self.settings_webdav_url
+            .set_text(self.config.sync.webdav_url.clone());
+        self.settings_webdav_user
+            .set_text(self.config.sync.webdav_user.clone());
+        self.settings_webdav_pass
+            .set_text(self.config.sync.webdav_password.clone());
+        self.settings_git_remote
+            .set_text(self.config.sync.git_remote.clone());
+        self.settings_ai_base_url
+            .set_text(self.config.ai.base_url.clone());
+        self.settings_ai_api_key
+            .set_text(self.config.ai.api_key.clone());
+        self.settings_ai_model
+            .set_text(self.config.ai.model.clone());
     }
 
     pub fn commit_settings_inputs(&mut self) {
@@ -2081,6 +2194,10 @@ impl MiDWorkspace {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        let dev = self.settings_device_name.text.trim().to_string();
+        if !dev.is_empty() {
+            self.config.device_name = dev;
+        }
         self.config.sync.webdav_url = self.settings_webdav_url.text.trim().to_string();
         self.config.sync.webdav_user = self.settings_webdav_user.text.trim().to_string();
         self.config.sync.webdav_password = self.settings_webdav_pass.text.clone();
@@ -2088,7 +2205,8 @@ impl MiDWorkspace {
         self.config.ai.base_url = self.settings_ai_base_url.text.trim().to_string();
         self.config.ai.api_key = self.settings_ai_api_key.text.trim().to_string();
         self.config.ai.model = self.settings_ai_model.text.trim().to_string();
-        self.config.save();
+        let root = self.vault.root.clone();
+        self.config.save_vault_settings(&root);
         self.rebuild_sidebar_rows();
     }
 
@@ -2100,7 +2218,18 @@ impl MiDWorkspace {
         let load_gen = self.vault_load_gen;
 
         self.config.set_last_vault(path.clone());
+        self.config.load_vault_settings(&path);
+        self.sync_settings_inputs_from_config();
         let assets = self.config.assets_folder_for(&path);
+        self.ai_sessions = list_chat_sessions(&path);
+        if let Some(latest) = self.ai_sessions.first() {
+            self.ai_session_id = latest.id.clone();
+            self.ai_messages = load_chat_session(&path, &latest.id);
+        } else {
+            self.ai_session_id = new_session_id();
+            self.ai_messages.clear();
+        }
+        self.ai_history_open = false;
         self.vault = Vault::empty(path.clone(), assets.clone());
         self.vault_loading = true;
         self.index_progress = None;
@@ -2775,6 +2904,7 @@ impl MiDWorkspace {
             InputFocus::TableCell => Some(&mut self.table_cell_input),
             InputFocus::AiChat => Some(&mut self.ai_input),
             InputFocus::SettingsHidden => Some(&mut self.settings_hidden_input),
+            InputFocus::SettingsDeviceName => Some(&mut self.settings_device_name),
             InputFocus::SettingsWebDavUrl => Some(&mut self.settings_webdav_url),
             InputFocus::SettingsWebDavUser => Some(&mut self.settings_webdav_user),
             InputFocus::SettingsWebDavPass => Some(&mut self.settings_webdav_pass),
@@ -3655,6 +3785,7 @@ impl MiDWorkspace {
             InputFocus::TableCell => Some(&self.table_cell_input),
             InputFocus::AiChat => Some(&self.ai_input),
             InputFocus::SettingsHidden => Some(&self.settings_hidden_input),
+            InputFocus::SettingsDeviceName => Some(&self.settings_device_name),
             InputFocus::SettingsWebDavUrl => Some(&self.settings_webdav_url),
             InputFocus::SettingsWebDavUser => Some(&self.settings_webdav_user),
             InputFocus::SettingsWebDavPass => Some(&self.settings_webdav_pass),
@@ -3692,6 +3823,7 @@ impl MiDWorkspace {
         matches!(
             focus,
             InputFocus::SettingsHidden
+                | InputFocus::SettingsDeviceName
                 | InputFocus::SettingsWebDavUrl
                 | InputFocus::SettingsWebDavUser
                 | InputFocus::SettingsWebDavPass
@@ -4053,6 +4185,7 @@ impl MiDWorkspace {
                 }
             }
             InputFocus::SettingsHidden
+            | InputFocus::SettingsDeviceName
             | InputFocus::SettingsWebDavUrl
             | InputFocus::SettingsWebDavUser
             | InputFocus::SettingsWebDavPass
@@ -5297,7 +5430,12 @@ impl MiDWorkspace {
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
                                                                         this.config.sync.mode = m;
-                                                                        this.config.save();
+                                                                        let root =
+                                                                            this.vault.root.clone();
+                                                                        this.config
+                                                                            .save_vault_settings(
+                                                                                &root,
+                                                                            );
                                                                         cx.notify();
                                                                     },
                                                                 ))
@@ -5306,6 +5444,14 @@ impl MiDWorkspace {
                                                     ),
                                             ),
                                     )
+                                    .child(self.render_settings_text_field(
+                                        "settings-device-name",
+                                        &self.settings_device_name,
+                                        self.tr("settings.device_name"),
+                                        InputFocus::SettingsDeviceName,
+                                        false,
+                                        cx,
+                                    ))
                                     .when(self.config.sync.mode == SyncMode::WebDav, |el| {
                                         el.child(self.render_settings_text_field(
                                             "settings-dav-url",
@@ -5355,7 +5501,14 @@ impl MiDWorkspace {
                                         el.child(
                                             div()
                                                 .flex()
-                                                .justify_end()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_muted)
+                                                        .child(self.tr("settings.local_only_hint")),
+                                                )
                                                 .child(
                                                     div()
                                                         .id("settings-sync-now")
@@ -5442,6 +5595,12 @@ impl MiDWorkspace {
                                                     cx,
                                                 ),
                                             )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(t.text_muted)
+                                            .child(self.tr("settings.local_only_hint")),
                                     ),
                             )
                             // Keyboard Shortcuts
@@ -5693,7 +5852,11 @@ impl MiDWorkspace {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.accent_primary)
-                                            .child(self.tr("conflict.local")),
+                                            .child(format!(
+                                                "{} ({})",
+                                                self.tr("conflict.local"),
+                                                self.config.effective_device_name()
+                                            )),
                                     )
                                     .child(
                                         div()

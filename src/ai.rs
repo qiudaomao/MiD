@@ -8,22 +8,132 @@ use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AiRole {
     User,
     Assistant,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AiChatMessage {
+    #[serde(default)]
+    pub ts: i64,
     pub role: AiRole,
     pub content: String,
+    #[serde(default)]
     pub tool_trace: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiSessionSummary {
+    pub id: String,
+    pub title: String,
+    pub message_count: usize,
+    pub updated_ts: i64,
+}
+
+pub fn chats_dir(vault_root: &Path) -> PathBuf {
+    crate::config::ensure_mid_dir(vault_root).join("chats")
+}
+
+pub fn new_session_id() -> String {
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let suffix = &uuid::Uuid::new_v4().to_string()[..4];
+    format!("{}-{}", stamp, suffix)
+}
+
+fn chat_session_path(vault_root: &Path, session_id: &str) -> PathBuf {
+    let clean: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let name = if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    };
+    chats_dir(vault_root).join(format!("{}.jsonl", name))
+}
+
+/// Append a single message as one JSON line into `<vault>/.mid/chats/<session_id>.jsonl`.
+pub fn append_chat_message(vault_root: &Path, session_id: &str, msg: &AiChatMessage) {
+    let dir = chats_dir(vault_root);
+    let _ = fs::create_dir_all(&dir);
+    let path = chat_session_path(vault_root, session_id);
+    if let Ok(line) = serde_json::to_string(msg) {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(file, "{}", line);
+        }
+    }
+}
+
+/// Load all messages from `<vault>/.mid/chats/<session_id>.jsonl`.
+pub fn load_chat_session(vault_root: &Path, session_id: &str) -> Vec<AiChatMessage> {
+    let path = chat_session_path(vault_root, session_id);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<AiChatMessage>(l).ok())
+        .collect()
+}
+
+/// List all saved `.mid/chats/*.jsonl` sessions ordered newest-first.
+pub fn list_chat_sessions(vault_root: &Path) -> Vec<AiSessionSummary> {
+    let dir = vault_root.join(".mid").join("chats");
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut sessions = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        let msgs = load_chat_session(vault_root, &id);
+        if msgs.is_empty() {
+            continue;
+        }
+        let title = msgs
+            .iter()
+            .find(|m| m.role == AiRole::User && !m.content.trim().is_empty())
+            .map(|m| {
+                let first_line = m.content.lines().next().unwrap_or("").trim();
+                let mut t: String = first_line.chars().take(38).collect();
+                if first_line.chars().count() > 38 {
+                    t.push('…');
+                }
+                t
+            })
+            .unwrap_or_else(|| id.clone());
+        let updated_ts = msgs.iter().map(|m| m.ts).max().unwrap_or(0);
+        sessions.push(AiSessionSummary {
+            id,
+            title,
+            message_count: msgs.len(),
+            updated_ts,
+        });
+    }
+    sessions.sort_by(|a, b| b.updated_ts.cmp(&a.updated_ts).then_with(|| b.id.cmp(&a.id)));
+    sessions
+}
+
+pub fn delete_chat_session(vault_root: &Path, session_id: &str) {
+    let path = chat_session_path(vault_root, session_id);
+    let _ = fs::remove_file(path);
 }
 
 #[derive(Clone, Debug)]
@@ -889,6 +999,52 @@ mod tests {
             &mut todo_mod,
         );
         assert!(bad.contains("error"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jsonl_chat_sessions_persist_list_and_delete() {
+        let tmp = std::env::temp_dir().join(format!("mid_chat_jsonl_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let sid = "20261223-014500-test";
+        append_chat_message(
+            &tmp,
+            sid,
+            &AiChatMessage {
+                ts: 1000,
+                role: AiRole::User,
+                content: "帮我总结今天的笔记".to_string(),
+                tool_trace: Vec::new(),
+                device: "mbp".to_string(),
+            },
+        );
+        append_chat_message(
+            &tmp,
+            sid,
+            &AiChatMessage {
+                ts: 1005,
+                role: AiRole::Assistant,
+                content: "已完成总结。".to_string(),
+                tool_trace: vec!["search_vault(\"今天\")".to_string()],
+                device: "mbp".to_string(),
+            },
+        );
+
+        let loaded = load_chat_session(&tmp, sid);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].role, AiRole::User);
+        assert_eq!(loaded[1].tool_trace, vec!["search_vault(\"今天\")"]);
+
+        let sessions = list_chat_sessions(&tmp);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, sid);
+        assert_eq!(sessions[0].title, "帮我总结今天的笔记");
+        assert_eq!(sessions[0].message_count, 2);
+
+        delete_chat_session(&tmp, sid);
+        assert!(list_chat_sessions(&tmp).is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

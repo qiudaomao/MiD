@@ -938,7 +938,7 @@ impl Vault {
         if obsidian.exists() || self.root.join(".obsidian").exists() {
             obsidian
         } else {
-            self.root.join(".mid-bookmarks.json")
+            crate::config::ensure_mid_dir(&self.root).join("bookmarks.json")
         }
     }
 
@@ -946,6 +946,7 @@ impl Vault {
         self.bookmarks.clear();
         let candidates = [
             self.root.join(".obsidian").join("bookmarks.json"),
+            self.root.join(".mid").join("bookmarks.json"),
             self.root.join(".mid-bookmarks.json"),
         ];
         for path in candidates {
@@ -996,12 +997,18 @@ impl Vault {
     }
 
     fn pins_path(&self) -> PathBuf {
-        self.root.join(".mid-pins.json")
+        crate::config::ensure_mid_dir(&self.root).join("pins.json")
     }
 
     fn load_pins(&mut self) {
         self.pins.clear();
-        let path = self.pins_path();
+        let new_path = self.root.join(".mid").join("pins.json");
+        let legacy_path = self.root.join(".mid-pins.json");
+        let path = if new_path.exists() {
+            new_path
+        } else {
+            legacy_path
+        };
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
                 for p in list {
