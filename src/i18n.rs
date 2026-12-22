@@ -164,6 +164,12 @@ fn tr_en(key: &str) -> &'static str {
         "ctx.bookmark_note" => "Bookmark Note",
         "ctx.copy_rel_path" => "Copy Relative Path",
         "ctx.new_note" => "New Note",
+        "ctx.delete_note" => "Delete Note…",
+        // Dialogs
+        "dialog.delete_title" => "Delete Note?",
+        "dialog.delete_detail" => "This note will be moved to Trash (or deleted from disk).",
+        "dialog.delete_confirm" => "Delete",
+        "dialog.cancel" => "Cancel",
         // App Menu Bar
         "menu.about" => "About MiD",
         "menu.settings" => "Settings…",
@@ -173,6 +179,7 @@ fn tr_en(key: &str) -> &'static str {
         "menu.quit" => "Quit MiD",
         "menu.file" => "File",
         "menu.new_note" => "New Note",
+        "menu.delete_note" => "Delete Active Note…",
         "menu.open_vault" => "Open Obsidian Vault…",
         "menu.pick_assets" => "Pick Image Assets Folder…",
         "menu.reload_vault" => "Reload Vault",
@@ -340,6 +347,12 @@ fn tr_zh(key: &str) -> &'static str {
         "ctx.bookmark_note" => "收藏笔记",
         "ctx.copy_rel_path" => "复制相对路径",
         "ctx.new_note" => "新建笔记",
+        "ctx.delete_note" => "删除笔记…",
+        // Dialogs
+        "dialog.delete_title" => "确认删除笔记？",
+        "dialog.delete_detail" => "该笔记将被移至废纸篓（或从磁盘移除）。",
+        "dialog.delete_confirm" => "删除",
+        "dialog.cancel" => "取消",
         // App Menu Bar
         "menu.about" => "关于 MiD",
         "menu.settings" => "设置…",
@@ -349,6 +362,7 @@ fn tr_zh(key: &str) -> &'static str {
         "menu.quit" => "退出 MiD",
         "menu.file" => "文件",
         "menu.new_note" => "新建笔记",
+        "menu.delete_note" => "删除当前笔记…",
         "menu.open_vault" => "打开 Obsidian 仓库…",
         "menu.pick_assets" => "选择图片资源目录…",
         "menu.reload_vault" => "重新加载仓库",

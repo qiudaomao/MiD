@@ -1569,6 +1569,71 @@ impl MiDWorkspace {
         }
     }
 
+    /// Show a native OS confirmation alert before moving a note to Trash / deleting it.
+    pub fn confirm_delete_note(
+        &mut self,
+        rel_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("{} \"{}\"", self.tr("dialog.delete_title"), rel_path);
+        let detail = self.tr("dialog.delete_detail");
+        let answers = [
+            PromptButton::ok(self.tr("dialog.delete_confirm")),
+            PromptButton::cancel(self.tr("dialog.cancel")),
+        ];
+        let receiver = window.prompt(PromptLevel::Warning, &title, Some(detail), &answers, cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(0) = receiver.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.delete_note(&rel_path, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn delete_note(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        if self.rename_target.as_deref() == Some(rel_path) {
+            self.cancel_rename();
+        }
+        match self.vault.delete_note(rel_path, self.file_sort) {
+            Ok(()) => {
+                // Close any open tab(s) for this deleted note
+                while let Some(pos) = self.tabs.iter().position(|t| t.rel_path == rel_path) {
+                    self.close_tab(pos);
+                }
+                // If this was the active todo file, switch to another `.todo.md` if available
+                if self.active_todo_rel.as_deref() == Some(rel_path) {
+                    self.active_todo_rel = None;
+                    if let Some(next_todo) = self.vault.todo_files().into_iter().next() {
+                        self.activate_todo_file(&next_todo);
+                    } else {
+                        self.todos.items.clear();
+                    }
+                }
+                // Remove from active global search results if present
+                self.search_hits.retain(|h| h.rel_path != rel_path);
+                if self.search_selected_file.as_deref() == Some(rel_path) {
+                    self.search_selected_file =
+                        self.search_hits.first().map(|h| h.rel_path.clone());
+                    self.search_selected_idx = 0;
+                }
+                self.rebuild_sidebar_rows();
+                if self.palette_open {
+                    self.refresh_palette_results();
+                }
+                let msg = match self.config.language {
+                    Language::En => format!("Deleted {}", rel_path),
+                    Language::Zh => format!("已删除 {}", rel_path),
+                };
+                self.notify_toast(msg, cx);
+            }
+            Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
     pub fn reveal_active_in_finder(&mut self, cx: &mut Context<Self>) {
         if let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) {
             if let Some(note) = self.vault.note(&rel) {
@@ -1583,7 +1648,7 @@ impl MiDWorkspace {
     pub fn show_preview_context_menu(
         &mut self,
         pos: Point<Pixels>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) else {
@@ -1624,6 +1689,8 @@ impl MiDWorkspace {
             ),
             NativeMenuEntry::item(7, self.tr("ctx.copy_note_path"), "", true),
             NativeMenuEntry::item(8, self.tr("ctx.reveal_finder"), "", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(9, self.tr("ctx.delete_note"), "", true),
         ];
 
         if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
@@ -1665,6 +1732,7 @@ impl MiDWorkspace {
                     self.notify_toast("Copied note path", cx);
                 }
                 8 => self.reveal_active_in_finder(cx),
+                9 => self.confirm_delete_note(rel, window, cx),
                 _ => {}
             }
             cx.notify();
@@ -1674,7 +1742,7 @@ impl MiDWorkspace {
     pub fn show_editor_context_menu(
         &mut self,
         pos: Point<Pixels>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) else {
@@ -1712,6 +1780,8 @@ impl MiDWorkspace {
                 true,
             ),
             NativeMenuEntry::item(10, self.tr("ctx.reveal_finder"), "", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(11, self.tr("ctx.delete_note"), "", true),
         ];
 
         if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
@@ -1746,6 +1816,7 @@ impl MiDWorkspace {
                 }
                 9 => self.toggle_vim(cx),
                 10 => self.reveal_active_in_finder(cx),
+                11 => self.confirm_delete_note(rel, window, cx),
                 _ => {}
             }
             cx.notify();
@@ -1756,7 +1827,7 @@ impl MiDWorkspace {
         &mut self,
         rel_path: &str,
         pos: Point<Pixels>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let is_bookmarked = self.vault.bookmarks.contains(rel_path);
@@ -1778,6 +1849,7 @@ impl MiDWorkspace {
             NativeMenuEntry::item(5, self.tr("ctx.reveal_finder"), "", true),
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(6, self.tr("ctx.new_note"), "n", true),
+            NativeMenuEntry::item(7, self.tr("ctx.delete_note"), "", true),
         ];
 
         if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
@@ -1805,6 +1877,7 @@ impl MiDWorkspace {
                     }
                 }
                 6 => self.create_and_rename_note(cx),
+                7 => self.confirm_delete_note(rel_path.to_string(), window, cx),
                 _ => {}
             }
             cx.notify();
@@ -1927,7 +2000,12 @@ impl MiDWorkspace {
         self.notify_toast(format!("Added todo: {}", title), cx);
     }
 
-    pub fn execute_palette_item(&mut self, item: &PaletteItem, cx: &mut Context<Self>) {
+    pub fn execute_palette_item(
+        &mut self,
+        item: &PaletteItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_palette();
         match &item.kind {
             PaletteItemKind::File(rel) => self.open_note(rel, None),
@@ -1940,6 +2018,11 @@ impl MiDWorkspace {
                 PaletteAction::OpenVault => self.open_vault_dialog(cx),
                 PaletteAction::PickAssetsFolder => self.pick_assets_folder_dialog(cx),
                 PaletteAction::NewMarkdownNote => self.create_and_rename_note(cx),
+                PaletteAction::DeleteActiveNote => {
+                    if let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) {
+                        self.confirm_delete_note(rel, window, cx);
+                    }
+                }
                 PaletteAction::ModeEdit => self.set_editor_mode(EditorMode::Edit),
                 PaletteAction::ModeDual => self.set_editor_mode(EditorMode::Dual),
                 PaletteAction::ModeView => self.set_editor_mode(EditorMode::View),
@@ -2022,7 +2105,7 @@ impl MiDWorkspace {
             .is_some()
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
         let key = ks.key.as_str();
@@ -2065,7 +2148,7 @@ impl MiDWorkspace {
         }
 
         if self.palette_open {
-            if self.handle_palette_key(key, key_char, mods, cx) {
+            if self.handle_palette_key(key, key_char, mods, window, cx) {
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -2291,6 +2374,7 @@ impl MiDWorkspace {
         key: &str,
         key_char: Option<&str>,
         mods: &Modifiers,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         match key {
@@ -2315,7 +2399,7 @@ impl MiDWorkspace {
             }
             "enter" => {
                 if let Some(chosen) = self.palette_results.get(self.palette_selected).cloned() {
-                    self.execute_palette_item(&chosen, cx);
+                    self.execute_palette_item(&chosen, window, cx);
                 }
                 true
             }
@@ -3683,6 +3767,11 @@ impl Render for MiDWorkspace {
             .on_action(cx.listener(|this, _: &actions::RevealInFinder, _, cx| {
                 this.reveal_active_in_finder(cx);
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::DeleteNote, window, cx| {
+                if let Some(rel) = this.active_tab_ref().map(|t| t.rel_path.clone()) {
+                    this.confirm_delete_note(rel, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &actions::Undo, _, cx| {
                 if this.input_focus == InputFocus::Editor {

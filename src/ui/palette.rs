@@ -221,8 +221,8 @@ impl MiDWorkspace {
                                     .cursor_pointer()
                                     .when(is_sel, |el| el.bg(t.bg_selected))
                                     .when(!is_sel, |el| el.hover(|s| s.bg(t.bg_hover)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.execute_palette_item(&item_click, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.execute_palette_item(&item_click, window, cx);
                                         cx.notify();
                                     }))
                                     .child(

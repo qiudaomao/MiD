@@ -631,6 +631,31 @@ impl Vault {
         Ok((new_rel, new_kind))
     }
 
+    /// Delete a note from the vault (moving to macOS Trash when available, else removing from disk),
+    /// and clean up its index, tags, bookmarks, and folder tree.
+    pub fn delete_note(&mut self, rel_path: &str, order: FileSortOrder) -> Result<(), String> {
+        let &idx = self
+            .note_index
+            .get(rel_path)
+            .ok_or_else(|| format!("Note not found: {}", rel_path))?;
+        let abs_path = self.notes[idx].abs_path.clone();
+        let old_tags = self.notes[idx].tags.clone();
+
+        if abs_path.exists() {
+            crate::macos_menu::trash_or_remove_file(&abs_path)?;
+        }
+
+        self.notes.remove(idx);
+        self.update_note_tags_incremental(rel_path, &old_tags, &[]);
+
+        if self.bookmarks.remove(rel_path) {
+            self.save_bookmarks();
+        }
+
+        self.resort(order);
+        Ok(())
+    }
+
     fn bookmarks_path(&self) -> PathBuf {
         let obsidian = self.root.join(".obsidian").join("bookmarks.json");
         if obsidian.exists() || self.root.join(".obsidian").exists() {
@@ -1071,6 +1096,17 @@ mod tests {
         assert_eq!(kind, NoteKind::PlainText);
         assert!(vault.note("scratch.txt").is_some());
         assert!(vault.note("Untitled.md").is_none());
+
+        // Delete note cleans up disk, index, tags, and bookmarks
+        vault.toggle_bookmark("note.md");
+        assert!(vault.bookmarks.contains("note.md"));
+        vault
+            .delete_note("note.md", FileSortOrder::ModifiedDesc)
+            .unwrap();
+        assert!(vault.note("note.md").is_none());
+        assert!(!tmp.join("note.md").exists());
+        assert!(!vault.tags.contains_key("updated"));
+        assert!(!vault.bookmarks.contains("note.md"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

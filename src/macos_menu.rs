@@ -39,6 +39,23 @@ impl NativeMenuEntry {
     }
 }
 
+/// Move a file to macOS Trash when possible, falling back to `std::fs::remove_file`.
+pub fn trash_or_remove_file(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSFileManager, NSString, NSURL};
+        if let Some(s) = path.to_str() {
+            let ns_path = NSString::from_str(s);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let fm = NSFileManager::defaultManager();
+            if fm.trashItemAtURL_resultingItemURL_error(&url, None).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    std::fs::remove_file(path).map_err(|e| format!("Failed to delete file: {}", e))
+}
+
 /// Reveal a local file or folder in macOS Finder (or OS file manager).
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]

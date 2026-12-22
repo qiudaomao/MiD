@@ -349,6 +349,7 @@ pub enum PaletteAction {
     OpenVault,
     PickAssetsFolder,
     NewMarkdownNote,
+    DeleteActiveNote,
     ModeEdit,
     ModeDual,
     ModeView,
@@ -393,11 +394,12 @@ pub fn query_palette(
     let mut items = Vec::new();
 
     if filter_prefix.is_none() || filter_prefix == Some('>') {
-        let actions: [(&str, &str, &str, &str, PaletteAction); 14] = match lang {
+        let actions: [(&str, &str, &str, &str, PaletteAction); 15] = match lang {
             Language::En => [
                 ("Open Obsidian Vault Folder...", "Choose a vault directory on disk", "Action", "Cmd+O", PaletteAction::OpenVault),
                 ("Pick Image Assets Folder...", "Choose where pasted screenshots are saved", "Action", "", PaletteAction::PickAssetsFolder),
                 ("New Note", "Create a new note and rename inline", "Action", "Cmd+N", PaletteAction::NewMarkdownNote),
+                ("Delete Active Note...", "Move the active note to Trash / delete from vault", "Action", "", PaletteAction::DeleteActiveNote),
                 ("Editor Mode: Edit", "Switch to distraction-free editor", "Mode", "Cmd+E", PaletteAction::ModeEdit),
                 ("Editor Mode: Dual Column", "Side-by-side editor and live preview", "Mode", "Cmd+E", PaletteAction::ModeDual),
                 ("Editor Mode: View", "Clean rendered Markdown reading view", "Mode", "Cmd+E", PaletteAction::ModeView),
@@ -414,6 +416,7 @@ pub fn query_palette(
                 ("打开 Obsidian 仓库目录…", "从磁盘选择本地仓库文件夹", "操作", "Cmd+O", PaletteAction::OpenVault),
                 ("选择图片资源目录…", "设置剪贴板截图保存路径", "操作", "", PaletteAction::PickAssetsFolder),
                 ("新建笔记", "立即创建新笔记并内联重命名", "操作", "Cmd+N", PaletteAction::NewMarkdownNote),
+                ("删除当前笔记…", "将当前笔记移至废纸篓或从仓库删除", "操作", "", PaletteAction::DeleteActiveNote),
                 ("编辑模式 (Edit)", "切换为纯编辑视图", "模式", "Cmd+E", PaletteAction::ModeEdit),
                 ("双栏模式 (Dual)", "左右分栏编辑与实时预览", "模式", "Cmd+E", PaletteAction::ModeDual),
                 ("预览模式 (View)", "切换为纯净 Markdown 阅读视图", "模式", "Cmd+E", PaletteAction::ModeView),
