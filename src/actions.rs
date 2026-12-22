@@ -22,6 +22,7 @@ actions!(
         Redo,
         Cut,
         Copy,
+        ForceCopy,
         Paste,
         PasteImage,
         SelectAll,
@@ -63,7 +64,9 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-shift-z", Redo, None),
         KeyBinding::new("secondary-x", Cut, None),
         KeyBinding::new("secondary-c", Copy, None),
+        KeyBinding::new("ctrl-shift-c", ForceCopy, None),
         KeyBinding::new("secondary-v", Paste, None),
+        KeyBinding::new("ctrl-shift-v", Paste, None),
         KeyBinding::new("secondary-a", SelectAll, None),
         KeyBinding::new("secondary-shift-f", OpenGlobalSearch, None),
         // View

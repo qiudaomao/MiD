@@ -6,7 +6,8 @@ use gpui::*;
 use std::collections::HashSet;
 
 impl MiDWorkspace {
-    pub fn render_search_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Detailed Content Search Popup Modal (like Goto Anywhere, with split file hits + live line preview!)
+    pub fn render_search_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let total_matches: usize = self.search_hits.iter().map(|h| h.matches.len()).sum();
         let focused = self.input_focus == InputFocus::GlobalSearch;
@@ -25,181 +26,222 @@ impl MiDWorkspace {
             .unwrap_or_default();
 
         div()
+            .id("search-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .w_full()
-            .rounded_t(px(11.0))
-            .bg(t.bg_canvas)
+            .justify_center()
+            .items_start()
+            .pt(px(54.0))
+            .px(px(28.0))
+            .pb(px(28.0))
+            .bg(rgba(0x00000072))
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_global_search();
+                cx.notify();
+            }))
             .child(
-                // Search header bar
                 div()
+                    .id("search-modal")
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_shrink_0()
-                    .gap(px(12.0))
-                    .px(px(18.0))
-                    .py(px(12.0))
-                    .rounded_t(px(11.0))
-                    .bg(t.bg_elevated)
-                    .border_b_1()
-                    .border_color(t.border_subtle)
+                    .flex_col()
+                    .w(px(920.0))
+                    .max_w_full()
+                    .h(px(580.0))
+                    .rounded(px(12.0))
+                    .bg(t.bg_canvas)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow_lg()
+                    .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
                     .child(
+                        // Search header bar (rounded top corners)
                         div()
-                            .id("global-search-input")
-                            .relative()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(7.0))
-                            .bg(t.bg_input)
-                            .border_1()
-                            .border_color(if focused {
-                                t.accent_primary
-                            } else {
-                                t.border_subtle
-                            })
-                            .cursor_text()
-                            .when(focused, |d| {
-                                d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.input_focus = InputFocus::GlobalSearch;
-                                cx.notify();
-                            }))
+                            .flex_shrink_0()
+                            .gap(px(10.0))
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .rounded_t(px(11.0))
+                            .bg(t.bg_elevated)
+                            .border_b_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .id("global-search-input")
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(11.0))
+                                    .py(px(6.5))
+                                    .rounded(px(7.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(if focused {
+                                        t.accent_primary
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .cursor_text()
+                                    .when(focused, |d| {
+                                        d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.input_focus = InputFocus::GlobalSearch;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(icon(Icon::Search, px(14.5), t.accent_primary))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_sm()
+                                                    .child(self.search_query.render_content(
+                                                        self.tr("search.placeholder"),
+                                                        focused,
+                                                        t,
+                                                        px(15.0),
+                                                    )),
+                                            ),
+                                    )
+                                    .when(!self.search_query.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("global-search-clear")
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .rounded(px(4.0))
+                                                .hover(|s| s.bg(t.bg_hover))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.search_query.clear();
+                                                    this.run_global_search(false, cx);
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(Icon::Close, px(12.0), t.text_muted)),
+                                        )
+                                    }),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(icon(Icon::Search, px(14.5), t.accent_primary))
+                                    .flex_shrink_0()
+                                    .gap(px(5.0))
+                                    .child(self.search_opt_btn(
+                                        "Aa",
+                                        self.search_opts.case_sensitive,
+                                        |this| {
+                                            this.search_opts.case_sensitive =
+                                                !this.search_opts.case_sensitive
+                                        },
+                                        cx,
+                                    ))
+                                    .child(self.search_opt_btn(
+                                        ".*",
+                                        self.search_opts.use_regex,
+                                        |this| {
+                                            this.search_opts.use_regex = !this.search_opts.use_regex
+                                        },
+                                        cx,
+                                    ))
+                                    .child(self.search_opt_btn(
+                                        "YAML",
+                                        self.search_opts.yaml_only,
+                                        |this| {
+                                            this.search_opts.yaml_only = !this.search_opts.yaml_only
+                                        },
+                                        cx,
+                                    ))
+                                    .child(self.search_opt_btn(
+                                        ".txt",
+                                        self.search_opts.include_txt,
+                                        |this| {
+                                            this.search_opts.include_txt =
+                                                !this.search_opts.include_txt
+                                        },
+                                        cx,
+                                    ))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .child(self.search_query.render_content(
-                                                self.tr("search.placeholder"),
-                                                focused,
-                                                t,
-                                                px(15.0),
-                                            )),
+                                            .id("search-close-esc")
+                                            .ml(px(4.0))
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.bg_canvas)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .text_color(t.text_muted)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_global_search();
+                                                cx.notify();
+                                            }))
+                                            .child("ESC"),
                                     ),
-                            )
-                            .when(!self.search_query.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .id("global-search-clear")
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .w(px(18.0))
-                                        .h(px(18.0))
-                                        .rounded(px(4.0))
-                                        .hover(|s| s.bg(t.bg_hover))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.search_query.clear();
-                                            this.run_global_search(false, cx);
-                                            cx.notify();
-                                        }))
-                                        .child(icon(Icon::Close, px(12.0), t.text_muted)),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(self.search_opt_btn(
-                                "Aa",
-                                self.search_opts.case_sensitive,
-                                |this| {
-                                    this.search_opts.case_sensitive =
-                                        !this.search_opts.case_sensitive
-                                },
-                                cx,
-                            ))
-                            .child(self.search_opt_btn(
-                                ".*",
-                                self.search_opts.use_regex,
-                                |this| this.search_opts.use_regex = !this.search_opts.use_regex,
-                                cx,
-                            ))
-                            .child(self.search_opt_btn(
-                                "YAML",
-                                self.search_opts.yaml_only,
-                                |this| this.search_opts.yaml_only = !this.search_opts.yaml_only,
-                                cx,
-                            ))
-                            .child(self.search_opt_btn(
-                                ".txt",
-                                self.search_opts.include_txt,
-                                |this| this.search_opts.include_txt = !this.search_opts.include_txt,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .pl(px(6.0))
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .child(if self.search_loading {
-                                        self.tr("search.searching").to_string()
-                                    } else {
-                                        format!(
-                                            "{} {} · {} {}",
-                                            total_matches,
-                                            self.tr("search.hits"),
-                                            self.search_hits.len(),
-                                            self.tr("search.files")
-                                        )
-                                    }),
                             ),
-                    ),
-            )
-            .when_some(self.search_error.clone(), |el, err| {
-                el.child(
-                    div()
-                        .px(px(18.0))
-                        .py(px(6.0))
-                        .bg(t.soft_bg(t.tag_emergency))
-                        .text_xs()
-                        .text_color(t.tag_emergency)
-                        .child(err),
-                )
-            })
-            .child(
-                // Split results + live line-numbered preview
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
+                    )
+                    .when_some(self.search_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(6.0))
+                                .bg(t.soft_bg(t.tag_emergency))
+                                .text_xs()
+                                .text_color(t.tag_emergency)
+                                .child(err),
+                        )
+                    })
                     .child(
-                        // Left: Grouped match list
+                        // Split results + live line-numbered preview
                         div()
-                            .id("search-hits-scroll")
                             .flex()
-                            .flex_col()
-                            .w(px(440.0))
-                            .h_full()
-                            .overflow_y_scroll()
-                            .p(px(12.0))
-                            .gap(px(8.0))
-                            .border_r_1()
-                            .border_color(t.border_subtle)
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                // Left: Grouped match list
+                                div()
+                                    .id("search-hits-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .w(px(380.0))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .p(px(10.0))
+                                    .gap(px(7.0))
+                                    .border_r_1()
+                                    .border_color(t.border_subtle)
                             .when(self.search_query.is_empty(), |el| {
                                 el.child(
                                     div()
@@ -437,6 +479,35 @@ impl MiDWorkspace {
                                         .child(self.tr("search.preview_hint")),
                                 )
                             }),
+                    ),
+                    )
+                    .child(
+                        // Modal footer (rounded bottom corners)
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_shrink_0()
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded_b(px(11.0))
+                            .bg(t.bg_elevated)
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child(if self.search_loading {
+                                self.tr("search.searching").to_string()
+                            } else {
+                                format!(
+                                    "{} {} · {} {}",
+                                    total_matches,
+                                    self.tr("search.hits"),
+                                    self.search_hits.len(),
+                                    self.tr("search.files")
+                                )
+                            })
+                            .child(self.tr("palette.footer_hint")),
                     ),
             )
     }

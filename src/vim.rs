@@ -491,7 +491,7 @@ impl VimBuffer {
         match self.mode {
             VimMode::Normal => (true, self.handle_normal_key(key, key_char, ctrl, shift)),
             VimMode::Insert => {
-                if key == "escape" || (ctrl && key == "[") {
+                if key == "escape" || (ctrl && (key == "[" || key == "c")) {
                     self.marked_range = None;
                     self.mode = VimMode::Normal;
                     self.last_edit_group = None;
@@ -502,7 +502,7 @@ impl VimBuffer {
                 self.handle_insert_key(key, key_char, ctrl, alt, insert_printable)
             }
             VimMode::Visual => (true, self.handle_visual_key(key, key_char, ctrl, shift)),
-            VimMode::Command => self.handle_command_key(key, key_char, insert_printable),
+            VimMode::Command => self.handle_command_key(key, key_char, ctrl, insert_printable),
         }
     }
 
@@ -701,6 +701,9 @@ impl VimBuffer {
                 }
                 "r" => {
                     self.redo();
+                }
+                "c" | "[" => {
+                    self.pending_op = None;
                 }
                 _ => {}
             }
@@ -962,10 +965,10 @@ impl VimBuffer {
         &mut self,
         key: &str,
         key_char: Option<&str>,
-        _ctrl: bool,
+        ctrl: bool,
         _shift: bool,
     ) -> VimCommandResult {
-        if key == "escape" {
+        if key == "escape" || (ctrl && (key == "[" || key == "c")) {
             self.mode = VimMode::Normal;
             self.visual_anchor = None;
             return VimCommandResult::None;
@@ -1034,15 +1037,16 @@ impl VimBuffer {
         &mut self,
         key: &str,
         key_char: Option<&str>,
+        ctrl: bool,
         insert_printable: bool,
     ) -> (bool, VimCommandResult) {
+        if key == "escape" || (ctrl && (key == "[" || key == "c")) {
+            self.mode = VimMode::Normal;
+            self.command_line.clear();
+            self.command_marked_range = None;
+            return (true, VimCommandResult::None);
+        }
         match key {
-            "escape" => {
-                self.mode = VimMode::Normal;
-                self.command_line.clear();
-                self.command_marked_range = None;
-                (true, VimCommandResult::None)
-            }
             "backspace" => {
                 self.command_line.pop();
                 if self.command_line.is_empty() {
@@ -1244,5 +1248,29 @@ mod tests {
         assert_eq!(buf.lines[0], "# 标题你好");
         assert!(buf.marked_range.is_none());
         assert_eq!(buf.col, 6);
+    }
+
+    #[test]
+    fn vim_ctrl_c_exits_insert_visual_and_command_modes() {
+        let mut buf = VimBuffer::from_text("hello world", true);
+        assert_eq!(buf.mode, VimMode::Normal);
+
+        // Insert -> Ctrl+C -> Normal
+        buf.handle_key("i", Some("i"), false, false);
+        assert_eq!(buf.mode, VimMode::Insert);
+        buf.handle_key("c", Some("c"), true, false);
+        assert_eq!(buf.mode, VimMode::Normal);
+
+        // Visual -> Ctrl+C -> Normal
+        buf.handle_key("v", Some("v"), false, false);
+        assert_eq!(buf.mode, VimMode::Visual);
+        buf.handle_key("c", Some("c"), true, false);
+        assert_eq!(buf.mode, VimMode::Normal);
+
+        // Command -> Ctrl+C -> Normal
+        buf.handle_key(":", Some(":"), false, true);
+        assert_eq!(buf.mode, VimMode::Command);
+        buf.handle_key("c", Some("c"), true, false);
+        assert_eq!(buf.mode, VimMode::Normal);
     }
 }

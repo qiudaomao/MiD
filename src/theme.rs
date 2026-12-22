@@ -15,6 +15,8 @@ pub struct Theme {
     pub bg_glass_hover: Rgba,
     pub bg_glass_selected: Rgba,
     pub border_glass: Rgba,
+    pub tab_track_bg: Rgba,
+    pub tab_active_bg: Rgba,
     // Lifted right-hand content card & interior surfaces
     pub bg_canvas: Rgba,
     pub bg_sidebar: Rgba,
@@ -64,9 +66,12 @@ impl Theme {
             bg_vibrancy,
             // Crisp opaque controls over the frosted vibrancy surface (zero Metal alpha-fringing)
             bg_glass_control: rgb(0x222734),
-            bg_glass_hover: rgba(0xffffff12),
+            bg_glass_hover: rgba(0xffffff14),
             bg_glass_selected: rgb(0x253856),
             border_glass: rgba(0xffffff18),
+            // Big pill tab trough & elevated focused tab pill (high contrast, zero halo)
+            tab_track_bg: rgb(0x181c26),
+            tab_active_bg: rgb(0x2b3346),
             // Crisp lifted card surface
             bg_canvas: rgb(0x161922),
             bg_sidebar: rgb(0x1a1e28),
@@ -115,9 +120,12 @@ impl Theme {
             bg_vibrancy,
             // Crisp opaque elevated controls over the frosted vibrancy surface (zero Metal alpha-fringing)
             bg_glass_control: rgb(0xffffff),
-            bg_glass_hover: rgba(0x0f172a0e),
+            bg_glass_hover: rgba(0x0f172a10),
             bg_glass_selected: rgb(0xdbeafe),
-            border_glass: rgba(0x0f172a16),
+            border_glass: rgba(0x0f172a18),
+            // Big pill tab trough & elevated focused tab pill (high contrast, zero halo)
+            tab_track_bg: rgb(0xe4e8f1),
+            tab_active_bg: rgb(0xffffff),
             // Pure elevated lifted sheet
             bg_canvas: rgb(0xffffff),
             bg_sidebar: rgb(0xf7f8fb),

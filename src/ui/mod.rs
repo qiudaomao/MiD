@@ -45,7 +45,6 @@ const TOAST_TTL_MS: u64 = 3500;
 pub enum ActiveNav {
     Notes,
     Todos,
-    Search,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -504,7 +503,8 @@ pub struct MiDWorkspace {
     // Settings Popup Modal (bottom-right gear / Cmd+,)
     pub settings_open: bool,
 
-    // Global Search (Cmd+Shift+F)
+    // Global Search Popup Dialog (Cmd+Shift+F / Search icon)
+    pub search_open: bool,
     pub search_gen: u64,
     pub search_loading: bool,
     pub search_query: TextInputState,
@@ -600,6 +600,7 @@ impl MiDWorkspace {
             palette_results: Vec::new(),
             palette_scroll_handle: ScrollHandle::new(),
             settings_open: false,
+            search_open: false,
             search_gen: 0,
             search_loading: false,
             search_query: TextInputState::default(),
@@ -968,6 +969,7 @@ impl MiDWorkspace {
             self.settings_open = false;
         } else {
             self.palette_open = false;
+            self.search_open = false;
             self.settings_open = true;
         }
     }
@@ -1292,6 +1294,7 @@ impl MiDWorkspace {
     }
 
     pub fn open_note(&mut self, rel_path: &str, jump_line: Option<usize>) {
+        self.search_open = false;
         self.nav = ActiveNav::Notes;
 
         let Some(kind) = self.vault.note(rel_path).map(|n| n.kind) else {
@@ -1494,6 +1497,7 @@ impl MiDWorkspace {
 
     pub fn open_palette(&mut self) {
         self.settings_open = false;
+        self.search_open = false;
         self.palette_open = true;
         self.palette_query.clear();
         self.palette_selected = 0;
@@ -1504,18 +1508,62 @@ impl MiDWorkspace {
 
     pub fn close_palette(&mut self) {
         self.palette_open = false;
-        self.input_focus = match self.nav {
-            ActiveNav::Search => InputFocus::GlobalSearch,
-            ActiveNav::Todos => InputFocus::TodoTitle,
-            _ => InputFocus::Editor,
+        self.input_focus = if self.is_viewing_todos() {
+            InputFocus::TodoTitle
+        } else {
+            InputFocus::Editor
         };
     }
 
     pub fn open_global_search(&mut self, cx: &mut Context<Self>) {
         self.palette_open = false;
-        self.nav = ActiveNav::Search;
+        self.settings_open = false;
+        self.search_open = true;
         self.input_focus = InputFocus::GlobalSearch;
         self.run_global_search(false, cx);
+    }
+
+    pub fn close_global_search(&mut self) {
+        self.search_open = false;
+        self.input_focus = if self.is_viewing_todos() {
+            InputFocus::TodoTitle
+        } else {
+            InputFocus::Editor
+        };
+    }
+
+    pub fn toggle_global_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_open {
+            self.close_global_search();
+        } else {
+            self.open_global_search(cx);
+        }
+    }
+
+    /// On Windows/Linux, `Ctrl+C` (`^c`) exits Vim Insert/Visual/Command modes back to Normal,
+    /// while still copying normally in Vim Normal mode, View mode, Standard mode, and text inputs.
+    #[cfg(not(target_os = "macos"))]
+    pub fn try_vim_ctrl_c(&mut self) -> bool {
+        if self.palette_open
+            || self.search_open
+            || self.settings_open
+            || self.input_focus != InputFocus::Editor
+            || self.nav != ActiveNav::Notes
+            || self.editor_mode == EditorMode::View
+        {
+            return false;
+        }
+        let Some(idx) = self.active_tab else {
+            return false;
+        };
+        let buf = &mut self.tabs[idx].buffer;
+        if buf.vim_enabled
+            && matches!(buf.mode, VimMode::Insert | VimMode::Visual | VimMode::Command)
+        {
+            let _ = buf.handle_key_ime("c", Some("c"), true, false, false);
+            return true;
+        }
+        false
     }
 
     /// Run full-text & YAML global search on background thread with optional debounce & cancellation.
@@ -2539,6 +2587,13 @@ impl MiDWorkspace {
                 self.palette_query.marked_range.clone(),
             ));
         }
+        if self.search_open {
+            return Some((
+                &self.search_query.text,
+                self.search_query.selection_byte_range(),
+                self.search_query.marked_range.clone(),
+            ));
+        }
         let inp: Option<&TextInputState> = match self.input_focus {
             InputFocus::Palette => Some(&self.palette_query),
             InputFocus::GlobalSearch => Some(&self.search_query),
@@ -2630,46 +2685,48 @@ impl MiDWorkspace {
             return;
         }
 
-        match self.input_focus {
-            InputFocus::GlobalSearch => {
-                let handled = if key == "escape" {
-                    self.nav = ActiveNav::Notes;
-                    self.input_focus = InputFocus::Editor;
-                    true
-                } else if key == "up" {
-                    if self.search_selected_idx > 0 {
-                        self.select_search_hit(self.search_selected_idx - 1);
-                    }
-                    true
-                } else if key == "down" {
-                    if self.search_selected_idx + 1 < self.search_hits.len() {
-                        self.select_search_hit(self.search_selected_idx + 1);
-                    }
-                    true
-                } else if key == "enter" {
-                    if let Some(hit) = self
-                        .search_hits
-                        .get(self.search_selected_idx)
-                        .or_else(|| self.search_hits.first())
-                    {
-                        let rel = hit.rel_path.clone();
-                        let ln = hit.matches.first().map(|m| m.line_number);
-                        self.open_note(&rel, ln);
-                    }
-                    true
-                } else if TextInputState::handles_key(key) {
-                    if self.search_query.handle_key(key, key_char, mods) {
-                        self.run_global_search(true, cx);
-                    }
-                    true
-                } else {
-                    false
-                };
-                if handled {
-                    cx.stop_propagation();
-                    cx.notify();
+        if self.search_open {
+            let handled = if key == "escape" {
+                self.close_global_search();
+                true
+            } else if key == "up" {
+                if self.search_selected_idx > 0 {
+                    self.select_search_hit(self.search_selected_idx - 1);
                 }
+                true
+            } else if key == "down" {
+                if self.search_selected_idx + 1 < self.search_hits.len() {
+                    self.select_search_hit(self.search_selected_idx + 1);
+                }
+                true
+            } else if key == "enter" {
+                if let Some(hit) = self
+                    .search_hits
+                    .get(self.search_selected_idx)
+                    .or_else(|| self.search_hits.first())
+                {
+                    let rel = hit.rel_path.clone();
+                    let ln = hit.matches.first().map(|m| m.line_number);
+                    self.open_note(&rel, ln);
+                }
+                true
+            } else if TextInputState::handles_key(key) {
+                if self.search_query.handle_key(key, key_char, mods) {
+                    self.run_global_search(true, cx);
+                }
+                true
+            } else {
+                false
+            };
+            if handled {
+                cx.stop_propagation();
+                cx.notify();
             }
+            return;
+        }
+
+        match self.input_focus {
+            InputFocus::GlobalSearch => {}
             InputFocus::SidebarFilter => {
                 let handled = if key == "escape" {
                     self.sidebar_filter.clear();
@@ -3042,17 +3099,39 @@ impl MiDWorkspace {
                                 active_todos > 0,
                                 cx,
                             ))
-                            .child(self.topbar_nav_icon(
-                                "nav-search",
-                                Icon::Search,
-                                ActiveNav::Search,
-                                false,
-                                cx,
-                            )),
+                            .child(
+                                div()
+                                    .id("nav-search")
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .when(self.search_open, |el| el.bg(t.bg_glass_selected))
+                                    .when(!self.search_open, |el| {
+                                        el.hover(|s| s.bg(t.bg_glass_hover))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_global_search(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        Icon::Search,
+                                        px(15.5),
+                                        if self.search_open {
+                                            t.accent_primary
+                                        } else {
+                                            t.text_secondary
+                                        },
+                                    )),
+                            ),
                     ),
             )
             .child(
-                // Center Capsule Pill Tabs Strip (rounded_full pills aligned above the lifted card!)
+                // Center Retty-style Big Pill Tab Track + Distinct Focused Pill Tab
                 div()
                     .flex()
                     .items_center()
@@ -3061,123 +3140,160 @@ impl MiDWorkspace {
                     .h_full()
                     .pl(px(2.0))
                     .pr(px(8.0))
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(30.0))
-                            .gap(px(5.0))
-                            .overflow_hidden()
-                            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                                let is_active =
-                                    self.nav == ActiveNav::Notes && active_idx == Some(i);
-                                let name = tab
-                                    .rel_path
-                                    .rsplit('/')
-                                    .next()
-                                    .unwrap_or(&tab.rel_path)
-                                    .to_string();
-                                let dirty = tab.buffer.dirty;
-                                let (tab_ic, tab_ic_col) = match tab.kind {
-                                    NoteKind::Todo => (Icon::Todos, t.success),
-                                    NoteKind::PlainText => (Icon::FileCode, t.tag_easy),
-                                    NoteKind::Markdown => (
-                                        Icon::FileText,
-                                        if is_active {
-                                            t.accent_primary
-                                        } else {
-                                            t.text_muted
-                                        },
-                                    ),
-                                };
-                                let shadow = active_tab_shadow.clone();
+                    .gap(px(6.0))
+                    .when(!self.tabs.is_empty(), |el| {
+                        el.child(
+                            // Big outer capsule pill container holding all open tabs
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(32.0))
+                                .p(px(2.5))
+                                .rounded_full()
+                                .bg(t.tab_track_bg)
+                                .border_1()
+                                .border_color(t.border_glass)
+                                .overflow_hidden()
+                                .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                                    let is_active =
+                                        self.nav == ActiveNav::Notes && active_idx == Some(i);
+                                    let prev_is_active = self.nav == ActiveNav::Notes
+                                        && i > 0
+                                        && active_idx == Some(i - 1);
+                                    let show_sep = i > 0 && !is_active && !prev_is_active;
+                                    let name = tab
+                                        .rel_path
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or(&tab.rel_path)
+                                        .to_string();
+                                    let dirty = tab.buffer.dirty;
+                                    let (tab_ic, tab_ic_col) = match tab.kind {
+                                        NoteKind::Todo => (Icon::Todos, t.success),
+                                        NoteKind::PlainText => (Icon::FileCode, t.tag_easy),
+                                        NoteKind::Markdown => (
+                                            Icon::FileText,
+                                            if is_active {
+                                                t.accent_primary
+                                            } else {
+                                                t.text_muted
+                                            },
+                                        ),
+                                    };
+                                    let shadow = active_tab_shadow.clone();
 
-                                div()
-                                    .id(SharedString::from(format!("tab-{}", i)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .flex_1()
-                                    .min_w(px(90.0))
-                                    .max_w(px(210.0))
-                                    .h(px(28.0))
-                                    .gap(px(6.0))
-                                    .px(px(11.0))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .when(is_active, |el| {
-                                        el.bg(t.bg_canvas)
-                                            .text_color(t.text_primary)
-                                            .border_1()
-                                            .border_color(t.card_border)
-                                            .shadow(shadow)
-                                            .font_weight(FontWeight::MEDIUM)
-                                    })
-                                    .when(!is_active, |el| {
-                                        el.bg(t.bg_glass_control)
-                                            .border_1()
-                                            .border_color(t.border_glass)
-                                            .text_color(t.text_secondary)
-                                            .hover(|s| {
-                                                s.bg(t.bg_glass_hover)
-                                                    .text_color(t.text_primary)
-                                            })
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_tab(i);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(icon(tab_ic, px(12.0), tab_ic_col))
-                                            .when(dirty && tab.kind != NoteKind::Todo, |el| {
-                                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_1()
+                                        .min_w(px(88.0))
+                                        .max_w(px(210.0))
+                                        .h_full()
+                                        .when(show_sep, |d| {
+                                            d.child(
+                                                div()
+                                                    .w(px(1.0))
+                                                    .h(px(13.0))
+                                                    .flex_shrink_0()
+                                                    .mx(px(1.5))
+                                                    .bg(t.border_glass),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("tab-{}", i)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h_full()
+                                                .gap(px(6.0))
+                                                .px(px(11.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .when(is_active, |el| {
+                                                    el.bg(t.tab_active_bg)
+                                                        .text_color(t.text_primary)
+                                                        .border_1()
+                                                        .border_color(t.card_border)
+                                                        .shadow(shadow)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                })
+                                                .when(!is_active, |el| {
+                                                    el.text_color(t.text_muted).hover(|s| {
+                                                        s.bg(t.bg_glass_hover)
+                                                            .text_color(t.text_primary)
+                                                    })
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_tab(i);
+                                                    cx.notify();
+                                                }))
+                                                .child(
                                                     div()
-                                                        .w(px(5.5))
-                                                        .h(px(5.5))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(icon(tab_ic, px(12.0), tab_ic_col))
+                                                        .when(
+                                                            dirty && tab.kind != NoteKind::Todo,
+                                                            |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .w(px(5.5))
+                                                                        .h(px(5.5))
+                                                                        .flex_shrink_0()
+                                                                        .rounded_full()
+                                                                        .bg(t.tag_important),
+                                                                )
+                                                            },
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .whitespace_nowrap()
+                                                                .child(name),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "tab-close-{}",
+                                                            i
+                                                        )))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .w(px(16.0))
+                                                        .h(px(16.0))
                                                         .flex_shrink_0()
                                                         .rounded_full()
-                                                        .bg(t.tag_important),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .whitespace_nowrap()
-                                                    .child(name),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("tab-close-{}", i)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .hover(|s| s.bg(t.bg_hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.close_tab(i);
-                                                cx.notify();
-                                            }))
-                                            .child(icon(Icon::Close, px(10.0), t.text_muted)),
-                                    )
-                            })),
-                    )
+                                                        .hover(|s| s.bg(t.bg_hover))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.close_tab(i);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(icon(
+                                                            Icon::Close,
+                                                            px(10.0),
+                                                            t.text_muted,
+                                                        )),
+                                                ),
+                                        )
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .id("topbar-new-tab-btn")
@@ -3188,6 +3304,9 @@ impl MiDWorkspace {
                             .h(px(28.0))
                             .flex_shrink_0()
                             .rounded_full()
+                            .bg(t.tab_track_bg)
+                            .border_1()
+                            .border_color(t.border_glass)
                             .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
                             .on_mouse_down(
@@ -3196,12 +3315,12 @@ impl MiDWorkspace {
                                     this.show_add_menu(event.position, window, cx);
                                 }),
                             )
-                            .child(icon(Icon::Plus, px(13.5), t.text_muted)),
+                            .child(icon(Icon::Plus, px(13.5), t.text_secondary)),
                     )
                     // Draggable empty space to the right of tabs
                     .child(
                         div()
-                            .w(px(24.0))
+                            .w(px(20.0))
                             .flex_shrink_0()
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
@@ -3219,9 +3338,10 @@ impl MiDWorkspace {
                         div()
                             .flex()
                             .items_center()
-                            .p(px(2.0))
+                            .h(px(30.0))
+                            .p(px(2.5))
                             .rounded_full()
-                            .bg(t.bg_glass_control)
+                            .bg(t.tab_track_bg)
                             .border_1()
                             .border_color(t.border_glass)
                             .child(self.mode_pill("edit", self.tr("mode.edit"), EditorMode::Edit, cx))
@@ -3234,7 +3354,7 @@ impl MiDWorkspace {
             )
     }
 
-    /// Frameless macOS toolbar icon for Notes / Todos / Search (matching reference topbar style)
+    /// Frameless macOS toolbar icon for Notes / Todos (matching reference topbar style)
     fn topbar_nav_icon(
         &self,
         id: &'static str,
@@ -3244,7 +3364,7 @@ impl MiDWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
-        let active = self.nav == target;
+        let active = self.nav == target && !self.search_open;
         div()
             .id(id)
             .relative()
@@ -3258,14 +3378,11 @@ impl MiDWorkspace {
             .when(active, |el| el.bg(t.bg_glass_selected))
             .when(!active, |el| el.hover(|s| s.bg(t.bg_glass_hover)))
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.search_open = false;
                 this.nav = target;
                 this.input_focus = match target {
-                    ActiveNav::Search => {
-                        this.run_global_search(false, cx);
-                        InputFocus::GlobalSearch
-                    }
                     ActiveNav::Todos => InputFocus::TodoTitle,
-                    _ => InputFocus::Editor,
+                    ActiveNav::Notes => InputFocus::Editor,
                 };
                 cx.notify();
             }))
@@ -3362,8 +3479,8 @@ impl MiDWorkspace {
             .cursor_pointer()
             .text_xs()
             .when(active, |el| {
-                el.bg(t.accent_soft)
-                    .text_color(t.accent_primary)
+                el.bg(t.tab_active_bg)
+                    .text_color(t.text_primary)
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!active, |el| {
@@ -4125,6 +4242,8 @@ impl EntityInputHandler for MiDWorkspace {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.palette_open {
             self.palette_query.unmark();
+        } else if self.search_open {
+            self.search_query.unmark();
         } else if let Some(inp) = self.focused_text_input_mut() {
             inp.unmark();
         } else if let Some(tab) = self.active_tab_mut() {
@@ -4149,6 +4268,13 @@ impl EntityInputHandler for MiDWorkspace {
             self.palette_selected = 0;
             self.refresh_palette_results();
             self.palette_scroll_handle.scroll_to_item(0);
+            cx.notify();
+            return;
+        }
+        if self.search_open {
+            let range_utf8 = range_utf16.map(|r| utf16_range_to_utf8(&self.search_query.text, r));
+            self.search_query.ime_replace_text(range_utf8, text);
+            self.run_global_search(true, cx);
             cx.notify();
             return;
         }
@@ -4205,6 +4331,14 @@ impl EntityInputHandler for MiDWorkspace {
             self.palette_selected = 0;
             self.refresh_palette_results();
             self.palette_scroll_handle.scroll_to_item(0);
+            cx.notify();
+            return;
+        }
+        if self.search_open {
+            let range_utf8 = range_utf16.map(|r| utf16_range_to_utf8(&self.search_query.text, r));
+            self.search_query
+                .ime_replace_and_mark(range_utf8, new_text, new_sel_utf8);
+            self.run_global_search(true, cx);
             cx.notify();
             return;
         }
@@ -4393,6 +4527,17 @@ impl Render for MiDWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::Copy, _, cx| {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if this.try_vim_ctrl_c() {
+                        cx.notify();
+                        return;
+                    }
+                }
+                this.handle_copy(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ForceCopy, _, cx| {
                 this.handle_copy(cx);
                 cx.notify();
             }))
@@ -4409,7 +4554,7 @@ impl Render for MiDWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::OpenGlobalSearch, _, cx| {
-                this.open_global_search(cx);
+                this.toggle_global_search(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleSidebar, _, cx| {
@@ -4576,9 +4721,6 @@ impl Render for MiDWorkspace {
                                         ActiveNav::Todos => {
                                             self.render_todo_workspace(cx).into_any_element()
                                         }
-                                        ActiveNav::Search => {
-                                            self.render_search_workspace(cx).into_any_element()
-                                        }
                                     })
                                     .child(self.render_statusbar(cx)),
                             ),
@@ -4586,6 +4728,9 @@ impl Render for MiDWorkspace {
             })
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
+            })
+            .when(self.search_open, |el| {
+                el.child(self.render_search_overlay(cx))
             })
             .when(self.settings_open, |el| {
                 el.child(self.render_settings_overlay(cx))
