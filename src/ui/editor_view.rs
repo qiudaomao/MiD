@@ -25,7 +25,9 @@ impl MiDWorkspace {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .h_full()
+                .min_h_0()
+                .w_full()
+                .rounded_t(px(11.0))
                 .items_center()
                 .justify_center()
                 .gap(px(12.0))
@@ -79,11 +81,11 @@ impl MiDWorkspace {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_new_note("md");
+                                        this.create_and_rename_note(cx);
                                         cx.notify();
                                     }))
                                     .child(icon(Icon::Plus, px(13.0), rgb(0xffffff)))
-                                    .child("New Markdown Note"),
+                                    .child("New Note"),
                             )
                             .child(
                                 div()
@@ -133,7 +135,9 @@ impl MiDWorkspace {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
+            .w_full()
+            .rounded_t(px(11.0))
             .bg(t.bg_canvas)
             .child(self.render_tabs_bar(cx))
             .child(self.render_breadcrumb_bar(&active_rel, note_kind, frontmatter.is_some(), cx))
@@ -185,9 +189,11 @@ impl MiDWorkspace {
             .flex()
             .items_center()
             .justify_between()
+            .flex_shrink_0()
             .gap(px(8.0))
             .h(px(38.0))
             .px(px(10.0))
+            .rounded_t(px(11.0))
             .bg(t.bg_elevated)
             .border_b_1()
             .border_color(t.border_subtle)

@@ -8,6 +8,7 @@ pub enum NativeMenuEntry {
         title: String,
         key_equivalent: &'static str,
         enabled: bool,
+        checked: bool,
     },
     Separator,
 }
@@ -19,6 +20,17 @@ impl NativeMenuEntry {
             title: title.into(),
             key_equivalent,
             enabled,
+            checked: false,
+        }
+    }
+
+    pub fn checked_item(id: usize, title: impl Into<String>, checked: bool) -> Self {
+        Self::Item {
+            id,
+            title: title.into(),
+            key_equivalent: "",
+            enabled: true,
+            checked,
         }
     }
 
@@ -112,6 +124,7 @@ pub fn show_native_context_menu(
                     title,
                     key_equivalent,
                     enabled,
+                    checked,
                 } => {
                     let item = NSMenuItem::initWithTitle_action_keyEquivalent(
                         NSMenuItem::alloc(mtm),
@@ -122,6 +135,9 @@ pub fn show_native_context_menu(
                     item.setTarget(Some(target_obj));
                     item.setTag(*id as isize);
                     item.setEnabled(*enabled);
+                    if *checked {
+                        item.setState(1);
+                    }
                     menu.addItem(&item);
                 }
             }

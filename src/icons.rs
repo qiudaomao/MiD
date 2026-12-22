@@ -18,8 +18,7 @@ pub enum Icon {
     Plus,
     ChevronRight,
     ChevronDown,
-    ChevronsUpDown,
-    ChevronsDownUp,
+    ArrowUpDown,
     PanelLeft,
     Vault,
     Image,
@@ -51,8 +50,7 @@ impl Icon {
             Self::Plus => "icons/plus.svg",
             Self::ChevronRight => "icons/chevron-right.svg",
             Self::ChevronDown => "icons/chevron-down.svg",
-            Self::ChevronsUpDown => "icons/chevrons-up-down.svg",
-            Self::ChevronsDownUp => "icons/chevrons-down-up.svg",
+            Self::ArrowUpDown => "icons/arrow-up-down.svg",
             Self::PanelLeft => "icons/panel-left.svg",
             Self::Vault => "icons/vault.svg",
             Self::Image => "icons/image.svg",
@@ -142,13 +140,9 @@ impl AssetSource for IconAssets {
             "icons/chevron-down.svg" => Some(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##,
             ),
-            // Expand all
-            "icons/chevrons-up-down.svg" => Some(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>"##,
-            ),
-            // Collapse all
-            "icons/chevrons-down-up.svg" => Some(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/></svg>"##,
+            // Sort (arrow-up-down)
+            "icons/arrow-up-down.svg" => Some(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>"##,
             ),
             // Sidebar toggle (panel-left)
             "icons/panel-left.svg" => Some(
@@ -230,8 +224,7 @@ mod tests {
             Icon::Plus,
             Icon::ChevronRight,
             Icon::ChevronDown,
-            Icon::ChevronsUpDown,
-            Icon::ChevronsDownUp,
+            Icon::ArrowUpDown,
             Icon::PanelLeft,
             Icon::Vault,
             Icon::Image,

@@ -11,18 +11,6 @@ impl MiDWorkspace {
         let total_matches: usize = self.search_hits.iter().map(|h| h.matches.len()).sum();
         let focused = self.input_focus == InputFocus::GlobalSearch;
 
-        let query_display = if self.search_query.is_empty() {
-            if focused {
-                "▏ Search across all .md, .txt, and YAML frontmatter...".to_string()
-            } else {
-                "Search across all .md, .txt, and YAML frontmatter...".to_string()
-            }
-        } else if focused {
-            format!("{}▏", self.search_query)
-        } else {
-            self.search_query.clone()
-        };
-
         let preview_note = self
             .search_selected_file
             .as_deref()
@@ -41,7 +29,9 @@ impl MiDWorkspace {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
+            .w_full()
+            .rounded_t(px(11.0))
             .bg(t.bg_canvas)
             .child(
                 // Search header bar
@@ -49,10 +39,12 @@ impl MiDWorkspace {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_shrink_0()
                     .gap(px(12.0))
                     .px(px(18.0))
                     .py(px(12.0))
-                    .bg(t.bg_sidebar)
+                    .rounded_t(px(11.0))
+                    .bg(t.bg_elevated)
                     .border_b_1()
                     .border_color(t.border_subtle)
                     .child(
@@ -91,14 +83,13 @@ impl MiDWorkspace {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
                                             .text_sm()
-                                            .text_color(if self.search_query.is_empty() {
-                                                t.text_muted
-                                            } else {
-                                                t.text_primary
-                                            })
-                                            .child(query_display),
+                                            .child(self.search_query.render_content(
+                                                "Search across all .md, .txt, and YAML frontmatter...",
+                                                focused,
+                                                t,
+                                                px(15.0),
+                                            )),
                                     ),
                             )
                             .when(!self.search_query.is_empty(), |el| {

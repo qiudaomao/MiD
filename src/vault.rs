@@ -5,7 +5,35 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileSortOrder {
+    /// Latest modified first, tie-broken by latest creation date, then name A–Z.
+    ModifiedDesc,
+    /// Latest created first, tie-broken by latest modification date, then name A–Z.
+    CreatedDesc,
+    /// Alphabetical A–Z.
+    NameAsc,
+}
+
+impl FileSortOrder {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ModifiedDesc => "Latest Modified",
+            Self::CreatedDesc => "Latest Created",
+            Self::NameAsc => "Name (A–Z)",
+        }
+    }
+}
+
+fn system_time_to_secs(t: Result<SystemTime, std::io::Error>) -> i64 {
+    t.ok()
+        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
 
 const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024; // Skip >2 MB files during background indexing
 
@@ -40,6 +68,8 @@ pub struct NoteEntry {
     pub file_name: String,
     pub title: String,
     pub kind: NoteKind,
+    pub modified_secs: i64,
+    pub created_secs: i64,
     pub tags: Vec<String>,
     pub frontmatter: Option<Arc<ParsedFrontmatter>>,
     pub content: Arc<str>,
@@ -60,6 +90,8 @@ pub struct FolderNode {
     pub name: String,
     pub rel_path: String,
     pub total_files: usize,
+    pub latest_modified: i64,
+    pub latest_created: i64,
     pub folders: Vec<FolderNode>,
     pub files: Vec<String>, // rel_paths into Vault::notes
 }
@@ -110,6 +142,8 @@ impl Vault {
                 name,
                 rel_path: String::new(),
                 total_files: 0,
+                latest_modified: 0,
+                latest_created: 0,
                 folders: Vec::new(),
                 files: Vec::new(),
             },
@@ -171,12 +205,24 @@ impl Vault {
                 .unwrap_or(&file_name)
                 .to_string();
 
+            let meta = entry.metadata().ok();
+            let modified_secs = meta
+                .as_ref()
+                .map(|m| system_time_to_secs(m.modified()))
+                .unwrap_or(0);
+            let created_secs = meta
+                .as_ref()
+                .map(|m| system_time_to_secs(m.created()))
+                .unwrap_or(modified_secs);
+
             entries.push(NoteEntry {
                 rel_path,
                 abs_path: path.to_path_buf(),
                 file_name,
                 title,
                 kind,
+                modified_secs,
+                created_secs,
                 tags: Vec::new(),
                 frontmatter: None,
                 content: Arc::from(""),
@@ -184,12 +230,17 @@ impl Vault {
             });
         }
 
-        entries.sort_by(|a, b| cmp_ignore_ascii_case(&a.rel_path, &b.rel_path));
         vault.notes = entries;
-        vault.rebuild_note_index();
-        vault.tree = build_folder_tree(&vault.name, &vault.notes);
+        vault.resort(FileSortOrder::ModifiedDesc);
         vault.load_bookmarks();
         vault
+    }
+
+    /// Re-sort vault notes and folder tree according to `order`.
+    pub fn resort(&mut self, order: FileSortOrder) {
+        self.notes.sort_by(|a, b| compare_notes(a, b, order));
+        self.rebuild_note_index();
+        self.tree = build_folder_tree(&self.name, &self.notes, &self.note_index, order);
     }
 
     pub fn indexing_jobs(&self) -> Vec<(String, PathBuf, NoteKind)> {
@@ -373,8 +424,10 @@ impl Vault {
             });
 
         let old_tags = std::mem::replace(&mut self.notes[idx].tags, new_tags.clone());
+        let now_secs = system_time_to_secs(Ok(SystemTime::now()));
         let note = &mut self.notes[idx];
         note.title = title;
+        note.modified_secs = now_secs;
         note.frontmatter = fm.map(Arc::new);
         note.content = Arc::from(new_content.as_str());
         note.content_loaded = true;
@@ -383,7 +436,29 @@ impl Vault {
         Ok(())
     }
 
+    /// Create a unique `Untitled.md` (or `Untitled 2.md`, ...) immediately in the vault root.
+    pub fn create_untitled_note(&mut self, order: FileSortOrder) -> Result<String, String> {
+        let mut candidate = "Untitled.md".to_string();
+        let mut n = 2usize;
+        while self.note_index.contains_key(&candidate) || self.root.join(&candidate).exists() {
+            candidate = format!("Untitled {}.md", n);
+            n += 1;
+        }
+        let stem = candidate.trim_end_matches(".md");
+        let initial = format!("# {}\n\n", stem);
+        self.create_note_with_order(&candidate, &initial, order)
+    }
+
     pub fn create_note(&mut self, rel_path: &str, initial_content: &str) -> Result<String, String> {
+        self.create_note_with_order(rel_path, initial_content, FileSortOrder::ModifiedDesc)
+    }
+
+    pub fn create_note_with_order(
+        &mut self,
+        rel_path: &str,
+        initial_content: &str,
+        order: FileSortOrder,
+    ) -> Result<String, String> {
         let clean_rel = rel_path.trim().trim_start_matches('/').replace('\\', "/");
         if clean_rel.is_empty() {
             return Err("Empty filename".to_string());
@@ -418,25 +493,111 @@ impl Vault {
                         .unwrap_or(&file_name)
                         .to_string()
                 });
+            let now_secs = system_time_to_secs(Ok(SystemTime::now()));
             self.notes.push(NoteEntry {
                 rel_path: clean_rel.clone(),
                 abs_path: abs,
                 file_name,
                 title,
                 kind,
+                modified_secs: now_secs,
+                created_secs: now_secs,
                 tags: tags.clone(),
                 frontmatter: fm.map(Arc::new),
                 content: Arc::from(initial_content),
                 content_loaded: true,
             });
-            self.notes
-                .sort_by(|a, b| cmp_ignore_ascii_case(&a.rel_path, &b.rel_path));
-            self.rebuild_note_index();
-            self.tree = build_folder_tree(&self.name, &self.notes);
+            self.resort(order);
             self.update_note_tags_incremental(&clean_rel, &[], &tags);
         }
 
         Ok(clean_rel)
+    }
+
+    /// Rename a note in-place (preserving its parent folder unless a path is given),
+    /// allowing the user to freely change both filename and extension (e.g. `.md` <-> `.txt`).
+    pub fn rename_note(
+        &mut self,
+        old_rel: &str,
+        new_name_input: &str,
+        order: FileSortOrder,
+    ) -> Result<(String, NoteKind), String> {
+        let trimmed = new_name_input.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            return Err("Filename cannot be empty".to_string());
+        }
+        let &idx = self
+            .note_index
+            .get(old_rel)
+            .ok_or_else(|| format!("Note not found: {}", old_rel))?;
+
+        let new_rel = if trimmed.contains('/') {
+            trimmed.trim_start_matches('/').to_string()
+        } else if let Some((parent, _)) = old_rel.rsplit_once('/') {
+            format!("{}/{}", parent, trimmed)
+        } else {
+            trimmed
+        };
+
+        if new_rel == old_rel {
+            return Ok((new_rel, self.notes[idx].kind));
+        }
+        if self.note_index.contains_key(&new_rel) {
+            return Err(format!("A note named '{}' already exists", new_rel));
+        }
+
+        let old_abs = self.notes[idx].abs_path.clone();
+        let new_abs = self.root.join(&new_rel);
+        if let Some(parent) = new_abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::rename(&old_abs, &new_abs).map_err(|e| format!("Failed to rename: {}", e))?;
+
+        let new_kind = NoteKind::from_path(&new_abs).unwrap_or(NoteKind::PlainText);
+        let new_file_name = new_abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&new_rel)
+            .to_string();
+        let new_stem = new_abs
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&new_file_name)
+            .to_string();
+
+        let old_tags = self.notes[idx].tags.clone();
+        let now_secs = system_time_to_secs(Ok(SystemTime::now()));
+        {
+            let note = &mut self.notes[idx];
+            note.rel_path = new_rel.clone();
+            note.abs_path = new_abs;
+            note.file_name = new_file_name;
+            note.kind = new_kind;
+            note.modified_secs = now_secs;
+            if note.frontmatter.as_ref().and_then(|f| f.title.as_ref()).is_none() {
+                note.title = new_stem;
+            }
+        }
+
+        // Update tag index entries from old_rel -> new_rel
+        for tag in &old_tags {
+            if let Some(list) = self.tags.get_mut(tag) {
+                for p in list.iter_mut() {
+                    if p == old_rel {
+                        *p = new_rel.clone();
+                    }
+                }
+            }
+        }
+
+        // Update bookmarks if bookmarked
+        if self.bookmarks.remove(old_rel) {
+            self.bookmarks.insert(new_rel.clone());
+            self.save_bookmarks();
+        }
+
+        self.resort(order);
+        Ok((new_rel, new_kind))
     }
 
     fn bookmarks_path(&self) -> PathBuf {
@@ -694,11 +855,35 @@ fn collect_folder_paths(node: &FolderNode, out: &mut Vec<String>) {
     }
 }
 
-fn build_folder_tree(root_name: &str, notes: &[NoteEntry]) -> FolderNode {
+fn compare_notes(a: &NoteEntry, b: &NoteEntry, order: FileSortOrder) -> std::cmp::Ordering {
+    match order {
+        FileSortOrder::ModifiedDesc => b
+            .modified_secs
+            .cmp(&a.modified_secs)
+            .then_with(|| b.created_secs.cmp(&a.created_secs))
+            .then_with(|| cmp_ignore_ascii_case(&a.file_name, &b.file_name)),
+        FileSortOrder::CreatedDesc => b
+            .created_secs
+            .cmp(&a.created_secs)
+            .then_with(|| b.modified_secs.cmp(&a.modified_secs))
+            .then_with(|| cmp_ignore_ascii_case(&a.file_name, &b.file_name)),
+        FileSortOrder::NameAsc => cmp_ignore_ascii_case(&a.file_name, &b.file_name)
+            .then_with(|| cmp_ignore_ascii_case(&a.rel_path, &b.rel_path)),
+    }
+}
+
+fn build_folder_tree(
+    root_name: &str,
+    notes: &[NoteEntry],
+    note_index: &HashMap<String, usize>,
+    order: FileSortOrder,
+) -> FolderNode {
     let mut root = FolderNode {
         name: root_name.to_string(),
         rel_path: String::new(),
         total_files: 0,
+        latest_modified: 0,
+        latest_created: 0,
         folders: Vec::new(),
         files: Vec::new(),
     };
@@ -708,7 +893,7 @@ fn build_folder_tree(root_name: &str, notes: &[NoteEntry]) -> FolderNode {
         insert_into_tree(&mut root, &parts, &note.rel_path, "");
     }
 
-    sort_and_count_tree(&mut root);
+    sort_and_count_tree(&mut root, notes, note_index, order);
     root
 }
 
@@ -730,6 +915,8 @@ fn insert_into_tree(node: &mut FolderNode, parts: &[&str], full_rel: &str, prefi
             name: dir_name.to_string(),
             rel_path: next_prefix.clone(),
             total_files: 0,
+            latest_modified: 0,
+            latest_created: 0,
             folders: Vec::new(),
             files: Vec::new(),
         });
@@ -738,17 +925,56 @@ fn insert_into_tree(node: &mut FolderNode, parts: &[&str], full_rel: &str, prefi
     insert_into_tree(child, &parts[1..], full_rel, &next_prefix);
 }
 
-fn sort_and_count_tree(node: &mut FolderNode) -> usize {
-    node.folders
-        .sort_by(|a, b| cmp_ignore_ascii_case(&a.name, &b.name));
-    node.files
-        .sort_by(|a, b| cmp_ignore_ascii_case(a, b));
+fn sort_and_count_tree(
+    node: &mut FolderNode,
+    notes: &[NoteEntry],
+    note_index: &HashMap<String, usize>,
+    order: FileSortOrder,
+) -> (usize, i64, i64) {
     let mut total = node.files.len();
-    for f in &mut node.folders {
-        total += sort_and_count_tree(f);
+    let mut max_mod = 0i64;
+    let mut max_cre = 0i64;
+
+    for rel in &node.files {
+        if let Some(&idx) = note_index.get(rel) {
+            max_mod = max_mod.max(notes[idx].modified_secs);
+            max_cre = max_cre.max(notes[idx].created_secs);
+        }
     }
+    for f in &mut node.folders {
+        let (sub_total, sub_mod, sub_cre) = sort_and_count_tree(f, notes, note_index, order);
+        total += sub_total;
+        max_mod = max_mod.max(sub_mod);
+        max_cre = max_cre.max(sub_cre);
+    }
+
+    node.files.sort_by(|a, b| {
+        let na = note_index.get(a).and_then(|&i| notes.get(i));
+        let nb = note_index.get(b).and_then(|&i| notes.get(i));
+        match (na, nb) {
+            (Some(a), Some(b)) => compare_notes(a, b, order),
+            _ => cmp_ignore_ascii_case(a, b),
+        }
+    });
+
+    node.folders.sort_by(|a, b| match order {
+        FileSortOrder::ModifiedDesc => b
+            .latest_modified
+            .cmp(&a.latest_modified)
+            .then_with(|| b.latest_created.cmp(&a.latest_created))
+            .then_with(|| cmp_ignore_ascii_case(&a.name, &b.name)),
+        FileSortOrder::CreatedDesc => b
+            .latest_created
+            .cmp(&a.latest_created)
+            .then_with(|| b.latest_modified.cmp(&a.latest_modified))
+            .then_with(|| cmp_ignore_ascii_case(&a.name, &b.name)),
+        FileSortOrder::NameAsc => cmp_ignore_ascii_case(&a.name, &b.name),
+    });
+
     node.total_files = total;
-    total
+    node.latest_modified = max_mod;
+    node.latest_created = max_cre;
+    (total, max_mod, max_cre)
 }
 
 #[cfg(test)]
@@ -803,6 +1029,17 @@ mod tests {
             .unwrap();
         assert!(!vault.tags.contains_key("fast"));
         assert!(vault.tags.contains_key("updated"));
+
+        // Instant untitled creation + rename changing extension (.md -> .txt)
+        let created = vault.create_untitled_note(FileSortOrder::ModifiedDesc).unwrap();
+        assert_eq!(created, "Untitled.md");
+        let (renamed, kind) = vault
+            .rename_note(&created, "scratch.txt", FileSortOrder::ModifiedDesc)
+            .unwrap();
+        assert_eq!(renamed, "scratch.txt");
+        assert_eq!(kind, NoteKind::PlainText);
+        assert!(vault.note("scratch.txt").is_some());
+        assert!(vault.note("Untitled.md").is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -7,27 +7,24 @@ use gpui::*;
 impl MiDWorkspace {
     pub fn render_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        // Uses pre-cached results — zero fuzzy scoring on render/hover/arrow keys!
         let items = &self.palette_results;
         let selected = self.palette_selected.min(items.len().saturating_sub(1));
-        let trimmed = self.palette_query.trim();
+        let trimmed = self.palette_query.text.trim();
         let active_prefix = trimmed.chars().next().filter(|c| matches!(c, '>' | '#' | '@'));
-
-        let query_display = if self.palette_query.is_empty() {
-            "Type file name, >action, #tag, or @todo...".to_string()
-        } else {
-            format!("{}▏", self.palette_query)
-        };
 
         div()
             .id("palette-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .justify_center()
             .items_start()
             .pt(px(64.0))
-            .bg(rgba(0x00000080))
+            .bg(rgba(0x00000072))
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_palette();
                 cx.notify();
@@ -40,22 +37,27 @@ impl MiDWorkspace {
                     .w(px(620.0))
                     .max_h(px(490.0))
                     .rounded(px(12.0))
-                    .bg(t.bg_elevated)
+                    .bg(t.bg_canvas)
                     .border_1()
                     .border_color(t.border_strong)
                     .shadow_lg()
-                    .overflow_hidden()
+                    .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                     }))
                     .child(
-                        // Input bar
+                        // Top input bar with matching rounded top corners (zero corner bleed!)
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .px(px(14.0))
                             .py(px(12.0))
+                            .rounded_t(px(11.0))
+                            .bg(t.bg_canvas)
                             .border_b_1()
                             .border_color(t.border_subtle)
                             .child(
@@ -65,32 +67,28 @@ impl MiDWorkspace {
                                     .gap(px(8.0))
                                     .flex_1()
                                     .min_w_0()
+                                    .text_sm()
+                                    .cursor_text()
                                     .child(icon(Icon::Search, px(15.0), t.accent_primary))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .text_color(if self.palette_query.is_empty() {
-                                                t.text_muted
-                                            } else {
-                                                t.text_primary
-                                            })
-                                            .child(query_display),
-                                    ),
+                                    .child(self.palette_query.render_content(
+                                        "Type file name, >action, #tag, or @todo...",
+                                        true,
+                                        t,
+                                        px(16.0),
+                                    )),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_shrink_0()
                                     .gap(px(6.0))
                                     .when(!self.palette_query.is_empty(), |el| {
                                         el.child(
                                             div()
                                                 .id("pal-clear")
                                                 .px(px(5.0))
-                                                .py(px(1.0))
+                                                .py(px(1.5))
                                                 .rounded(px(4.0))
                                                 .hover(|s| s.bg(t.bg_hover))
                                                 .cursor_pointer()
@@ -110,7 +108,7 @@ impl MiDWorkspace {
                                             .px(px(6.0))
                                             .py(px(2.0))
                                             .rounded(px(4.0))
-                                            .bg(t.bg_sidebar)
+                                            .bg(t.bg_elevated)
                                             .border_1()
                                             .border_color(t.border_subtle)
                                             .text_xs()
@@ -127,7 +125,7 @@ impl MiDWorkspace {
                             .gap(px(5.0))
                             .px(px(12.0))
                             .py(px(6.0))
-                            .bg(t.bg_sidebar)
+                            .bg(t.bg_elevated)
                             .border_b_1()
                             .border_color(t.border_subtle)
                             .children(
@@ -159,14 +157,16 @@ impl MiDWorkspace {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let stripped = this
                                                 .palette_query
+                                                .text
                                                 .trim_start_matches(['>', '#', '@'])
                                                 .trim_start()
                                                 .to_string();
-                                            this.palette_query = if insert_pfx.is_empty() {
+                                            let next = if insert_pfx.is_empty() {
                                                 stripped
                                             } else {
                                                 format!("{}{}", insert_pfx, stripped)
                                             };
+                                            this.palette_query.set_text(next);
                                             this.palette_selected = 0;
                                             this.refresh_palette_results();
                                             this.palette_scroll_handle.scroll_to_item(0);
@@ -177,14 +177,16 @@ impl MiDWorkspace {
                             ),
                     )
                     .child(
-                        // Results list with ScrollHandle tracking
+                        // Results list with ScrollHandle tracking (occluded from background scroll!)
                         div()
                             .id("palette-results")
                             .flex()
                             .flex_col()
                             .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.palette_scroll_handle)
+                            .bg(t.bg_canvas)
                             .p(px(6.0))
                             .gap(px(2.0))
                             .when(items.is_empty(), |el| {
@@ -269,6 +271,7 @@ impl MiDWorkspace {
                                         div()
                                             .flex()
                                             .items_center()
+                                            .flex_shrink_0()
                                             .gap(px(6.0))
                                             .pl(px(8.0))
                                             .when(!item.shortcut.is_empty(), |el| {
@@ -277,7 +280,7 @@ impl MiDWorkspace {
                                                         .px(px(6.0))
                                                         .py(px(1.5))
                                                         .rounded(px(4.0))
-                                                        .bg(t.bg_sidebar)
+                                                        .bg(t.bg_elevated)
                                                         .border_1()
                                                         .border_color(t.border_subtle)
                                                         .font_family("monospace")
@@ -301,20 +304,21 @@ impl MiDWorkspace {
                             })),
                     )
                     .child(
-                        // Footer hints
+                        // Footer with matching bottom rounded corners (zero corner bleed!)
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .px(px(12.0))
-                            .py(px(6.0))
-                            .bg(t.bg_sidebar)
+                            .py(px(7.0))
+                            .rounded_b(px(11.0))
+                            .bg(t.bg_elevated)
                             .border_t_1()
                             .border_color(t.border_subtle)
                             .text_size(px(10.5))
                             .text_color(t.text_muted)
                             .child(format!("{} result(s)", items.len()))
-                            .child("↑↓ Navigate  ·  ↵ Open  ·  Esc Close"),
+                            .child("↑↓ Navigate  ·  ←→ Cursor  ·  ↵ Open  ·  Esc Close"),
                     ),
             )
     }

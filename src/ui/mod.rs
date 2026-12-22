@@ -16,9 +16,10 @@ use crate::search::{
     FileSearchHit, PaletteAction, PaletteItem, PaletteItemKind, SearchOptions,
     build_search_snapshot, fuzzy_score_lower, global_search_snapshot, query_palette,
 };
+use crate::text_input::TextInputState;
 use crate::theme::{Theme, ThemeMode};
 use crate::todo::{TimelineZoom, TodoColor, TodoItem, TodoSort, TodoStore, parse_start_time_input};
-use crate::vault::{FolderNode, NoteKind, Vault, index_notes_batch};
+use crate::vault::{FileSortOrder, FolderNode, NoteKind, Vault, index_notes_batch};
 use crate::vim::{VimBuffer, VimCommandResult, VimMode};
 use chrono::Local;
 use gpui::prelude::FluentBuilder;
@@ -81,7 +82,7 @@ pub enum InputFocus {
     Palette,
     GlobalSearch,
     SidebarFilter,
-    NewNoteName,
+    RenameNote,
     TodoTitle,
     TodoCategory,
     TodoStartTime,
@@ -373,10 +374,10 @@ impl OpenTab {
 }
 
 pub struct TodoDraft {
-    pub title: String,
-    pub category: String,
-    pub start_input: String,
-    pub custom_tag: String,
+    pub title: TextInputState,
+    pub category: TextInputState,
+    pub start_input: TextInputState,
+    pub custom_tag: TextInputState,
     pub color: TodoColor,
     pub tags: Vec<String>,
 }
@@ -384,10 +385,10 @@ pub struct TodoDraft {
 impl Default for TodoDraft {
     fn default() -> Self {
         Self {
-            title: String::new(),
-            category: "Work".to_string(),
-            start_input: "now".to_string(),
-            custom_tag: String::new(),
+            title: TextInputState::default(),
+            category: TextInputState::new("Work"),
+            start_input: TextInputState::new("now"),
+            custom_tag: TextInputState::default(),
             color: TodoColor::Blue,
             tags: vec!["Important".to_string()],
         }
@@ -407,7 +408,8 @@ pub struct MiDWorkspace {
     pub nav: ActiveNav,
     pub sidebar_tab: SidebarTab,
     pub sidebar_visible: bool,
-    pub sidebar_filter: String,
+    pub sidebar_filter: TextInputState,
+    pub file_sort: FileSortOrder,
     pub sidebar_rows: Vec<SidebarRow>,
     pub sidebar_scroll_handle: UniformListScrollHandle,
     pub editor_mode: EditorMode,
@@ -416,8 +418,8 @@ pub struct MiDWorkspace {
 
     pub collapsed_folders: BTreeSet<String>,
     pub selected_tag: Option<String>,
-    pub new_note_ext: Option<&'static str>,
-    pub new_note_input: String,
+    pub rename_target: Option<String>,
+    pub rename_input: TextInputState,
 
     pub tabs: Vec<OpenTab>,
     pub active_tab: Option<usize>,
@@ -426,7 +428,7 @@ pub struct MiDWorkspace {
 
     // Command Palette (Cmd+Shift+P)
     pub palette_open: bool,
-    pub palette_query: String,
+    pub palette_query: TextInputState,
     pub palette_selected: usize,
     pub palette_results: Vec<PaletteItem>,
     pub palette_scroll_handle: ScrollHandle,
@@ -434,7 +436,7 @@ pub struct MiDWorkspace {
     // Global Search (Cmd+Shift+F)
     pub search_gen: u64,
     pub search_loading: bool,
-    pub search_query: String,
+    pub search_query: TextInputState,
     pub search_opts: SearchOptions,
     pub search_hits: Vec<FileSearchHit>,
     pub search_error: Option<String>,
@@ -496,7 +498,8 @@ impl MiDWorkspace {
             nav: ActiveNav::Notes,
             sidebar_tab: SidebarTab::Files,
             sidebar_visible: true,
-            sidebar_filter: String::new(),
+            sidebar_filter: TextInputState::default(),
+            file_sort: FileSortOrder::ModifiedDesc,
             sidebar_rows: Vec::new(),
             sidebar_scroll_handle: UniformListScrollHandle::new(),
             editor_mode: EditorMode::Dual,
@@ -504,20 +507,20 @@ impl MiDWorkspace {
             yaml_collapsed: false,
             collapsed_folders: BTreeSet::new(),
             selected_tag: None,
-            new_note_ext: None,
-            new_note_input: String::new(),
+            rename_target: None,
+            rename_input: TextInputState::default(),
             tabs: Vec::new(),
             active_tab: None,
             preview_parse_gen: 0,
             preview_dragging: false,
             palette_open: false,
-            palette_query: String::new(),
+            palette_query: TextInputState::default(),
             palette_selected: 0,
             palette_results: Vec::new(),
             palette_scroll_handle: ScrollHandle::new(),
             search_gen: 0,
             search_loading: false,
-            search_query: String::new(),
+            search_query: TextInputState::default(),
             search_opts: SearchOptions::default(),
             search_hits: Vec::new(),
             search_error: None,
@@ -574,7 +577,7 @@ impl MiDWorkspace {
     /// Rebuild cached flattened sidebar rows for O(visible) `uniform_list` rendering.
     pub fn rebuild_sidebar_rows(&mut self) {
         self.sidebar_rows.clear();
-        let filter = self.sidebar_filter.trim().to_lowercase();
+        let filter = self.sidebar_filter.text.trim().to_lowercase();
         if filter.is_empty() {
             flatten_folder_node(
                 &self.vault.tree,
@@ -609,17 +612,41 @@ impl MiDWorkspace {
         }
     }
 
-    pub fn collapse_all_folders(&mut self) {
-        self.collapsed_folders.clear();
-        for f in self.vault.all_folder_paths() {
-            self.collapsed_folders.insert(f);
-        }
+    pub fn set_file_sort(&mut self, order: FileSortOrder, cx: &mut Context<Self>) {
+        self.file_sort = order;
+        self.vault.resort(order);
         self.rebuild_sidebar_rows();
+        self.notify_toast(format!("Sorted by {}", order.label()), cx);
     }
 
-    pub fn expand_all_folders(&mut self) {
-        self.collapsed_folders.clear();
-        self.rebuild_sidebar_rows();
+    pub fn show_sort_menu(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let entries = [
+            NativeMenuEntry::checked_item(
+                1,
+                "Latest Modified",
+                self.file_sort == FileSortOrder::ModifiedDesc,
+            ),
+            NativeMenuEntry::checked_item(
+                2,
+                "Latest Created",
+                self.file_sort == FileSortOrder::CreatedDesc,
+            ),
+            NativeMenuEntry::checked_item(
+                3,
+                "Name (A–Z)",
+                self.file_sort == FileSortOrder::NameAsc,
+            ),
+        ];
+        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
+            let next = match chosen {
+                1 => FileSortOrder::ModifiedDesc,
+                2 => FileSortOrder::CreatedDesc,
+                3 => FileSortOrder::NameAsc,
+                _ => return,
+            };
+            self.set_file_sort(next, cx);
+            cx.notify();
+        }
     }
 
     pub fn toggle_folder_collapsed(&mut self, rel: &str) {
@@ -632,7 +659,7 @@ impl MiDWorkspace {
     }
 
     pub fn refresh_palette_results(&mut self) {
-        self.palette_results = query_palette(&self.vault, &self.todos, &self.palette_query);
+        self.palette_results = query_palette(&self.vault, &self.todos, &self.palette_query.text);
         if self.palette_results.is_empty() {
             self.palette_selected = 0;
         } else {
@@ -970,7 +997,7 @@ impl MiDWorkspace {
     pub fn run_global_search(&mut self, debounced: bool, cx: &mut Context<Self>) {
         self.search_gen = self.search_gen.wrapping_add(1);
         let search_id = self.search_gen;
-        let query = self.search_query.clone();
+        let query = self.search_query.text.clone();
         if query.trim().is_empty() {
             self.search_hits.clear();
             self.search_error = None;
@@ -1043,54 +1070,100 @@ impl MiDWorkspace {
         }
     }
 
-    pub fn start_new_note(&mut self, ext: &'static str) {
+    /// Immediately create a new `Untitled.md` note on disk, open it, and enter inline rename mode
+    /// in the sidebar so the user can edit both filename and extension (no popup dialog!).
+    pub fn create_and_rename_note(&mut self, cx: &mut Context<Self>) {
         self.nav = ActiveNav::Notes;
         self.sidebar_visible = true;
         self.sidebar_tab = SidebarTab::Files;
-        self.new_note_ext = Some(ext);
-        self.new_note_input.clear();
-        self.input_focus = InputFocus::NewNoteName;
-    }
+        self.sidebar_filter.clear();
 
-    pub fn commit_new_note(&mut self, cx: &mut Context<Self>) {
-        let Some(ext) = self.new_note_ext.take() else {
-            return;
-        };
-        let raw = self.new_note_input.trim().to_string();
-        self.new_note_input.clear();
-        self.input_focus = InputFocus::Editor;
-
-        if raw.is_empty() {
-            return;
-        }
-        let rel = if raw.contains('.') {
-            raw
-        } else {
-            format!("{}.{}", raw, ext)
-        };
-        let initial = if ext == "md" {
-            let stem = rel
-                .rsplit('/')
-                .next()
-                .unwrap_or(&rel)
-                .trim_end_matches(".md");
-            format!(
-                "---\ntitle: {}\ncreated: {}\ntags:\n  - note\n---\n\n# {}\n\n",
-                stem,
-                Local::now().format("%Y-%m-%d"),
-                stem
-            )
-        } else {
-            String::new()
-        };
-
-        match self.vault.create_note(&rel, &initial) {
-            Ok(created) => {
+        match self.vault.create_untitled_note(self.file_sort) {
+            Ok(created_rel) => {
                 self.rebuild_sidebar_rows();
-                self.open_note(&created, None);
-                self.notify_toast(format!("Created {}", created), cx);
+                self.open_note(&created_rel, None);
+                self.start_renaming(&created_rel);
+                if let Some(row_idx) = self.sidebar_rows.iter().position(|r| {
+                    matches!(r, SidebarRow::File { rel_path, .. } if rel_path == &created_rel)
+                }) {
+                    self.sidebar_scroll_handle
+                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                }
             }
             Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
+    /// Enter inline rename mode for an existing sidebar note, pre-selecting the stem while
+    /// keeping the extension (`.md`, `.txt`, etc.) fully editable.
+    pub fn start_renaming(&mut self, rel_path: &str) {
+        self.nav = ActiveNav::Notes;
+        self.sidebar_visible = true;
+        self.sidebar_tab = SidebarTab::Files;
+        let fname = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+        let stem_chars = fname
+            .rfind('.')
+            .map(|dot_byte| fname[..dot_byte].chars().count())
+            .unwrap_or_else(|| fname.chars().count());
+        self.rename_target = Some(rel_path.to_string());
+        self.rename_input
+            .set_text_with_selection(fname, 0, stem_chars);
+        self.input_focus = InputFocus::RenameNote;
+    }
+
+    pub fn cancel_rename(&mut self) {
+        self.rename_target = None;
+        self.rename_input.clear();
+        self.input_focus = InputFocus::Editor;
+    }
+
+    pub fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(old_rel) = self.rename_target.take() else {
+            return;
+        };
+        let new_name = self.rename_input.text.trim().to_string();
+        self.rename_input.clear();
+        self.input_focus = InputFocus::Editor;
+
+        if new_name.is_empty() {
+            return;
+        }
+        match self.vault.rename_note(&old_rel, &new_name, self.file_sort) {
+            Ok((new_rel, new_kind)) => {
+                for tab in &mut self.tabs {
+                    if tab.rel_path == old_rel {
+                        tab.rel_path = new_rel.clone();
+                        tab.kind = new_kind;
+                        tab.cached_meta_version = 0;
+                        tab.cached_blocks_version = 0;
+                        tab.ensure_meta_cache();
+                        if self.editor_mode != EditorMode::Edit {
+                            let vault = &self.vault;
+                            tab.ensure_preview_cache(vault);
+                        }
+                    }
+                }
+                self.rebuild_sidebar_rows();
+                if new_rel != old_rel {
+                    self.notify_toast(format!("Renamed to {}", new_rel), cx);
+                }
+            }
+            Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
+    /// Helper returning mutable access to whichever single-line `TextInputState` is currently focused.
+    fn focused_text_input_mut(&mut self) -> Option<&mut TextInputState> {
+        match self.input_focus {
+            InputFocus::Palette => Some(&mut self.palette_query),
+            InputFocus::GlobalSearch => Some(&mut self.search_query),
+            InputFocus::SidebarFilter => Some(&mut self.sidebar_filter),
+            InputFocus::RenameNote => Some(&mut self.rename_input),
+            InputFocus::TodoTitle => Some(&mut self.todo_draft.title),
+            InputFocus::TodoCategory => Some(&mut self.todo_draft.category),
+            InputFocus::TodoStartTime => Some(&mut self.todo_draft.start_input),
+            InputFocus::TodoCustomTag => Some(&mut self.todo_draft.custom_tag),
+            InputFocus::Editor => None,
         }
     }
 
@@ -1142,6 +1215,14 @@ impl MiDWorkspace {
     }
 
     pub fn handle_copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(inp) = self.focused_text_input_mut() {
+            let text = inp.selected_text().unwrap_or_else(|| inp.text.clone());
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.notify_toast("Copied", cx);
+            }
+            return;
+        }
         if self.nav == ActiveNav::Notes {
             if let Some(selected) = self.active_tab_ref().and_then(|t| t.selected_preview_text()) {
                 cx.write_to_clipboard(ClipboardItem::new_string(selected));
@@ -1166,38 +1247,53 @@ impl MiDWorkspace {
                     if let Some(line) = tab.buffer.lines.get(tab.buffer.row) {
                         cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
                         self.notify_toast("Copied line", cx);
-                        return;
                     }
                 }
             }
         }
-        match self.input_focus {
-            InputFocus::GlobalSearch if !self.search_query.is_empty() => {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.search_query.clone()));
-                self.notify_toast("Copied search query", cx);
-            }
-            InputFocus::SidebarFilter if !self.sidebar_filter.is_empty() => {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.sidebar_filter.clone()));
-                self.notify_toast("Copied filter", cx);
-            }
-            InputFocus::Palette if !self.palette_query.is_empty() => {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.palette_query.clone()));
-                self.notify_toast("Copied query", cx);
-            }
-            _ => {}
-        }
     }
 
     pub fn handle_cut(&mut self, cx: &mut Context<Self>) {
-        if self.nav == ActiveNav::Notes
-            && self.input_focus == InputFocus::Editor
-            && self.editor_mode != EditorMode::View
-        {
+        if self.input_focus != InputFocus::Editor {
+            let focus = self.input_focus;
+            if let Some(inp) = self.focused_text_input_mut() {
+                let text = if let Some(sel) = inp.selected_text() {
+                    inp.delete_selection();
+                    sel
+                } else {
+                    let all = inp.text.clone();
+                    inp.clear();
+                    all
+                };
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if focus == InputFocus::Palette {
+                        self.palette_selected = 0;
+                        self.refresh_palette_results();
+                    } else if focus == InputFocus::GlobalSearch {
+                        self.run_global_search(true, cx);
+                    } else if focus == InputFocus::SidebarFilter {
+                        self.rebuild_sidebar_rows();
+                    }
+                }
+            }
+            return;
+        }
+        if self.nav == ActiveNav::Notes && self.editor_mode != EditorMode::View {
             if let Some(idx) = self.active_tab {
-                if let Some(line) = self.tabs[idx].buffer.lines.get(self.tabs[idx].buffer.row).cloned() {
+                if let Some(line) = self.tabs[idx]
+                    .buffer
+                    .lines
+                    .get(self.tabs[idx].buffer.row)
+                    .cloned()
+                {
                     cx.write_to_clipboard(ClipboardItem::new_string(line));
-                    self.tabs[idx].buffer.handle_key_ext("d", Some("d"), false, false, false);
-                    self.tabs[idx].buffer.handle_key_ext("d", Some("d"), false, false, false);
+                    self.tabs[idx]
+                        .buffer
+                        .handle_key_ext("d", Some("d"), false, false, false);
+                    self.tabs[idx]
+                        .buffer
+                        .handle_key_ext("d", Some("d"), false, false, false);
                     self.sync_active_tab_after_edit(cx);
                     self.notify_toast("Cut line", cx);
                 }
@@ -1206,6 +1302,10 @@ impl MiDWorkspace {
     }
 
     pub fn handle_select_all(&mut self) {
+        if let Some(inp) = self.focused_text_input_mut() {
+            inp.select_all();
+            return;
+        }
         if self.nav == ActiveNav::Notes {
             let mode = self.editor_mode;
             if let Some(tab) = self.active_tab_mut() {
@@ -1414,8 +1514,9 @@ impl MiDWorkspace {
         let is_bookmarked = self.vault.bookmarks.contains(rel_path);
         let entries = [
             NativeMenuEntry::item(1, "Open Note", "", true),
+            NativeMenuEntry::item(2, "Rename…", "", true),
             NativeMenuEntry::item(
-                2,
+                3,
                 if is_bookmarked {
                     "Remove Bookmark"
                 } else {
@@ -1425,17 +1526,17 @@ impl MiDWorkspace {
                 true,
             ),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(3, "Copy Relative Path", "", true),
-            NativeMenuEntry::item(4, "Reveal in Finder", "", true),
+            NativeMenuEntry::item(4, "Copy Relative Path", "", true),
+            NativeMenuEntry::item(5, "Reveal in Finder", "", true),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(5, "New Markdown Note", "n", true),
-            NativeMenuEntry::item(6, "New Plain Text Note", "", true),
+            NativeMenuEntry::item(6, "New Note", "n", true),
         ];
 
         if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
             match chosen {
                 1 => self.open_note(rel_path, None),
-                2 => {
+                2 => self.start_renaming(rel_path),
+                3 => {
                     let added = self.vault.toggle_bookmark(rel_path);
                     self.notify_toast(
                         if added {
@@ -1446,17 +1547,16 @@ impl MiDWorkspace {
                         cx,
                     );
                 }
-                3 => {
+                4 => {
                     cx.write_to_clipboard(ClipboardItem::new_string(rel_path.to_string()));
                     self.notify_toast("Copied relative path", cx);
                 }
-                4 => {
+                5 => {
                     if let Some(note) = self.vault.note(rel_path) {
                         reveal_in_file_manager(&note.abs_path);
                     }
                 }
-                5 => self.start_new_note("md"),
-                6 => self.start_new_note("txt"),
+                6 => self.create_and_rename_note(cx),
                 _ => {}
             }
             cx.notify();
@@ -1467,26 +1567,22 @@ impl MiDWorkspace {
         if self.input_focus != InputFocus::Editor {
             if let Some(text) = read_clipboard_text(cx) {
                 let single = text.replace(['\r', '\n'], " ");
-                match self.input_focus {
+                let focus = self.input_focus;
+                if let Some(inp) = self.focused_text_input_mut() {
+                    inp.insert_str(&single);
+                }
+                match focus {
                     InputFocus::Palette => {
-                        self.palette_query.push_str(&single);
                         self.palette_selected = 0;
                         self.refresh_palette_results();
                     }
                     InputFocus::GlobalSearch => {
-                        self.search_query.push_str(&single);
                         self.run_global_search(true, cx);
                     }
                     InputFocus::SidebarFilter => {
-                        self.sidebar_filter.push_str(&single);
                         self.rebuild_sidebar_rows();
                     }
-                    InputFocus::NewNoteName => self.new_note_input.push_str(&single),
-                    InputFocus::TodoTitle => self.todo_draft.title.push_str(&single),
-                    InputFocus::TodoCategory => self.todo_draft.category.push_str(&single),
-                    InputFocus::TodoStartTime => self.todo_draft.start_input.push_str(&single),
-                    InputFocus::TodoCustomTag => self.todo_draft.custom_tag.push_str(&single),
-                    InputFocus::Editor => {}
+                    _ => {}
                 }
             }
             return;
@@ -1550,20 +1646,21 @@ impl MiDWorkspace {
     }
 
     pub fn add_todo_from_draft(&mut self, cx: &mut Context<Self>) {
-        let title = self.todo_draft.title.trim().to_string();
+        let title = self.todo_draft.title.text.trim().to_string();
         if title.is_empty() {
             self.notify_toast("Enter a todo title first", cx);
             return;
         }
         let now = Local::now();
-        let start_time = parse_start_time_input(&self.todo_draft.start_input, now).unwrap_or(now);
-        let category = if self.todo_draft.category.trim().is_empty() {
+        let start_time =
+            parse_start_time_input(&self.todo_draft.start_input.text, now).unwrap_or(now);
+        let category = if self.todo_draft.category.text.trim().is_empty() {
             "General".to_string()
         } else {
-            self.todo_draft.category.trim().to_string()
+            self.todo_draft.category.text.trim().to_string()
         };
         let mut tags = self.todo_draft.tags.clone();
-        let extra = self.todo_draft.custom_tag.trim().trim_start_matches('#');
+        let extra = self.todo_draft.custom_tag.text.trim().trim_start_matches('#');
         if !extra.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(extra)) {
             tags.push(extra.to_string());
         }
@@ -1593,8 +1690,9 @@ impl MiDWorkspace {
             PaletteItemKind::Action(act) => match act {
                 PaletteAction::OpenVault => self.open_vault_dialog(cx),
                 PaletteAction::PickAssetsFolder => self.pick_assets_folder_dialog(cx),
-                PaletteAction::NewMarkdownNote => self.start_new_note("md"),
-                PaletteAction::NewPlainTextNote => self.start_new_note("txt"),
+                PaletteAction::NewMarkdownNote | PaletteAction::NewPlainTextNote => {
+                    self.create_and_rename_note(cx)
+                }
                 PaletteAction::ModeEdit => self.set_editor_mode(EditorMode::Edit),
                 PaletteAction::ModeDual => self.set_editor_mode(EditorMode::Dual),
                 PaletteAction::ModeView => self.set_editor_mode(EditorMode::View),
@@ -1653,13 +1751,14 @@ impl MiDWorkspace {
                 }
             }
         }
-        // Let GPUI's menu action bindings handle remaining primary-modifier shortcuts cleanly
-        if primary {
+        // Allow Cmd+Left/Right/Backspace/Delete inside single-line text inputs; other primary shortcuts go to actions
+        let is_text_nav = matches!(key, "left" | "right" | "backspace" | "delete" | "home" | "end");
+        if primary && !(is_text_nav && self.input_focus != InputFocus::Editor) {
             return;
         }
 
         if self.palette_open {
-            self.handle_palette_key(key, key_char, cx);
+            self.handle_palette_key(key, key_char, mods, cx);
             cx.notify();
             return;
         }
@@ -1687,7 +1786,7 @@ impl MiDWorkspace {
                         let ln = hit.matches.first().map(|m| m.line_number);
                         self.open_note(&rel, ln);
                     }
-                } else if apply_text_input_key(&mut self.search_query, key, key_char) {
+                } else if self.search_query.handle_key(key, key_char, mods) {
                     self.run_global_search(true, cx);
                 }
                 cx.notify();
@@ -1702,20 +1801,18 @@ impl MiDWorkspace {
                         let rel = rel_path.clone();
                         self.open_note(&rel, None);
                     }
-                } else if apply_text_input_key(&mut self.sidebar_filter, key, key_char) {
+                } else if self.sidebar_filter.handle_key(key, key_char, mods) {
                     self.rebuild_sidebar_rows();
                 }
                 cx.notify();
             }
-            InputFocus::NewNoteName => {
+            InputFocus::RenameNote => {
                 if key == "escape" {
-                    self.new_note_ext = None;
-                    self.new_note_input.clear();
-                    self.input_focus = InputFocus::Editor;
+                    self.cancel_rename();
                 } else if key == "enter" {
-                    self.commit_new_note(cx);
+                    self.commit_rename(cx);
                 } else {
-                    apply_text_input_key(&mut self.new_note_input, key, key_char);
+                    self.rename_input.handle_key(key, key_char, mods);
                 }
                 cx.notify();
             }
@@ -1727,7 +1824,7 @@ impl MiDWorkspace {
                 } else if key == "escape" {
                     self.input_focus = InputFocus::Editor;
                 } else {
-                    apply_text_input_key(&mut self.todo_draft.title, key, key_char);
+                    self.todo_draft.title.handle_key(key, key_char, mods);
                 }
                 cx.notify();
             }
@@ -1739,7 +1836,7 @@ impl MiDWorkspace {
                 } else if key == "escape" {
                     self.input_focus = InputFocus::Editor;
                 } else {
-                    apply_text_input_key(&mut self.todo_draft.category, key, key_char);
+                    self.todo_draft.category.handle_key(key, key_char, mods);
                 }
                 cx.notify();
             }
@@ -1751,7 +1848,7 @@ impl MiDWorkspace {
                 } else if key == "escape" {
                     self.input_focus = InputFocus::Editor;
                 } else {
-                    apply_text_input_key(&mut self.todo_draft.start_input, key, key_char);
+                    self.todo_draft.start_input.handle_key(key, key_char, mods);
                 }
                 cx.notify();
             }
@@ -1763,7 +1860,7 @@ impl MiDWorkspace {
                 } else if key == "escape" {
                     self.input_focus = InputFocus::Editor;
                 } else {
-                    apply_text_input_key(&mut self.todo_draft.custom_tag, key, key_char);
+                    self.todo_draft.custom_tag.handle_key(key, key_char, mods);
                 }
                 cx.notify();
             }
@@ -1809,7 +1906,13 @@ impl MiDWorkspace {
         }
     }
 
-    fn handle_palette_key(&mut self, key: &str, key_char: Option<&str>, cx: &mut Context<Self>) {
+    fn handle_palette_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        mods: &Modifiers,
+        cx: &mut Context<Self>,
+    ) {
         match key {
             "escape" => self.close_palette(),
             "up" => {
@@ -1831,7 +1934,7 @@ impl MiDWorkspace {
                 }
             }
             _ => {
-                if apply_text_input_key(&mut self.palette_query, key, key_char) {
+                if self.palette_query.handle_key(key, key_char, mods) {
                     self.palette_selected = 0;
                     self.refresh_palette_results();
                     self.palette_scroll_handle.scroll_to_item(0);
@@ -2131,148 +2234,6 @@ impl MiDWorkspace {
             .child(label)
     }
 
-    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let (active_todos, _) = self.todos.completion_stats();
-
-        div()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .items_center()
-            .w(px(52.0))
-            .h_full()
-            .pt(px(4.0))
-            .pb(px(12.0))
-            // Transparent over macOS NSVisualEffectView vibrancy!
-            .border_r_1()
-            .border_color(t.border_glass)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.0))
-                    .w_full()
-                    .child(self.rail_btn(
-                        "rail-notes",
-                        Icon::Notes,
-                        ActiveNav::Notes,
-                        None,
-                        cx,
-                    ))
-                    .child(self.rail_btn(
-                        "rail-todos",
-                        Icon::Todos,
-                        ActiveNav::Todos,
-                        if active_todos > 0 {
-                            Some(active_todos)
-                        } else {
-                            None
-                        },
-                        cx,
-                    ))
-                    .child(self.rail_btn(
-                        "rail-search",
-                        Icon::Search,
-                        ActiveNav::Search,
-                        None,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.0))
-                    .w_full()
-                    .child(self.rail_btn(
-                        "rail-settings",
-                        Icon::Settings,
-                        ActiveNav::Settings,
-                        None,
-                        cx,
-                    )),
-            )
-    }
-
-    fn rail_btn(
-        &self,
-        id: &'static str,
-        ic: Icon,
-        target: ActiveNav,
-        badge: Option<usize>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = self.theme;
-        let active = self.nav == target;
-        div()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w_full()
-            .child(
-                div()
-                    .id(id)
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .rounded(px(9.0))
-                    .cursor_pointer()
-                    .when(active, |el| {
-                        el.bg(t.bg_glass_selected)
-                            .border_1()
-                            .border_color(t.border_glass)
-                    })
-                    .when(!active, |el| el.hover(|s| s.bg(t.bg_glass_hover)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.nav = target;
-                        this.input_focus = match target {
-                            ActiveNav::Search => {
-                                this.run_global_search(false, cx);
-                                InputFocus::GlobalSearch
-                            }
-                            ActiveNav::Todos => InputFocus::TodoTitle,
-                            _ => InputFocus::Editor,
-                        };
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        ic,
-                        px(17.0),
-                        if active {
-                            t.accent_primary
-                        } else {
-                            t.text_secondary
-                        },
-                    ))
-                    .when_some(badge, |el, count| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(2.0))
-                                .right(px(2.0))
-                                .px(px(4.0))
-                                .rounded(px(99.0))
-                                .bg(t.accent_primary)
-                                .text_color(rgb(0xffffff))
-                                .text_size(px(8.5))
-                                .font_weight(FontWeight::BOLD)
-                                .child(if count > 99 {
-                                    "99+".to_string()
-                                } else {
-                                    count.to_string()
-                                }),
-                        )
-                    }),
-            )
-    }
-
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let recent = self.config.recent_vaults.clone();
@@ -2288,7 +2249,7 @@ impl MiDWorkspace {
             (format!("{}+E", mod_key), "Cycle Edit / Dual / View mode"),
             (format!("{}+B", mod_key), "Toggle Sidebar"),
             (format!("{}+S", mod_key), "Save active note"),
-            (format!("{}+N", mod_key), "New Markdown note"),
+            (format!("{}+N", mod_key), "New note (inline rename)"),
             (format!("{}+W", mod_key), "Close active tab"),
             (format!("{}+1..9", mod_key), "Switch to tab 1–9"),
             (format!("{}+D", mod_key), "Toggle Obsidian bookmark"),
@@ -2300,7 +2261,9 @@ impl MiDWorkspace {
         div()
             .id("settings-scroll")
             .flex_1()
-            .h_full()
+            .min_h_0()
+            .w_full()
+            .rounded_t(px(11.0))
             .overflow_y_scroll()
             .bg(t.bg_canvas)
             .p(px(28.0))
@@ -2615,9 +2578,11 @@ impl MiDWorkspace {
             .flex()
             .items_center()
             .justify_between()
+            .flex_shrink_0()
             .h(px(28.0))
             .px(px(12.0))
             .bg(t.bg_elevated)
+            .rounded_b(px(11.0))
             .border_t_1()
             .border_color(t.border_subtle)
             .text_xs()
@@ -2693,7 +2658,7 @@ impl Render for MiDWorkspace {
             crate::macos_vibrancy::update_vibrancy_appearance(window, self.config.dark_mode);
         }
         let t = self.theme;
-        let show_sidebar = self.nav == ActiveNav::Notes && self.sidebar_visible;
+        let show_sidebar = self.sidebar_visible;
 
         div()
             .id("mid-root")
@@ -2716,11 +2681,11 @@ impl Render for MiDWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::NewMarkdownNote, _, cx| {
-                this.start_new_note("md");
+                this.create_and_rename_note(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::NewPlainTextNote, _, cx| {
-                this.start_new_note("txt");
+                this.create_and_rename_note(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::OpenVault, _, cx| {
@@ -2889,10 +2854,9 @@ impl Render for MiDWorkspace {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.render_rail(cx))
                     .when(show_sidebar, |el| el.child(self.render_sidebar(cx)))
                     .child(
-                        // Retty-style lifted floating content card over the frosted vibrancy shell
+                        // Retty-style lifted floating content card over frosted macOS vibrancy
                         div()
                             .flex()
                             .flex_col()
@@ -2902,20 +2866,20 @@ impl Render for MiDWorkspace {
                             .pt(px(2.0))
                             .pr(px(10.0))
                             .pb(px(10.0))
-                            .pl(if show_sidebar { px(4.0) } else { px(10.0) })
+                            .pl(if show_sidebar { px(2.0) } else { px(10.0) })
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .flex_1()
                                     .min_w_0()
+                                    .min_h_0()
                                     .h_full()
                                     .bg(t.bg_canvas)
                                     .rounded(px(12.0))
                                     .border_1()
                                     .border_color(t.card_border)
                                     .shadow(t.card_shadow())
-                                    .overflow_hidden()
                                     .child(match self.nav {
                                         ActiveNav::Notes => {
                                             self.render_editor_workspace(cx).into_any_element()
@@ -2980,24 +2944,6 @@ fn is_primary_mod(mods: &Modifiers) -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         mods.control
-    }
-}
-
-fn apply_text_input_key(target: &mut String, key: &str, key_char: Option<&str>) -> bool {
-    match key {
-        "backspace" => {
-            target.pop();
-            true
-        }
-        _ => {
-            if let Some(ch) = key_char {
-                if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                    target.push_str(ch);
-                    return true;
-                }
-            }
-            false
-        }
     }
 }
 

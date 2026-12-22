@@ -7,6 +7,7 @@ mod macos_menu;
 mod macos_vibrancy;
 mod parser;
 mod search;
+mod text_input;
 mod theme;
 mod todo;
 mod ui;

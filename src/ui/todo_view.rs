@@ -1,4 +1,5 @@
 use crate::icons::{Icon, icon};
+use crate::text_input::TextInputState;
 use crate::todo::{PRESET_TAGS, TimelineZoom, TodoColor, compute_timeline_bar};
 use crate::ui::{InputFocus, MiDWorkspace, TodoLayout};
 use chrono::{Duration, Local};
@@ -31,7 +32,9 @@ impl MiDWorkspace {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
+            .w_full()
+            .rounded_t(px(11.0))
             .bg(t.bg_canvas)
             .child(
                 // Header bar: Title + completion progress + layout switcher + sort cycle
@@ -39,9 +42,11 @@ impl MiDWorkspace {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_shrink_0()
                     .px(px(18.0))
                     .py(px(10.0))
-                    .bg(t.bg_sidebar)
+                    .rounded_t(px(11.0))
+                    .bg(t.bg_elevated)
                     .border_b_1()
                     .border_color(t.border_subtle)
                     .child(
@@ -221,12 +226,8 @@ impl MiDWorkspace {
                     .gap(px(8.0))
                     .child(self.todo_input_box(
                         "todo-title-in",
-                        if d.title.is_empty() {
-                            "New todo title... (press Enter to add, Tab for next field)"
-                        } else {
-                            d.title.as_str()
-                        },
-                        d.title.is_empty(),
+                        &d.title,
+                        "New todo title... (Enter to add, Tab for next)",
                         self.input_focus == InputFocus::TodoTitle,
                         InputFocus::TodoTitle,
                         true,
@@ -235,12 +236,8 @@ impl MiDWorkspace {
                     ))
                     .child(self.todo_input_box(
                         "todo-cat-in",
-                        if d.category.is_empty() {
-                            "Category"
-                        } else {
-                            d.category.as_str()
-                        },
-                        d.category.is_empty(),
+                        &d.category,
+                        "Category",
                         self.input_focus == InputFocus::TodoCategory,
                         InputFocus::TodoCategory,
                         false,
@@ -249,12 +246,8 @@ impl MiDWorkspace {
                     ))
                     .child(self.todo_input_box(
                         "todo-start-in",
-                        if d.start_input.is_empty() {
-                            "Start (-3d, now)"
-                        } else {
-                            d.start_input.as_str()
-                        },
-                        d.start_input.is_empty(),
+                        &d.start_input,
+                        "Start (-3d, now)",
                         self.input_focus == InputFocus::TodoStartTime,
                         InputFocus::TodoStartTime,
                         false,
@@ -365,12 +358,8 @@ impl MiDWorkspace {
                                     }))
                                     .child(self.todo_input_box(
                                         "todo-custom-tag-in",
-                                        if d.custom_tag.is_empty() {
-                                            "+tag"
-                                        } else {
-                                            d.custom_tag.as_str()
-                                        },
-                                        d.custom_tag.is_empty(),
+                                        &d.custom_tag,
+                                        "+tag",
                                         self.input_focus == InputFocus::TodoCustomTag,
                                         InputFocus::TodoCustomTag,
                                         false,
@@ -395,7 +384,7 @@ impl MiDWorkspace {
                                 ]
                                 .into_iter()
                                 .map(|(lbl, val)| {
-                                    let active = d.start_input.eq_ignore_ascii_case(val);
+                                    let active = d.start_input.text.eq_ignore_ascii_case(val);
                                     div()
                                         .id(SharedString::from(format!("st-pre-{}", val)))
                                         .px(px(6.0))
@@ -414,7 +403,7 @@ impl MiDWorkspace {
                                                 .hover(|s| s.text_color(t.text_primary))
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.todo_draft.start_input = val.to_string();
+                                            this.todo_draft.start_input.set_text(val);
                                             cx.notify();
                                         }))
                                         .child(lbl)
@@ -428,8 +417,8 @@ impl MiDWorkspace {
     fn todo_input_box(
         &self,
         id: &'static str,
-        display: &str,
-        placeholder: bool,
+        state: &TextInputState,
+        placeholder: &str,
         focused: bool,
         focus_target: InputFocus,
         grow: bool,
@@ -437,16 +426,11 @@ impl MiDWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
-        let text = if focused && !placeholder {
-            format!("{}▏", display)
-        } else if focused && placeholder {
-            format!("▏ {}", display)
-        } else {
-            display.to_string()
-        };
 
         div()
             .id(id)
+            .flex()
+            .items_center()
             .when(grow, |el| el.flex_1().min_w(width))
             .when(!grow, |el| el.w(width))
             .px(px(9.0))
@@ -461,17 +445,11 @@ impl MiDWorkspace {
             })
             .cursor_text()
             .text_xs()
-            .truncate()
-            .text_color(if placeholder {
-                t.text_muted
-            } else {
-                t.text_primary
-            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.input_focus = focus_target;
                 cx.notify();
             }))
-            .child(text)
+            .child(state.render_content(placeholder, focused, t, px(13.0)))
     }
 
     fn render_todo_filter_bar(

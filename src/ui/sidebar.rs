@@ -1,156 +1,128 @@
 use crate::icons::{Icon, icon};
-use crate::ui::{InputFocus, MiDWorkspace, SidebarRow, SidebarTab};
+use crate::ui::{ActiveNav, InputFocus, MiDWorkspace, SidebarRow, SidebarTab};
 use crate::vault::NoteKind;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 impl MiDWorkspace {
+    /// Unified Retty-style translucent macOS sidebar:
+    /// - Top: Notes / Todos / Search navigation bar (no separate left-left rail!)
+    /// - Middle: Files / Tags / Marks + single `+` (creates note & inline-renames) + Filter & Sort
+    /// - Bottom: Vault note count + Settings button anchored on the bottom-right
     pub fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let filter_focused = self.input_focus == InputFocus::SidebarFilter;
+        let (active_todos, _) = self.todos.completion_stats();
 
         div()
             .flex()
             .flex_col()
-            .w(px(264.0))
+            .w(px(272.0))
             .h_full()
-            // Transparent over native macOS NSVisualEffectView(Sidebar) vibrancy!
-            .pb(px(8.0))
+            .pt(px(2.0))
+            .pb(px(10.0))
+            .px(px(10.0))
+            .gap(px(6.0))
+            // 1. Top of sidebar: Primary navigation switcher (Notes | Todos | Search)
             .child(
-                // Clean glass segmented tab switcher + quick new note actions
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .p(px(3.0))
+                    .rounded(px(9.0))
+                    .bg(t.bg_glass_control)
+                    .border_1()
+                    .border_color(t.border_glass)
+                    .child(self.sidebar_nav_pill(
+                        "nav-notes",
+                        Icon::Notes,
+                        "Notes",
+                        ActiveNav::Notes,
+                        None,
+                        cx,
+                    ))
+                    .child(self.sidebar_nav_pill(
+                        "nav-todos",
+                        Icon::Todos,
+                        "Todos",
+                        ActiveNav::Todos,
+                        if active_todos > 0 {
+                            Some(active_todos)
+                        } else {
+                            None
+                        },
+                        cx,
+                    ))
+                    .child(self.sidebar_nav_pill(
+                        "nav-search",
+                        Icon::Search,
+                        "Search",
+                        ActiveNav::Search,
+                        None,
+                        cx,
+                    )),
+            )
+            // 2. Sub-tabs (Files | Tags | Marks) + single '+' button (instant create & inline rename!)
+            .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(4.0))
-                    .px(px(10.0))
-                    .pt(px(4.0))
-                    .pb(px(6.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .p(px(2.0))
-                            .rounded(px(7.0))
-                            .bg(t.bg_glass_control)
-                            .border_1()
-                            .border_color(t.border_glass)
+                            .gap(px(2.0))
                             .child(self.sidebar_tab_btn("Files", Icon::Folder, SidebarTab::Files, cx))
                             .child(self.sidebar_tab_btn("Tags", Icon::Tag, SidebarTab::Tags, cx))
-                            .child(self.sidebar_tab_btn("Marks", Icon::Bookmark, SidebarTab::Bookmarks, cx)),
+                            .child(self.sidebar_tab_btn(
+                                "Marks",
+                                Icon::Bookmark,
+                                SidebarTab::Bookmarks,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
+                            .id("new-note-plus-btn")
                             .flex()
                             .items_center()
-                            .flex_shrink_0()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .id("new-md-btn")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(6.0))
-                                    .bg(t.bg_glass_control)
-                                    .border_1()
-                                    .border_color(t.border_glass)
-                                    .hover(|s| s.bg(t.bg_hover))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_new_note("md");
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::Plus, px(13.0), t.text_primary)),
-                            )
-                            .child(
-                                div()
-                                    .id("new-txt-btn")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .px(px(5.0))
-                                    .h(px(24.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
-                                    .cursor_pointer()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.text_muted)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_new_note("txt");
-                                        cx.notify();
-                                    }))
-                                    .child("txt"),
-                            ),
+                            .justify_center()
+                            .w(px(26.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_glass_control)
+                            .border_1()
+                            .border_color(t.border_glass)
+                            .hover(|s| s.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.create_and_rename_note(cx);
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Plus, px(13.5), t.text_primary)),
                     ),
             )
-            .when_some(self.new_note_ext, |el, ext| {
-                let prompt = if self.new_note_input.is_empty() {
-                    format!("folder/name.{} (Enter)", ext)
-                } else {
-                    format!("{}▏", self.new_note_input)
-                };
-                el.child(
-                    div()
-                        .px(px(10.0))
-                        .pb(px(6.0))
-                        .child(
-                            div()
-                                .id("new-note-input")
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(px(7.0))
-                                .bg(t.bg_canvas)
-                                .border_1()
-                                .border_color(t.accent_primary)
-                                .text_xs()
-                                .text_color(if self.new_note_input.is_empty() {
-                                    t.text_muted
-                                } else {
-                                    t.text_primary
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.input_focus = InputFocus::NewNoteName;
-                                    cx.notify();
-                                }))
-                                .child(prompt),
-                        ),
-                )
-            })
+            // 3. Filter input + Sort button (replaces expand/collapse buttons!)
             .when(self.sidebar_tab == SidebarTab::Files && !self.vault_loading, |el| {
-                let filter_display = if self.sidebar_filter.is_empty() {
-                    if filter_focused {
-                        "▏ Filter files...".to_string()
-                    } else {
-                        "Filter files...".to_string()
-                    }
-                } else if filter_focused {
-                    format!("{}▏", self.sidebar_filter)
-                } else {
-                    self.sidebar_filter.clone()
-                };
-
                 el.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
-                        .px(px(10.0))
-                        .pb(px(6.0))
+                        .gap(px(5.0))
                         .child(
                             div()
                                 .id("sidebar-filter-input")
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(5.0))
+                                .gap(px(6.0))
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(8.0))
-                                .py(px(4.5))
+                                .py(px(5.0))
                                 .rounded(px(7.0))
                                 .bg(t.bg_glass_control)
                                 .border_1()
@@ -160,24 +132,21 @@ impl MiDWorkspace {
                                     t.border_glass
                                 })
                                 .cursor_text()
+                                .text_xs()
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.rename_target.is_some() {
+                                        this.commit_rename(cx);
+                                    }
                                     this.input_focus = InputFocus::SidebarFilter;
                                     cx.notify();
                                 }))
                                 .child(icon(Icon::Search, px(12.0), t.text_muted))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(if self.sidebar_filter.is_empty() {
-                                            t.text_muted
-                                        } else {
-                                            t.text_primary
-                                        })
-                                        .child(filter_display),
-                                )
+                                .child(self.sidebar_filter.render_content(
+                                    "Filter files...",
+                                    filter_focused,
+                                    t,
+                                    px(13.0),
+                                ))
                                 .when(!self.sidebar_filter.is_empty(), |inner| {
                                     inner.child(
                                         div()
@@ -188,7 +157,7 @@ impl MiDWorkspace {
                                             .w(px(16.0))
                                             .h(px(16.0))
                                             .rounded(px(4.0))
-                                            .hover(|s| s.bg(t.bg_glass_hover))
+                                            .hover(|s| s.bg(t.bg_hover))
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -201,43 +170,33 @@ impl MiDWorkspace {
                                 }),
                         )
                         .child(
+                            // Sort dropdown button (Latest Modified -> Latest Created -> Name)
                             div()
-                                .id("expand-all-btn")
+                                .id("sidebar-sort-btn")
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(t.bg_glass_hover))
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .flex_shrink_0()
+                                .rounded(px(7.0))
+                                .bg(t.bg_glass_control)
+                                .border_1()
+                                .border_color(t.border_glass)
+                                .hover(|s| s.bg(t.bg_hover))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.expand_all_folders();
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::ChevronsUpDown, px(13.0), t.text_muted)),
-                        )
-                        .child(
-                            div()
-                                .id("collapse-all-btn")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(t.bg_glass_hover))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.collapse_all_folders();
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::ChevronsDownUp, px(13.0), t.text_muted)),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        this.show_sort_menu(event.position, window, cx);
+                                    }),
+                                )
+                                .child(icon(Icon::ArrowUpDown, px(13.0), t.text_secondary)),
                         ),
                 )
             })
+            // 4. Virtualized sidebar content (Files / Tags / Bookmarks)
             .child(
-                // Sidebar main body
                 div()
                     .flex()
                     .flex_col()
@@ -246,7 +205,7 @@ impl MiDWorkspace {
                     .w_full()
                     .child(if self.vault_loading {
                         div()
-                            .p(px(14.0))
+                            .p(px(10.0))
                             .text_xs()
                             .text_color(t.accent_primary)
                             .child("Scanning vault folders...")
@@ -261,6 +220,131 @@ impl MiDWorkspace {
                         }
                     }),
             )
+            // 5. Bottom footer: Note count on left + Settings button on bottom-right!
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(4.0))
+                    .border_t_1()
+                    .border_color(t.border_glass)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.text_muted)
+                            .child(format!(
+                                "{} notes · {}",
+                                self.vault.notes.len(),
+                                self.file_sort.label()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-settings-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .when(self.nav == ActiveNav::Settings, |el| {
+                                el.bg(t.bg_glass_selected)
+                                    .border_1()
+                                    .border_color(t.border_glass)
+                            })
+                            .when(self.nav != ActiveNav::Settings, |el| {
+                                el.hover(|s| s.bg(t.bg_glass_hover))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav = ActiveNav::Settings;
+                                this.input_focus = InputFocus::Editor;
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                Icon::Settings,
+                                px(15.0),
+                                if self.nav == ActiveNav::Settings {
+                                    t.accent_primary
+                                } else {
+                                    t.text_secondary
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    fn sidebar_nav_pill(
+        &self,
+        id: &'static str,
+        ic: Icon,
+        label: &'static str,
+        target: ActiveNav,
+        badge: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let active = self.nav == target;
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_1()
+            .gap(px(5.0))
+            .py(px(5.0))
+            .px(px(6.0))
+            .rounded(px(6.5))
+            .cursor_pointer()
+            .text_xs()
+            .when(active, |el| {
+                el.bg(t.bg_glass_selected)
+                    .text_color(t.accent_primary)
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |el| {
+                el.text_color(t.text_secondary)
+                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.nav = target;
+                this.input_focus = match target {
+                    ActiveNav::Search => {
+                        this.run_global_search(false, cx);
+                        InputFocus::GlobalSearch
+                    }
+                    ActiveNav::Todos => InputFocus::TodoTitle,
+                    _ => InputFocus::Editor,
+                };
+                cx.notify();
+            }))
+            .child(icon(
+                ic,
+                px(13.5),
+                if active {
+                    t.accent_primary
+                } else {
+                    t.text_muted
+                },
+            ))
+            .child(label)
+            .when_some(badge, |el, count| {
+                el.child(
+                    div()
+                        .px(px(4.5))
+                        .rounded(px(99.0))
+                        .bg(t.accent_primary)
+                        .text_color(rgb(0xffffff))
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(if count > 99 {
+                            "99+".to_string()
+                        } else {
+                            count.to_string()
+                        }),
+                )
+            })
     }
 
     fn sidebar_tab_btn(
@@ -276,10 +360,10 @@ impl MiDWorkspace {
             .id(SharedString::from(format!("sbtab-{}", label)))
             .flex()
             .items_center()
-            .gap(px(3.5))
-            .px(px(6.0))
-            .py(px(3.0))
-            .rounded(px(5.0))
+            .gap(px(4.0))
+            .px(px(7.0))
+            .py(px(3.5))
+            .rounded(px(6.0))
             .cursor_pointer()
             .text_size(px(11.0))
             .when(active, |el| {
@@ -314,12 +398,12 @@ impl MiDWorkspace {
 
         if row_count == 0 {
             let empty_msg = if !self.sidebar_filter.is_empty() {
-                format!("No notes matching \"{}\"", self.sidebar_filter)
+                format!("No notes matching \"{}\"", self.sidebar_filter.text)
             } else {
-                "Vault has no .md or .txt notes yet. Click +md to create one.".to_string()
+                "No notes yet. Click + to create one.".to_string()
             };
             return div()
-                .p(px(14.0))
+                .p(px(10.0))
                 .text_xs()
                 .text_color(t.text_muted)
                 .child(empty_msg)
@@ -332,6 +416,7 @@ impl MiDWorkspace {
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                 let t = this.theme;
                 let active_rel = this.active_tab_ref().map(|tab| tab.rel_path.as_str());
+                let rename_rel = this.rename_target.as_deref();
                 let mut items = Vec::with_capacity(range.len());
 
                 for idx in range {
@@ -359,7 +444,7 @@ impl MiDWorkspace {
                             };
                             let name = name.clone();
                             let count = *file_count;
-                            let pad_left = px(8.0 + *depth as f32 * 13.0);
+                            let pad_left = px(4.0 + *depth as f32 * 13.0);
 
                             div()
                                 .id(SharedString::from(format!("dir-{}", idx)))
@@ -369,7 +454,7 @@ impl MiDWorkspace {
                                 .h(px(28.0))
                                 .w_full()
                                 .pl(pad_left)
-                                .pr(px(8.0))
+                                .pr(px(6.0))
                                 .rounded(px(7.0))
                                 .hover(|s| s.bg(t.bg_glass_hover))
                                 .cursor_pointer()
@@ -413,17 +498,18 @@ impl MiDWorkspace {
                             kind,
                             depth,
                         } => {
+                            let is_renaming = rename_rel == Some(rel_path.as_str());
                             let is_active = active_rel == Some(rel_path.as_str());
                             let is_bookmarked = this.vault.bookmarks.contains(rel_path);
                             let rel_open = rel_path.clone();
                             let rel_ctx = rel_path.clone();
                             let rel_star = rel_path.clone();
                             let fname = file_name.clone();
-                            let pad_left = px(12.0 + *depth as f32 * 13.0);
+                            let pad_left = px(8.0 + *depth as f32 * 13.0);
                             let (file_ic, icon_color) = match kind {
                                 NoteKind::Markdown => (
                                     Icon::FileText,
-                                    if is_active {
+                                    if is_active || is_renaming {
                                         t.accent_primary
                                     } else {
                                         t.text_muted
@@ -432,97 +518,131 @@ impl MiDWorkspace {
                                 NoteKind::PlainText => (Icon::FileCode, t.tag_easy),
                             };
 
-                            div()
-                                .id(SharedString::from(format!("file-{}", idx)))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .h(px(28.0))
-                                .w_full()
-                                .pl(pad_left)
-                                .pr(px(6.0))
-                                .rounded(px(7.0))
-                                .cursor_pointer()
-                                .when(is_active, |el| {
-                                    el.bg(t.bg_glass_selected)
-                                        .text_color(t.text_primary)
-                                        .font_weight(FontWeight::MEDIUM)
-                                })
-                                .when(!is_active, |el| {
-                                    el.text_color(t.text_secondary)
-                                        .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_note(&rel_open, None);
-                                    cx.notify();
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                        this.show_sidebar_file_context_menu(
-                                            &rel_ctx,
-                                            event.position,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.5))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .child(icon(file_ic, px(13.5), icon_color))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .whitespace_nowrap()
-                                                .child(fname),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("star-{}", idx)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .rounded(px(4.0))
-                                        .hover(|s| s.bg(t.bg_glass_hover))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            let added = this.vault.toggle_bookmark(&rel_star);
-                                            this.notify_toast(
-                                                if added {
-                                                    format!("Bookmarked {}", rel_star)
-                                                } else {
-                                                    format!("Unbookmarked {}", rel_star)
-                                                },
+                            if is_renaming {
+                                // Inline renaming mode right inside the sidebar file row!
+                                div()
+                                    .id(SharedString::from(format!("file-ren-{}", idx)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .h(px(28.0))
+                                    .w_full()
+                                    .pl(pad_left)
+                                    .pr(px(4.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.bg_canvas)
+                                    .border_1()
+                                    .border_color(t.accent_primary)
+                                    .text_xs()
+                                    .cursor_text()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.input_focus = InputFocus::RenameNote;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(file_ic, px(13.5), icon_color))
+                                    .child(this.rename_input.render_content(
+                                        "filename.md",
+                                        this.input_focus == InputFocus::RenameNote,
+                                        t,
+                                        px(13.0),
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id(SharedString::from(format!("file-{}", idx)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .h(px(28.0))
+                                    .w_full()
+                                    .pl(pad_left)
+                                    .pr(px(4.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .when(is_active, |el| {
+                                        el.bg(t.bg_glass_selected)
+                                            .text_color(t.text_primary)
+                                            .font_weight(FontWeight::MEDIUM)
+                                    })
+                                    .when(!is_active, |el| {
+                                        el.text_color(t.text_secondary)
+                                            .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.rename_target.is_some() {
+                                            this.commit_rename(cx);
+                                        }
+                                        this.open_note(&rel_open, None);
+                                        cx.notify();
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                            this.show_sidebar_file_context_menu(
+                                                &rel_ctx,
+                                                event.position,
+                                                window,
                                                 cx,
                                             );
-                                            cx.notify();
-                                        }))
-                                        .child(icon(
-                                            if is_bookmarked {
-                                                Icon::StarFilled
-                                            } else {
-                                                Icon::Star
-                                            },
-                                            px(11.5),
-                                            if is_bookmarked {
-                                                t.tag_important
-                                            } else {
-                                                t.border_strong
-                                            },
-                                        )),
-                                )
-                                .into_any_element()
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.5))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .child(icon(file_ic, px(13.5), icon_color))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .whitespace_nowrap()
+                                                    .child(fname),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("star-{}", idx)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(t.bg_glass_hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let added = this.vault.toggle_bookmark(&rel_star);
+                                                this.notify_toast(
+                                                    if added {
+                                                        format!("Bookmarked {}", rel_star)
+                                                    } else {
+                                                        format!("Unbookmarked {}", rel_star)
+                                                    },
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child(icon(
+                                                if is_bookmarked {
+                                                    Icon::StarFilled
+                                                } else {
+                                                    Icon::Star
+                                                },
+                                                px(11.5),
+                                                if is_bookmarked {
+                                                    t.tag_important
+                                                } else {
+                                                    t.border_strong
+                                                },
+                                            )),
+                                    )
+                                    .into_any_element()
+                            }
                         }
                     };
                     items.push(el);
@@ -534,8 +654,6 @@ impl MiDWorkspace {
         .track_scroll(self.sidebar_scroll_handle.clone())
         .flex_1()
         .size_full()
-        .px(px(8.0))
-        .py(px(2.0))
         .into_any_element()
     }
 
@@ -556,7 +674,7 @@ impl MiDWorkspace {
                 "No tags found. Add #tags or YAML frontmatter tags to notes.".to_string()
             };
             return div()
-                .p(px(14.0))
+                .p(px(10.0))
                 .text_xs()
                 .text_color(t.text_muted)
                 .child(msg)
@@ -570,8 +688,6 @@ impl MiDWorkspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(8.0))
-            .py(px(2.0))
             .gap(px(2.0));
 
         if let Some((done, total)) = self.index_progress {
@@ -693,7 +809,7 @@ impl MiDWorkspace {
 
         if marks.is_empty() {
             return div()
-                .p(px(14.0))
+                .p(px(10.0))
                 .text_xs()
                 .text_color(t.text_muted)
                 .child("No bookmarks yet. Click the star next to any note or press Cmd/Ctrl+D.")
@@ -707,8 +823,6 @@ impl MiDWorkspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(8.0))
-            .py(px(2.0))
             .gap(px(2.0))
             .children(marks.into_iter().map(|rel| {
                 let rel_open = rel.clone();
