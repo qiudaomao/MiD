@@ -10,8 +10,8 @@ use crate::i18n::Language;
 use crate::icons::{Icon, icon};
 use crate::macos_menu::{NativeMenuEntry, reveal_in_file_manager, show_native_context_menu};
 use crate::parser::{
-    LineSyntaxKind, MdBlock, ParsedFrontmatter, compute_line_syntax, parse_markdown_blocks,
-    split_frontmatter,
+    LineSyntaxKind, MdBlock, ParsedFrontmatter, YamlDisplayValue, YamlField, compute_line_syntax,
+    parse_markdown_blocks, split_frontmatter, update_frontmatter_fields,
 };
 use crate::search::{
     FileSearchHit, PaletteAction, PaletteItem, PaletteItemKind, SearchOptions,
@@ -90,6 +90,9 @@ pub enum InputFocus {
     TodoCategory,
     TodoStartTime,
     TodoCustomTag,
+    PropNewKey,
+    PropNewVal,
+    PropEditVal,
 }
 
 #[derive(Clone, Debug)]
@@ -473,12 +476,17 @@ pub struct MiDWorkspace {
     pub sidebar_rows: Vec<SidebarRow>,
     pub sidebar_scroll_handle: UniformListScrollHandle,
     pub editor_mode: EditorMode,
-    pub show_raw_yaml: bool,
     pub yaml_collapsed: bool,
+    pub prop_adding: bool,
+    pub prop_new_key: TextInputState,
+    pub prop_new_val: TextInputState,
+    pub prop_edit_idx: Option<usize>,
+    pub prop_edit_val: TextInputState,
 
     pub collapsed_folders: BTreeSet<String>,
     pub selected_tag: Option<String>,
     pub rename_target: Option<String>,
+    pub rename_is_folder: bool,
     pub rename_input: TextInputState,
 
     pub tabs: Vec<OpenTab>,
@@ -571,11 +579,16 @@ impl MiDWorkspace {
             sidebar_rows: Vec::new(),
             sidebar_scroll_handle: UniformListScrollHandle::new(),
             editor_mode: EditorMode::Dual,
-            show_raw_yaml: false,
             yaml_collapsed: false,
+            prop_adding: false,
+            prop_new_key: TextInputState::default(),
+            prop_new_val: TextInputState::default(),
+            prop_edit_idx: None,
+            prop_edit_val: TextInputState::default(),
             collapsed_folders: BTreeSet::new(),
             selected_tag: None,
             rename_target: None,
+            rename_is_folder: false,
             rename_input: TextInputState::default(),
             tabs: Vec::new(),
             active_tab: None,
@@ -687,12 +700,19 @@ impl MiDWorkspace {
     }
 
     pub fn create_and_rename_todo_file(&mut self, cx: &mut Context<Self>) {
+        self.create_todo_in_folder(None, cx);
+    }
+
+    pub fn create_todo_in_folder(&mut self, folder_rel: Option<&str>, cx: &mut Context<Self>) {
         self.nav = ActiveNav::Notes;
         self.ensure_sidebar_open();
         self.sidebar_tab = SidebarTab::Files;
         self.sidebar_filter.clear();
+        if let Some(dir) = folder_rel {
+            self.collapsed_folders.remove(dir);
+        }
 
-        match self.vault.create_untitled_todo(self.file_sort) {
+        match self.vault.create_todo_in_folder(folder_rel, self.file_sort) {
             Ok(created_rel) => {
                 self.rebuild_sidebar_rows();
                 self.open_note(&created_rel, None);
@@ -705,6 +725,219 @@ impl MiDWorkspace {
                 }
             }
             Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
+    pub fn create_and_rename_folder(&mut self, parent_rel: Option<&str>, cx: &mut Context<Self>) {
+        self.ensure_sidebar_open();
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_filter.clear();
+        if let Some(dir) = parent_rel {
+            self.collapsed_folders.remove(dir);
+        }
+
+        match self.vault.create_folder(parent_rel, self.file_sort) {
+            Ok(created_rel) => {
+                self.rebuild_sidebar_rows();
+                self.start_renaming_folder(&created_rel);
+                if let Some(row_idx) = self.sidebar_rows.iter().position(|r| {
+                    matches!(r, SidebarRow::Folder { rel_path, .. } if rel_path == &created_rel)
+                }) {
+                    self.sidebar_scroll_handle
+                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                }
+            }
+            Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
+    /// Native popup menu for the `+` (Add) button: Note, Todo Note, or Folder.
+    pub fn show_add_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = [
+            NativeMenuEntry::item(1, self.tr("ctx.new_note"), "n", true),
+            NativeMenuEntry::item(2, self.tr("ctx.new_todo_note"), "", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(3, self.tr("ctx.new_folder"), "", true),
+        ];
+        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
+            match chosen {
+                1 => self.create_note_in_folder(None, cx),
+                2 => self.create_todo_in_folder(None, cx),
+                3 => self.create_and_rename_folder(None, cx),
+                _ => {}
+            }
+            cx.notify();
+        }
+    }
+
+    /// Apply structured YAML property changes to the active Markdown note and save.
+    fn apply_active_note_frontmatter(&mut self, fields: Vec<YamlField>, cx: &mut Context<Self>) {
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        if self.tabs[idx].kind != NoteKind::Markdown {
+            return;
+        }
+        let current_doc = self.tabs[idx].buffer.to_text();
+        let next_doc = update_frontmatter_fields(&current_doc, &fields);
+        self.tabs[idx].buffer.replace_all_text(&next_doc);
+        self.tabs[idx].ensure_meta_cache();
+        if self.editor_mode != EditorMode::Edit {
+            let vault = &self.vault;
+            self.tabs[idx].ensure_preview_cache(vault);
+        }
+        self.save_active_note(cx);
+    }
+
+    pub fn start_add_property(&mut self) {
+        self.yaml_collapsed = false;
+        self.prop_edit_idx = None;
+        self.prop_adding = true;
+        self.prop_new_key.clear();
+        self.prop_new_val.clear();
+        self.input_focus = InputFocus::PropNewKey;
+    }
+
+    pub fn cancel_property_edit(&mut self) {
+        self.prop_adding = false;
+        self.prop_edit_idx = None;
+        self.prop_new_key.clear();
+        self.prop_new_val.clear();
+        self.prop_edit_val.clear();
+        self.input_focus = InputFocus::Editor;
+    }
+
+    pub fn commit_add_property(&mut self, cx: &mut Context<Self>) {
+        let key = self.prop_new_key.text.trim().to_string();
+        let val_raw = self.prop_new_val.text.trim().to_string();
+        if key.is_empty() {
+            self.cancel_property_edit();
+            return;
+        }
+        let mut fields = self
+            .active_tab_ref()
+            .and_then(|t| t.cached_frontmatter.as_ref())
+            .map(|fm| fm.fields.clone())
+            .unwrap_or_default();
+
+        let is_list_key = key.eq_ignore_ascii_case("tags")
+            || key.eq_ignore_ascii_case("tag")
+            || key.eq_ignore_ascii_case("aliases");
+        let parsed_val = if is_list_key || val_raw.contains(',') || val_raw.contains('，') {
+            let items: Vec<String> = val_raw
+                .split([',', '，'])
+                .map(|s| s.trim().trim_start_matches('#').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            YamlDisplayValue::List(items)
+        } else {
+            YamlDisplayValue::Scalar(val_raw)
+        };
+
+        if let Some(existing) = fields.iter_mut().find(|f| f.key == key) {
+            existing.value = parsed_val;
+        } else {
+            fields.push(YamlField {
+                key,
+                value: parsed_val,
+            });
+        }
+
+        self.cancel_property_edit();
+        self.apply_active_note_frontmatter(fields, cx);
+    }
+
+    pub fn start_edit_property(&mut self, idx: usize) {
+        let Some(field) = self
+            .active_tab_ref()
+            .and_then(|t| t.cached_frontmatter.as_ref())
+            .and_then(|fm| fm.fields.get(idx))
+            .cloned()
+        else {
+            return;
+        };
+        let text = match field.value {
+            YamlDisplayValue::Scalar(s) => s,
+            YamlDisplayValue::List(items) => items.join(", "),
+        };
+        self.prop_adding = false;
+        self.prop_edit_idx = Some(idx);
+        self.prop_edit_val.set_text(text);
+        self.input_focus = InputFocus::PropEditVal;
+    }
+
+    pub fn commit_edit_property(&mut self, cx: &mut Context<Self>) {
+        let Some(edit_idx) = self.prop_edit_idx.take() else {
+            return;
+        };
+        let val_raw = self.prop_edit_val.text.trim().to_string();
+        self.prop_edit_val.clear();
+        self.input_focus = InputFocus::Editor;
+
+        let mut fields = self
+            .active_tab_ref()
+            .and_then(|t| t.cached_frontmatter.as_ref())
+            .map(|fm| fm.fields.clone())
+            .unwrap_or_default();
+        let Some(field) = fields.get_mut(edit_idx) else {
+            return;
+        };
+        let is_list = matches!(field.value, YamlDisplayValue::List(_))
+            || field.key.eq_ignore_ascii_case("tags")
+            || field.key.eq_ignore_ascii_case("tag")
+            || field.key.eq_ignore_ascii_case("aliases")
+            || val_raw.contains(',')
+            || val_raw.contains('，');
+        field.value = if is_list {
+            let items: Vec<String> = val_raw
+                .split([',', '，'])
+                .map(|s| s.trim().trim_start_matches('#').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            YamlDisplayValue::List(items)
+        } else {
+            YamlDisplayValue::Scalar(val_raw)
+        };
+
+        self.apply_active_note_frontmatter(fields, cx);
+    }
+
+    pub fn delete_property(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mut fields = self
+            .active_tab_ref()
+            .and_then(|t| t.cached_frontmatter.as_ref())
+            .map(|fm| fm.fields.clone())
+            .unwrap_or_default();
+        if idx < fields.len() {
+            fields.remove(idx);
+            self.cancel_property_edit();
+            self.apply_active_note_frontmatter(fields, cx);
+        }
+    }
+
+    pub fn remove_property_list_item(
+        &mut self,
+        field_idx: usize,
+        item_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut fields = self
+            .active_tab_ref()
+            .and_then(|t| t.cached_frontmatter.as_ref())
+            .map(|fm| fm.fields.clone())
+            .unwrap_or_default();
+        if let Some(field) = fields.get_mut(field_idx) {
+            if let YamlDisplayValue::List(ref mut items) = field.value {
+                if item_idx < items.len() {
+                    items.remove(item_idx);
+                    self.apply_active_note_frontmatter(fields, cx);
+                }
+            }
         }
     }
 
@@ -1104,6 +1337,20 @@ impl MiDWorkspace {
         let mut buf = VimBuffer::from_text(&content, self.config.vim_enabled);
         if let Some(line) = jump_line {
             buf.set_cursor(line.saturating_sub(1), 0);
+        } else if kind == NoteKind::Markdown && buf.lines.first().is_some_and(|l| l.trim() == "---")
+        {
+            // Place cursor cleanly on the first Markdown body line below YAML frontmatter
+            if let Some(end_idx) = buf
+                .lines
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, l)| l.trim() == "---" || l.trim() == "...")
+                .map(|(i, _)| i)
+            {
+                let first_body = (end_idx + 1).min(buf.lines.len().saturating_sub(1));
+                buf.set_cursor(first_body, 0);
+            }
         }
 
         let tab = OpenTab::new(rel_path.to_string(), kind, buf, &self.vault);
@@ -1351,12 +1598,19 @@ impl MiDWorkspace {
     /// Immediately create a new `Untitled.md` note on disk, open it, and enter inline rename mode
     /// in the sidebar so the user can edit both filename and extension (no popup dialog!).
     pub fn create_and_rename_note(&mut self, cx: &mut Context<Self>) {
+        self.create_note_in_folder(None, cx);
+    }
+
+    pub fn create_note_in_folder(&mut self, folder_rel: Option<&str>, cx: &mut Context<Self>) {
         self.nav = ActiveNav::Notes;
         self.ensure_sidebar_open();
         self.sidebar_tab = SidebarTab::Files;
         self.sidebar_filter.clear();
+        if let Some(dir) = folder_rel {
+            self.collapsed_folders.remove(dir);
+        }
 
-        match self.vault.create_untitled_note(self.file_sort) {
+        match self.vault.create_note_in_folder(folder_rel, self.file_sort) {
             Ok(created_rel) => {
                 self.rebuild_sidebar_rows();
                 self.open_note(&created_rel, None);
@@ -1388,13 +1642,26 @@ impl MiDWorkspace {
                 .unwrap_or_else(|| fname.chars().count())
         };
         self.rename_target = Some(rel_path.to_string());
+        self.rename_is_folder = false;
         self.rename_input
             .set_text_with_selection(fname, 0, stem_chars);
         self.input_focus = InputFocus::RenameNote;
     }
 
+    pub fn start_renaming_folder(&mut self, rel_path: &str) {
+        self.ensure_sidebar_open();
+        self.sidebar_tab = SidebarTab::Files;
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+        let len = name.chars().count();
+        self.rename_target = Some(rel_path.to_string());
+        self.rename_is_folder = true;
+        self.rename_input.set_text_with_selection(name, 0, len);
+        self.input_focus = InputFocus::RenameNote;
+    }
+
     pub fn cancel_rename(&mut self) {
         self.rename_target = None;
+        self.rename_is_folder = false;
         self.rename_input.clear();
         self.input_focus = if self.is_viewing_todos() {
             InputFocus::TodoTitle
@@ -1407,6 +1674,8 @@ impl MiDWorkspace {
         let Some(old_rel) = self.rename_target.take() else {
             return;
         };
+        let is_folder = self.rename_is_folder;
+        self.rename_is_folder = false;
         let new_name = self.rename_input.text.trim().to_string();
         self.rename_input.clear();
         self.input_focus = InputFocus::Editor;
@@ -1414,6 +1683,52 @@ impl MiDWorkspace {
         if new_name.is_empty() {
             return;
         }
+
+        if is_folder {
+            match self.vault.rename_folder(&old_rel, &new_name, self.file_sort) {
+                Ok(new_rel) => {
+                    let old_prefix = format!("{}/", old_rel);
+                    let new_prefix = format!("{}/", new_rel);
+                    for tab in &mut self.tabs {
+                        if let Some(rest) = tab.rel_path.strip_prefix(&old_prefix) {
+                            tab.rel_path = format!("{}{}", new_prefix, rest);
+                        }
+                    }
+                    if let Some(ref cur_todo) = self.active_todo_rel {
+                        if let Some(rest) = cur_todo.strip_prefix(&old_prefix) {
+                            let updated = format!("{}{}", new_prefix, rest);
+                            if let Some(abs) =
+                                self.vault.note(&updated).map(|n| n.abs_path.clone())
+                            {
+                                self.todos.file_path = abs;
+                            }
+                            self.active_todo_rel = Some(updated);
+                        }
+                    }
+                    let updated_collapsed: BTreeSet<String> = self
+                        .collapsed_folders
+                        .iter()
+                        .map(|f| {
+                            if f == &old_rel {
+                                new_rel.clone()
+                            } else if let Some(rest) = f.strip_prefix(&old_prefix) {
+                                format!("{}{}", new_prefix, rest)
+                            } else {
+                                f.clone()
+                            }
+                        })
+                        .collect();
+                    self.collapsed_folders = updated_collapsed;
+                    self.rebuild_sidebar_rows();
+                    if new_rel != old_rel {
+                        self.notify_toast(format!("Renamed folder to {}", new_rel), cx);
+                    }
+                }
+                Err(err) => self.notify_toast(err, cx),
+            }
+            return;
+        }
+
         match self.vault.rename_note(&old_rel, &new_name, self.file_sort) {
             Ok((new_rel, new_kind)) => {
                 if self.active_todo_rel.as_deref() == Some(old_rel.as_str()) {
@@ -1466,6 +1781,9 @@ impl MiDWorkspace {
             InputFocus::TodoCategory => Some(&mut self.todo_draft.category),
             InputFocus::TodoStartTime => Some(&mut self.todo_draft.start_input),
             InputFocus::TodoCustomTag => Some(&mut self.todo_draft.custom_tag),
+            InputFocus::PropNewKey => Some(&mut self.prop_new_key),
+            InputFocus::PropNewVal => Some(&mut self.prop_new_val),
+            InputFocus::PropEditVal => Some(&mut self.prop_edit_val),
             InputFocus::Editor => None,
         }
     }
@@ -1686,6 +2004,105 @@ impl MiDWorkspace {
                 self.notify_toast(msg, cx);
             }
             Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
+    pub fn confirm_delete_folder(
+        &mut self,
+        folder_rel: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("{} \"{}\"", self.tr("dialog.delete_folder_title"), folder_rel);
+        let detail = self.tr("dialog.delete_folder_detail");
+        let answers = [
+            PromptButton::ok(self.tr("dialog.delete_confirm")),
+            PromptButton::cancel(self.tr("dialog.cancel")),
+        ];
+        let receiver = window.prompt(PromptLevel::Warning, &title, Some(detail), &answers, cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(0) = receiver.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.delete_folder(&folder_rel, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn delete_folder(&mut self, folder_rel: &str, cx: &mut Context<Self>) {
+        if self.rename_target.as_deref() == Some(folder_rel) {
+            self.cancel_rename();
+        }
+        match self.vault.delete_folder(folder_rel, self.file_sort) {
+            Ok(removed_notes) => {
+                for rel in &removed_notes {
+                    while let Some(pos) = self.tabs.iter().position(|t| &t.rel_path == rel) {
+                        self.close_tab(pos);
+                    }
+                    if self.active_todo_rel.as_deref() == Some(rel.as_str()) {
+                        self.active_todo_rel = None;
+                    }
+                }
+                if self.active_todo_rel.is_none() {
+                    if let Some(next_todo) = self.vault.todo_files().into_iter().next() {
+                        self.activate_todo_file(&next_todo);
+                    } else {
+                        self.todos.items.clear();
+                    }
+                }
+                let prefix = format!("{}/", folder_rel);
+                self.collapsed_folders
+                    .retain(|f| f != folder_rel && !f.starts_with(&prefix));
+                self.search_hits
+                    .retain(|h| !h.rel_path.starts_with(&prefix));
+                self.rebuild_sidebar_rows();
+                if self.palette_open {
+                    self.refresh_palette_results();
+                }
+                let msg = match self.config.language {
+                    Language::En => format!("Deleted folder {}", folder_rel),
+                    Language::Zh => format!("已删除文件夹 {}", folder_rel),
+                };
+                self.notify_toast(msg, cx);
+            }
+            Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
+    pub fn show_sidebar_folder_context_menu(
+        &mut self,
+        folder_rel: &str,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = [
+            NativeMenuEntry::item(1, self.tr("ctx.new_note"), "", true),
+            NativeMenuEntry::item(2, self.tr("ctx.new_todo_note"), "", true),
+            NativeMenuEntry::item(3, self.tr("ctx.new_subfolder"), "", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(4, self.tr("ctx.rename_folder"), "", true),
+            NativeMenuEntry::item(5, self.tr("ctx.reveal_finder"), "", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(6, self.tr("ctx.delete_folder"), "", true),
+        ];
+
+        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
+            match chosen {
+                1 => self.create_note_in_folder(Some(folder_rel), cx),
+                2 => self.create_todo_in_folder(Some(folder_rel), cx),
+                3 => self.create_and_rename_folder(Some(folder_rel), cx),
+                4 => self.start_renaming_folder(folder_rel),
+                5 => {
+                    let abs = self.vault.root.join(folder_rel);
+                    reveal_in_file_manager(&abs);
+                }
+                6 => self.confirm_delete_folder(folder_rel.to_string(), window, cx),
+                _ => {}
+            }
+            cx.notify();
         }
     }
 
@@ -2131,6 +2548,9 @@ impl MiDWorkspace {
             InputFocus::TodoCategory => Some(&self.todo_draft.category),
             InputFocus::TodoStartTime => Some(&self.todo_draft.start_input),
             InputFocus::TodoCustomTag => Some(&self.todo_draft.custom_tag),
+            InputFocus::PropNewKey => Some(&self.prop_new_key),
+            InputFocus::PropNewVal => Some(&self.prop_new_val),
+            InputFocus::PropEditVal => Some(&self.prop_edit_val),
             InputFocus::Editor => None,
         };
         if let Some(inp) = inp {
@@ -2368,6 +2788,63 @@ impl MiDWorkspace {
                     true
                 } else if TextInputState::handles_key(key) {
                     self.todo_draft.custom_tag.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            InputFocus::PropNewKey => {
+                let handled = if key == "enter" || key == "tab" {
+                    self.input_focus = InputFocus::PropNewVal;
+                    true
+                } else if key == "escape" {
+                    self.cancel_property_edit();
+                    true
+                } else if TextInputState::handles_key(key) {
+                    self.prop_new_key.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            InputFocus::PropNewVal => {
+                let handled = if key == "enter" {
+                    self.commit_add_property(cx);
+                    true
+                } else if key == "tab" {
+                    self.input_focus = InputFocus::PropNewKey;
+                    true
+                } else if key == "escape" {
+                    self.cancel_property_edit();
+                    true
+                } else if TextInputState::handles_key(key) {
+                    self.prop_new_val.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            InputFocus::PropEditVal => {
+                let handled = if key == "enter" {
+                    self.commit_edit_property(cx);
+                    true
+                } else if key == "escape" {
+                    self.cancel_property_edit();
+                    true
+                } else if TextInputState::handles_key(key) {
+                    self.prop_edit_val.handle_key(key, key_char, mods);
                     true
                 } else {
                     false
@@ -2713,10 +3190,12 @@ impl MiDWorkspace {
                             .rounded_full()
                             .hover(|s| s.bg(t.bg_glass_hover))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.create_and_rename_note(cx);
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    this.show_add_menu(event.position, window, cx);
+                                }),
+                            )
                             .child(icon(Icon::Plus, px(13.5), t.text_muted)),
                     )
                     // Draggable empty space to the right of tabs

@@ -70,10 +70,12 @@ impl MiDWorkspace {
                             .border_color(t.border_glass)
                             .hover(|s| s.bg(t.bg_hover))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.create_and_rename_note(cx);
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    this.show_add_menu(event.position, window, cx);
+                                }),
+                            )
                             .child(icon(Icon::Plus, px(13.5), t.text_primary)),
                     ),
             )
@@ -336,7 +338,10 @@ impl MiDWorkspace {
                             collapsed,
                             file_count,
                         } => {
+                            let is_renaming =
+                                this.rename_is_folder && rename_rel == Some(rel_path.as_str());
                             let rel = rel_path.clone();
+                            let rel_ctx = rel_path.clone();
                             let chevron = if *collapsed {
                                 Icon::ChevronRight
                             } else {
@@ -351,51 +356,100 @@ impl MiDWorkspace {
                             let count = *file_count;
                             let pad_left = px(4.0 + *depth as f32 * 13.0);
 
-                            div()
-                                .id(SharedString::from(format!("dir-{}", idx)))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .h(px(28.0))
-                                .w_full()
-                                .pl(pad_left)
-                                .pr(px(6.0))
-                                .rounded(px(7.0))
-                                .hover(|s| s.bg(t.bg_glass_hover))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_secondary)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_folder_collapsed(&rel);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(icon(chevron, px(11.0), t.text_muted))
-                                        .child(icon(folder_ic, px(13.5), t.text_muted))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .whitespace_nowrap()
-                                                .child(name),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .pl(px(6.0))
-                                        .text_size(px(10.0))
-                                        .text_color(t.text_muted)
-                                        .child(format!("{}", count)),
-                                )
-                                .into_any_element()
+                            if is_renaming {
+                                let ren_focused = this.input_focus == InputFocus::RenameNote;
+                                div()
+                                    .id(SharedString::from(format!("dir-ren-{}", idx)))
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .h(px(28.0))
+                                    .w_full()
+                                    .pl(pad_left)
+                                    .pr(px(4.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.bg_canvas)
+                                    .border_1()
+                                    .border_color(t.accent_primary)
+                                    .text_xs()
+                                    .cursor_text()
+                                    .when(ren_focused, |d| {
+                                        d.child(track_ime_bounds(this.ime_anchor_bounds.clone()))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.input_focus = InputFocus::RenameNote;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(folder_ic, px(13.5), t.accent_primary))
+                                    .child(this.rename_input.render_content(
+                                        "Folder name",
+                                        ren_focused,
+                                        t,
+                                        px(13.0),
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id(SharedString::from(format!("dir-{}", idx)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .h(px(28.0))
+                                    .w_full()
+                                    .pl(pad_left)
+                                    .pr(px(6.0))
+                                    .rounded(px(7.0))
+                                    .hover(|s| s.bg(t.bg_glass_hover))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.rename_target.is_some() {
+                                            this.commit_rename(cx);
+                                        }
+                                        this.toggle_folder_collapsed(&rel);
+                                        cx.notify();
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                            this.show_sidebar_folder_context_menu(
+                                                &rel_ctx,
+                                                event.position,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(icon(chevron, px(11.0), t.text_muted))
+                                            .child(icon(folder_ic, px(13.5), t.text_muted))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .whitespace_nowrap()
+                                                    .child(name),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl(px(6.0))
+                                            .text_size(px(10.0))
+                                            .text_color(t.text_muted)
+                                            .child(format!("{}", count)),
+                                    )
+                                    .into_any_element()
+                            }
                         }
                         SidebarRow::File {
                             rel_path,
@@ -403,7 +457,8 @@ impl MiDWorkspace {
                             kind,
                             depth,
                         } => {
-                            let is_renaming = rename_rel == Some(rel_path.as_str());
+                            let is_renaming =
+                                !this.rename_is_folder && rename_rel == Some(rel_path.as_str());
                             let is_active = active_rel == Some(rel_path.as_str());
                             let is_bookmarked = this.vault.bookmarks.contains(rel_path);
                             let rel_open = rel_path.clone();

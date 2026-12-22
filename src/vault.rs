@@ -116,6 +116,8 @@ pub struct Vault {
     pub assets_folder: String,
     pub notes: Vec<NoteEntry>,
     note_index: HashMap<String, usize>,
+    /// Explicit folder paths (ensuring empty folders also appear in the sidebar tree).
+    pub folders: BTreeSet<String>,
     pub tree: FolderNode,
     pub tags: BTreeMap<String, Vec<String>>,
     pub bookmarks: BTreeSet<String>,
@@ -135,6 +137,7 @@ impl Vault {
             assets_folder,
             notes: Vec::new(),
             note_index: HashMap::new(),
+            folders: BTreeSet::new(),
             tree: FolderNode {
                 name,
                 rel_path: String::new(),
@@ -180,6 +183,17 @@ impl Vault {
             })
             .flatten()
         {
+            if entry.file_type().is_dir() {
+                if entry.depth() > 0 {
+                    if let Ok(rel) = entry.path().strip_prefix(&vault.root) {
+                        let rel_dir = normalize_rel_path(rel);
+                        if !rel_dir.is_empty() && rel_dir != vault.assets_folder {
+                            vault.folders.insert(rel_dir);
+                        }
+                    }
+                }
+                continue;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -237,7 +251,7 @@ impl Vault {
     pub fn resort(&mut self, order: FileSortOrder) {
         self.notes.sort_by(|a, b| compare_notes(a, b, order));
         self.rebuild_note_index();
-        self.tree = build_folder_tree(&self.name, &self.notes, &self.note_index, order);
+        self.tree = build_folder_tree(&self.name, &self.notes, &self.note_index, &self.folders, order);
     }
 
     pub fn indexing_jobs(&self) -> Vec<(String, PathBuf, NoteKind)> {
@@ -453,30 +467,223 @@ impl Vault {
             .collect()
     }
 
-    /// Create a unique `Untitled.todo.md` (or `Untitled 2.todo.md`, ...) in the vault root.
-    pub fn create_untitled_todo(&mut self, order: FileSortOrder) -> Result<String, String> {
-        let mut candidate = "Untitled.todo.md".to_string();
+    /// Create a unique `Untitled.todo.md` inside `folder_rel` (or vault root if `None`).
+    pub fn create_todo_in_folder(
+        &mut self,
+        folder_rel: Option<&str>,
+        order: FileSortOrder,
+    ) -> Result<String, String> {
+        let prefix = folder_rel
+            .map(|f| f.trim_matches('/'))
+            .filter(|f| !f.is_empty());
+        let mut candidate = match prefix {
+            Some(dir) => format!("{}/Untitled.todo.md", dir),
+            None => "Untitled.todo.md".to_string(),
+        };
         let mut n = 2usize;
         while self.note_index.contains_key(&candidate) || self.root.join(&candidate).exists() {
-            candidate = format!("Untitled {}.todo.md", n);
+            candidate = match prefix {
+                Some(dir) => format!("{}/Untitled {}.todo.md", dir, n),
+                None => format!("Untitled {}.todo.md", n),
+            };
             n += 1;
         }
-        let stem = candidate.trim_end_matches(".todo.md");
+        let fname = candidate.rsplit('/').next().unwrap_or(&candidate);
+        let stem = fname.trim_end_matches(".todo.md");
         let initial = format!("---\ntitle: {}\ntags:\n  - todo\n---\n\n# {}\n\n", stem, stem);
         self.create_note_with_order(&candidate, &initial, order)
     }
 
-    /// Create a unique `Untitled.md` (or `Untitled 2.md`, ...) immediately in the vault root.
-    pub fn create_untitled_note(&mut self, order: FileSortOrder) -> Result<String, String> {
-        let mut candidate = "Untitled.md".to_string();
+    /// Create a unique `Untitled.md` inside `folder_rel` (or vault root if `None`).
+    pub fn create_note_in_folder(
+        &mut self,
+        folder_rel: Option<&str>,
+        order: FileSortOrder,
+    ) -> Result<String, String> {
+        let prefix = folder_rel
+            .map(|f| f.trim_matches('/'))
+            .filter(|f| !f.is_empty());
+        let mut candidate = match prefix {
+            Some(dir) => format!("{}/Untitled.md", dir),
+            None => "Untitled.md".to_string(),
+        };
         let mut n = 2usize;
         while self.note_index.contains_key(&candidate) || self.root.join(&candidate).exists() {
-            candidate = format!("Untitled {}.md", n);
+            candidate = match prefix {
+                Some(dir) => format!("{}/Untitled {}.md", dir, n),
+                None => format!("Untitled {}.md", n),
+            };
             n += 1;
         }
-        let stem = candidate.trim_end_matches(".md");
+        let fname = candidate.rsplit('/').next().unwrap_or(&candidate);
+        let stem = fname.trim_end_matches(".md");
         let initial = format!("# {}\n\n", stem);
         self.create_note_with_order(&candidate, &initial, order)
+    }
+
+    /// Create a unique `Untitled.md` (or `Untitled 2.md`, ...) immediately in the vault root.
+    #[cfg(test)]
+    pub fn create_untitled_note(&mut self, order: FileSortOrder) -> Result<String, String> {
+        self.create_note_in_folder(None, order)
+    }
+
+    /// Create a unique `New Folder` inside `parent_rel` (or vault root if `None`).
+    pub fn create_folder(
+        &mut self,
+        parent_rel: Option<&str>,
+        order: FileSortOrder,
+    ) -> Result<String, String> {
+        let prefix = parent_rel
+            .map(|f| f.trim_matches('/'))
+            .filter(|f| !f.is_empty());
+        let mut candidate = match prefix {
+            Some(dir) => format!("{}/New Folder", dir),
+            None => "New Folder".to_string(),
+        };
+        let mut n = 2usize;
+        while self.folders.contains(&candidate) || self.root.join(&candidate).exists() {
+            candidate = match prefix {
+                Some(dir) => format!("{}/New Folder {}", dir, n),
+                None => format!("New Folder {}", n),
+            };
+            n += 1;
+        }
+        let abs = self.root.join(&candidate);
+        fs::create_dir_all(&abs).map_err(|e| format!("Failed to create folder: {}", e))?;
+        self.folders.insert(candidate.clone());
+        self.resort(order);
+        Ok(candidate)
+    }
+
+    /// Rename a folder on disk and update all contained notes, subfolders, tags, and bookmarks.
+    pub fn rename_folder(
+        &mut self,
+        old_rel: &str,
+        new_name_input: &str,
+        order: FileSortOrder,
+    ) -> Result<String, String> {
+        let trimmed = new_name_input.trim().replace('\\', "/").trim_matches('/').to_string();
+        if trimmed.is_empty() {
+            return Err("Folder name cannot be empty".to_string());
+        }
+        let old_clean = old_rel.trim_matches('/');
+        let new_rel = if trimmed.contains('/') {
+            trimmed
+        } else if let Some((parent, _)) = old_clean.rsplit_once('/') {
+            format!("{}/{}", parent, trimmed)
+        } else {
+            trimmed
+        };
+        if new_rel == old_clean {
+            return Ok(new_rel);
+        }
+        let old_abs = self.root.join(old_clean);
+        let new_abs = self.root.join(&new_rel);
+        if new_abs.exists() {
+            return Err(format!("Folder '{}' already exists", new_rel));
+        }
+        if let Some(parent) = new_abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::rename(&old_abs, &new_abs).map_err(|e| format!("Failed to rename folder: {}", e))?;
+
+        let old_prefix = format!("{}/", old_clean);
+        let new_prefix = format!("{}/", new_rel);
+
+        // Update all notes inside this folder
+        for note in &mut self.notes {
+            if let Some(rest) = note.rel_path.strip_prefix(&old_prefix) {
+                let updated = format!("{}{}", new_prefix, rest);
+                note.abs_path = self.root.join(&updated);
+                note.rel_path = updated;
+            }
+        }
+        // Update tags map
+        for list in self.tags.values_mut() {
+            for p in list.iter_mut() {
+                if let Some(rest) = p.strip_prefix(&old_prefix) {
+                    *p = format!("{}{}", new_prefix, rest);
+                }
+            }
+        }
+        // Update bookmarks
+        let mut bm_changed = false;
+        let updated_bms: BTreeSet<String> = self
+            .bookmarks
+            .iter()
+            .map(|p| {
+                if let Some(rest) = p.strip_prefix(&old_prefix) {
+                    bm_changed = true;
+                    format!("{}{}", new_prefix, rest)
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        if bm_changed {
+            self.bookmarks = updated_bms;
+            self.save_bookmarks();
+        }
+        // Update explicit folder registry
+        let updated_folders: BTreeSet<String> = self
+            .folders
+            .iter()
+            .map(|f| {
+                if f == old_clean {
+                    new_rel.clone()
+                } else if let Some(rest) = f.strip_prefix(&old_prefix) {
+                    format!("{}{}", new_prefix, rest)
+                } else {
+                    f.clone()
+                }
+            })
+            .collect();
+        self.folders = updated_folders;
+        self.folders.insert(new_rel.clone());
+
+        self.resort(order);
+        Ok(new_rel)
+    }
+
+    /// Delete a folder (moving to macOS Trash when available) and remove all notes inside it.
+    /// Returns the list of deleted note relative paths.
+    pub fn delete_folder(
+        &mut self,
+        folder_rel: &str,
+        order: FileSortOrder,
+    ) -> Result<Vec<String>, String> {
+        let clean = folder_rel.trim_matches('/');
+        let abs = self.root.join(clean);
+        if abs.exists() {
+            crate::macos_menu::trash_or_remove_file(&abs)?;
+        }
+
+        let prefix = format!("{}/", clean);
+        let mut removed_notes = Vec::new();
+        let mut removed_pairs: Vec<(String, Vec<String>)> = Vec::new();
+        self.notes.retain(|n| {
+            if n.rel_path.starts_with(&prefix) {
+                removed_notes.push(n.rel_path.clone());
+                removed_pairs.push((n.rel_path.clone(), n.tags.clone()));
+                false
+            } else {
+                true
+            }
+        });
+
+        for (rel, tags) in removed_pairs {
+            self.update_note_tags_incremental(&rel, &tags, &[]);
+        }
+
+        let prev_bm_len = self.bookmarks.len();
+        self.bookmarks.retain(|p| !p.starts_with(&prefix));
+        if self.bookmarks.len() != prev_bm_len {
+            self.save_bookmarks();
+        }
+
+        self.folders.retain(|f| f != clean && !f.starts_with(&prefix));
+        self.resort(order);
+        Ok(removed_notes)
     }
 
     #[allow(dead_code)]
@@ -932,6 +1139,7 @@ fn build_folder_tree(
     root_name: &str,
     notes: &[NoteEntry],
     note_index: &HashMap<String, usize>,
+    explicit_folders: &BTreeSet<String>,
     order: FileSortOrder,
 ) -> FolderNode {
     let mut root = FolderNode {
@@ -944,6 +1152,13 @@ fn build_folder_tree(
         files: Vec::new(),
     };
 
+    for folder_rel in explicit_folders {
+        let parts: Vec<&str> = folder_rel.split('/').filter(|s| !s.is_empty()).collect();
+        if !parts.is_empty() {
+            ensure_folder_in_tree(&mut root, &parts, "");
+        }
+    }
+
     for note in notes {
         let parts: Vec<&str> = note.rel_path.split('/').collect();
         insert_into_tree(&mut root, &parts, &note.rel_path, "");
@@ -951,6 +1166,33 @@ fn build_folder_tree(
 
     sort_and_count_tree(&mut root, notes, note_index, order);
     root
+}
+
+fn ensure_folder_in_tree(node: &mut FolderNode, parts: &[&str], prefix: &str) {
+    if parts.is_empty() {
+        return;
+    }
+    let dir_name = parts[0];
+    let next_prefix = if prefix.is_empty() {
+        dir_name.to_string()
+    } else {
+        format!("{}/{}", prefix, dir_name)
+    };
+    let child = if let Some(existing) = node.folders.iter_mut().find(|f| f.name == dir_name) {
+        existing
+    } else {
+        node.folders.push(FolderNode {
+            name: dir_name.to_string(),
+            rel_path: next_prefix.clone(),
+            total_files: 0,
+            latest_modified: 0,
+            latest_created: 0,
+            folders: Vec::new(),
+            files: Vec::new(),
+        });
+        node.folders.last_mut().unwrap()
+    };
+    ensure_folder_in_tree(child, &parts[1..], &next_prefix);
 }
 
 fn insert_into_tree(node: &mut FolderNode, parts: &[&str], full_rel: &str, prefix: &str) {
@@ -1107,6 +1349,27 @@ mod tests {
         assert!(!tmp.join("note.md").exists());
         assert!(!vault.tags.contains_key("updated"));
         assert!(!vault.bookmarks.contains("note.md"));
+
+        // Folder CRUD: create folder -> add note inside -> rename folder -> delete folder
+        let folder = vault
+            .create_folder(None, FileSortOrder::ModifiedDesc)
+            .unwrap();
+        assert_eq!(folder, "New Folder");
+        let child_note = vault
+            .create_note_in_folder(Some(&folder), FileSortOrder::ModifiedDesc)
+            .unwrap();
+        assert_eq!(child_note, "New Folder/Untitled.md");
+        let renamed_folder = vault
+            .rename_folder(&folder, "Projects", FileSortOrder::ModifiedDesc)
+            .unwrap();
+        assert_eq!(renamed_folder, "Projects");
+        assert!(vault.note("Projects/Untitled.md").is_some());
+        let deleted = vault
+            .delete_folder("Projects", FileSortOrder::ModifiedDesc)
+            .unwrap();
+        assert_eq!(deleted, vec!["Projects/Untitled.md"]);
+        assert!(vault.note("Projects/Untitled.md").is_none());
+        assert!(!tmp.join("Projects").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

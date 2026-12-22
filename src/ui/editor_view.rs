@@ -247,7 +247,8 @@ impl MiDWorkspace {
                     .items_center()
                     .flex_shrink_0()
                     .gap(px(6.0))
-                    .when(has_yaml, |el| {
+                    .when(kind == NoteKind::Markdown, |el| {
+                        let expanded = !self.yaml_collapsed && (has_yaml || self.prop_adding);
                         el.child(
                             div()
                                 .id("bc-toggle-yaml")
@@ -260,19 +261,35 @@ impl MiDWorkspace {
                                 .hover(|s| s.bg(t.bg_hover))
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(t.text_muted)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.yaml_collapsed = !this.yaml_collapsed;
+                                .text_color(if expanded {
+                                    t.accent_primary
+                                } else {
+                                    t.text_muted
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if expanded {
+                                        this.yaml_collapsed = true;
+                                        this.cancel_property_edit();
+                                    } else {
+                                        this.yaml_collapsed = false;
+                                        if !has_yaml {
+                                            this.start_add_property();
+                                        }
+                                    }
                                     cx.notify();
                                 }))
                                 .child(icon(
-                                    if self.yaml_collapsed {
+                                    if !expanded {
                                         Icon::ChevronRight
                                     } else {
                                         Icon::ChevronDown
                                     },
                                     px(11.0),
-                                    t.text_muted,
+                                    if expanded {
+                                        t.accent_primary
+                                    } else {
+                                        t.text_muted
+                                    },
                                 ))
                                 .child(self.tr("editor.properties")),
                         )
@@ -422,14 +439,30 @@ impl MiDWorkspace {
                         .min_w_0()
                         .when(!is_dual, |el| el.max_w(px(820.0)).mx_auto())
                         .gap(px(2.0))
-                        .children((0..total_lines).map(|row_idx| {
-                            self.render_rich_editor_line(
+                        .children((0..total_lines).filter_map(|row_idx| {
+                            // Hide raw YAML frontmatter lines in merged rich editor while Property Editor card is visible
+                            let syn = tab
+                                .cached_line_syntax
+                                .get(row_idx)
+                                .copied()
+                                .unwrap_or(LineSyntaxKind::Normal);
+                            if !self.yaml_collapsed
+                                && matches!(
+                                    syn,
+                                    LineSyntaxKind::FrontmatterFence
+                                        | LineSyntaxKind::FrontmatterKey
+                                )
+                                && row_idx != buf.row
+                            {
+                                return None;
+                            }
+                            Some(self.render_rich_editor_line(
                                 tab_idx,
                                 row_idx,
                                 is_focused,
                                 cursor_color,
                                 cx,
-                            )
+                            ))
                         })),
                 )
                 .into_any_element()
@@ -623,17 +656,18 @@ impl MiDWorkspace {
                     this.show_editor_context_menu(event.position, window, cx);
                 }),
             )
-            .when_some(frontmatter, |el, fm| {
-                el.when(!self.yaml_collapsed, |inner| {
+            .when(
+                is_md && !self.yaml_collapsed && (frontmatter.is_some() || self.prop_adding),
+                |inner| {
                     inner.child(
                         div()
                             .px(px(16.0))
                             .pt(px(12.0))
                             .pb(px(6.0))
-                            .child(self.render_yaml_card(fm, cx)),
+                            .child(self.render_yaml_card(frontmatter, cx)),
                     )
-                })
-            })
+                },
+            )
             .child(editor_body)
     }
 
@@ -866,8 +900,19 @@ impl MiDWorkspace {
         row_div.into_any_element()
     }
 
-    fn render_yaml_card(&self, fm: &ParsedFrontmatter, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Structured interactive YAML Property Editor (add, edit, remove properties & list tags — no raw YAML needed!)
+    fn render_yaml_card(
+        &self,
+        fm: Option<&ParsedFrontmatter>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme;
+        let fields = fm.map(|f| f.fields.as_slice()).unwrap_or(&[]);
+        let error = fm.and_then(|f| f.error.clone());
+        let key_focused = self.input_focus == InputFocus::PropNewKey;
+        let val_focused = self.input_focus == InputFocus::PropNewVal;
+        let edit_focused = self.input_focus == InputFocus::PropEditVal;
+
         div()
             .flex()
             .flex_col()
@@ -877,6 +922,12 @@ impl MiDWorkspace {
             .bg(t.bg_elevated)
             .border_1()
             .border_color(t.border_subtle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -896,23 +947,21 @@ impl MiDWorkspace {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .id("toggle-raw-yaml")
-                                    .px(px(6.0))
+                                    .id("prop-add-btn")
+                                    .px(px(7.0))
                                     .py(px(1.5))
-                                    .rounded(px(4.0))
-                                    .hover(|s| s.bg(t.bg_hover))
+                                    .rounded(px(5.0))
+                                    .bg(t.accent_soft)
+                                    .hover(|s| s.bg(t.bg_selected))
                                     .cursor_pointer()
                                     .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.accent_primary)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_raw_yaml = !this.show_raw_yaml;
+                                        this.start_add_property();
                                         cx.notify();
                                     }))
-                                    .child(if self.show_raw_yaml {
-                                        self.tr("editor.structured")
-                                    } else {
-                                        self.tr("editor.raw_yaml")
-                                    }),
+                                    .child(self.tr("editor.add_property")),
                             )
                             .child(
                                 div()
@@ -926,13 +975,14 @@ impl MiDWorkspace {
                                     .text_color(t.text_muted)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.yaml_collapsed = true;
+                                        this.cancel_property_edit();
                                         cx.notify();
                                     }))
                                     .child(self.tr("editor.hide")),
                             ),
                     ),
             )
-            .when_some(fm.error.clone(), |el, err| {
+            .when_some(error, |el, err| {
                 el.child(
                     div()
                         .text_xs()
@@ -940,37 +990,140 @@ impl MiDWorkspace {
                         .child(format!("YAML parse warning: {}", err)),
                 )
             })
-            .when(self.show_raw_yaml, |el| {
+            .when(fields.is_empty() && !self.prop_adding, |el| {
                 el.child(
                     div()
-                        .p(px(8.0))
-                        .rounded(px(5.0))
-                        .bg(t.bg_code)
-                        .font_family("monospace")
+                        .py(px(4.0))
                         .text_xs()
-                        .text_color(t.text_secondary)
-                        .child(fm.raw.clone()),
+                        .text_color(t.text_muted)
+                        .child(self.tr("editor.no_properties")),
                 )
             })
-            .when(!self.show_raw_yaml, |el| {
-                el.children(fm.fields.iter().enumerate().map(|(fi, field)| {
-                    let key = field.key.clone();
-                    let is_tags_field =
-                        key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag");
-                    let val_el: AnyElement = match &field.value {
+            .children(fields.iter().enumerate().map(|(fi, field)| {
+                let key = field.key.clone();
+                let is_tags_field =
+                    key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag");
+                let is_editing = self.prop_edit_idx == Some(fi);
+
+                let val_el: AnyElement = if is_editing {
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("prop-edit-in-{}", fi)))
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(t.bg_input)
+                                .border_1()
+                                .border_color(if edit_focused {
+                                    t.accent_primary
+                                } else {
+                                    t.border_strong
+                                })
+                                .cursor_text()
+                                .text_xs()
+                                .when(edit_focused, |d| {
+                                    d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.input_focus = InputFocus::PropEditVal;
+                                    cx.notify();
+                                }))
+                                .child(self.prop_edit_val.render_content(
+                                    self.tr("editor.prop_val_placeholder"),
+                                    edit_focused,
+                                    t,
+                                    px(13.0),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("prop-edit-ok-{}", fi)))
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .bg(t.accent_primary)
+                                .text_color(rgb(0xffffff))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.commit_edit_property(cx);
+                                    cx.notify();
+                                }))
+                                .child(self.tr("editor.apply")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("prop-edit-cancel-{}", fi)))
+                                .px(px(6.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .hover(|s| s.bg(t.bg_hover))
+                                .text_color(t.text_muted)
+                                .text_size(px(11.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_property_edit();
+                                    cx.notify();
+                                }))
+                                .child(self.tr("editor.cancel")),
+                        )
+                        .into_any_element()
+                } else {
+                    match &field.value {
                         YamlDisplayValue::Scalar(s) => div()
+                            .id(SharedString::from(format!("prop-val-{}", fi)))
                             .flex_1()
                             .min_w_0()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .hover(|st| st.bg(t.bg_hover))
+                            .cursor_text()
                             .text_xs()
-                            .text_color(t.text_primary)
-                            .child(s.clone())
+                            .text_color(if s.is_empty() {
+                                t.text_muted
+                            } else {
+                                t.text_primary
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_edit_property(fi);
+                                cx.notify();
+                            }))
+                            .child(if s.is_empty() {
+                                "—".to_string()
+                            } else {
+                                s.clone()
+                            })
                             .into_any_element(),
                         YamlDisplayValue::List(items) => div()
+                            .id(SharedString::from(format!("prop-list-{}", fi)))
                             .flex()
                             .flex_wrap()
+                            .items_center()
                             .flex_1()
                             .min_w_0()
                             .gap(px(4.0))
+                            .px(px(4.0))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .hover(|st| st.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_edit_property(fi);
+                                cx.notify();
+                            }))
                             .children(items.iter().enumerate().map(|(ii, item)| {
                                 let c = t.tag_color(item);
                                 let clean_tag = item.trim_start_matches('#').to_string();
@@ -981,39 +1134,215 @@ impl MiDWorkspace {
                                 };
                                 div()
                                     .id(SharedString::from(format!("yaml-chip-{}-{}", fi, ii)))
-                                    .px(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .pl(px(7.0))
+                                    .pr(px(4.0))
                                     .py(px(1.5))
-                                    .rounded(px(99.0))
+                                    .rounded_full()
                                     .bg(t.soft_bg(c))
                                     .text_color(c)
                                     .text_xs()
-                                    .when(is_tags_field, |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.border_color(c))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "yaml-chip-lbl-{}-{}",
+                                                fi, ii
+                                            )))
+                                            .when(is_tags_field, |d| {
+                                                d.cursor_pointer().on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_tag_in_sidebar(&clean_tag);
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            })
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "yaml-chip-rm-{}-{}",
+                                                fi, ii
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(13.0))
+                                            .h(px(13.0))
+                                            .rounded_full()
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_tag_in_sidebar(&clean_tag);
+                                                cx.stop_propagation();
+                                                this.remove_property_list_item(fi, ii, cx);
                                                 cx.notify();
                                             }))
-                                    })
-                                    .child(label)
+                                            .child(icon(Icon::Close, px(9.0), c)),
+                                    )
                             }))
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_muted)
+                                    .child("+"),
+                            )
                             .into_any_element(),
-                    };
+                    }
+                };
 
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(92.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child(format!("{}:", key)),
+                    )
+                    .child(val_el)
+                    .when(!is_editing, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("prop-del-{}", fi)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .flex_shrink_0()
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(t.bg_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_property(fi, cx);
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Close, px(10.5), t.text_muted)),
+                        )
+                    })
+            }))
+            // Inline "+ Add Property" editor row
+            .when(self.prop_adding, |el| {
+                el.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(6.0))
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(t.border_subtle)
                         .child(
                             div()
-                                .w(px(88.0))
+                                .id("prop-new-key-in")
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .w(px(136.0))
                                 .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(3.5))
+                                .rounded(px(5.0))
+                                .bg(t.bg_input)
+                                .border_1()
+                                .border_color(if key_focused {
+                                    t.accent_primary
+                                } else {
+                                    t.border_strong
+                                })
+                                .cursor_text()
                                 .text_xs()
-                                .text_color(t.text_muted)
-                                .child(format!("{}:", key)),
+                                .when(key_focused, |d| {
+                                    d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.input_focus = InputFocus::PropNewKey;
+                                    cx.notify();
+                                }))
+                                .child(self.prop_new_key.render_content(
+                                    self.tr("editor.prop_key_placeholder"),
+                                    key_focused,
+                                    t,
+                                    px(13.0),
+                                )),
                         )
-                        .child(val_el)
-                }))
+                        .child(
+                            div()
+                                .id("prop-new-val-in")
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(7.0))
+                                .py(px(3.5))
+                                .rounded(px(5.0))
+                                .bg(t.bg_input)
+                                .border_1()
+                                .border_color(if val_focused {
+                                    t.accent_primary
+                                } else {
+                                    t.border_strong
+                                })
+                                .cursor_text()
+                                .text_xs()
+                                .when(val_focused, |d| {
+                                    d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.input_focus = InputFocus::PropNewVal;
+                                    cx.notify();
+                                }))
+                                .child(self.prop_new_val.render_content(
+                                    self.tr("editor.prop_val_placeholder"),
+                                    val_focused,
+                                    t,
+                                    px(13.0),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("prop-add-confirm")
+                                .px(px(8.0))
+                                .py(px(3.5))
+                                .rounded(px(5.0))
+                                .bg(t.accent_primary)
+                                .text_color(rgb(0xffffff))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.commit_add_property(cx);
+                                    cx.notify();
+                                }))
+                                .child(self.tr("editor.apply")),
+                        )
+                        .child(
+                            div()
+                                .id("prop-add-cancel")
+                                .px(px(6.0))
+                                .py(px(3.5))
+                                .rounded(px(5.0))
+                                .hover(|s| s.bg(t.bg_hover))
+                                .text_color(t.text_muted)
+                                .text_size(px(11.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_property_edit();
+                                    cx.notify();
+                                }))
+                                .child(self.tr("editor.cancel")),
+                        ),
+                )
             })
     }
 
@@ -1043,12 +1372,13 @@ impl MiDWorkspace {
             .min_w_0()
             .when(centered_reading, |el| el.max_w(px(740.0)).mx_auto())
             .gap(px(12.0))
-            .when_some(frontmatter, |el, fm| {
-                el.when(
-                    self.editor_mode == EditorMode::View && !self.yaml_collapsed,
-                    |inner| inner.child(self.render_yaml_card(fm, cx)),
-                )
-            })
+            .when(
+                kind == NoteKind::Markdown
+                    && self.editor_mode == EditorMode::View
+                    && !self.yaml_collapsed
+                    && (frontmatter.is_some() || self.prop_adding),
+                |inner| inner.child(self.render_yaml_card(frontmatter, cx)),
+            )
             .when(kind == NoteKind::PlainText, |el| {
                 let preview: String = raw_text.chars().take(24_000).collect();
                 let selectable = self.render_selectable_text(

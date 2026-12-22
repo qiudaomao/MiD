@@ -261,6 +261,22 @@ impl VimBuffer {
         self.mark_mutated();
     }
 
+    /// Replace the entire buffer text (e.g. after structured YAML property edits) while keeping undo history.
+    pub fn replace_all_text(&mut self, new_text: &str) {
+        self.push_undo();
+        let mut lines: Vec<String> = new_text.lines().map(|l| l.to_string()).collect();
+        if new_text.ends_with('\n') {
+            lines.push(String::new());
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        self.lines = lines;
+        self.marked_range = None;
+        self.clamp_cursor();
+        self.mark_mutated();
+    }
+
     pub fn to_text(&self) -> String {
         self.lines.join("\n")
     }

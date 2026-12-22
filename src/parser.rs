@@ -151,6 +151,55 @@ pub fn compute_line_syntax(lines: &[String], is_markdown: bool) -> Vec<LineSynta
     out
 }
 
+/// Serialize structured `YamlField` entries back into a clean YAML frontmatter header,
+/// preserving the markdown body below untouched. Removes the frontmatter block if `fields` is empty.
+pub fn update_frontmatter_fields(doc: &str, fields: &[YamlField]) -> String {
+    let (_, body) = split_frontmatter(doc);
+    let clean_body = body.trim_start_matches(['\r', '\n']);
+
+    if fields.is_empty() {
+        return clean_body.to_string();
+    }
+
+    let mut map = serde_yaml::Mapping::new();
+    for field in fields {
+        let key = field.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = match &field.value {
+            YamlDisplayValue::Scalar(s) => Value::String(s.clone()),
+            YamlDisplayValue::List(items) => Value::Sequence(
+                items
+                    .iter()
+                    .map(|item| Value::String(item.clone()))
+                    .collect(),
+            ),
+        };
+        map.insert(Value::String(key.to_string()), val);
+    }
+
+    if map.is_empty() {
+        return clean_body.to_string();
+    }
+
+    let yaml_body = serde_yaml::to_string(&Value::Mapping(map)).unwrap_or_default();
+    let yaml_trimmed = yaml_body
+        .strip_prefix("---\n")
+        .unwrap_or(&yaml_body)
+        .trim_end();
+
+    let mut out = String::with_capacity(yaml_trimmed.len() + clean_body.len() + 16);
+    out.push_str("---\n");
+    out.push_str(yaml_trimmed);
+    out.push_str("\n---\n");
+    if !clean_body.is_empty() {
+        out.push('\n');
+        out.push_str(clean_body);
+    }
+    out
+}
+
 /// Split YAML frontmatter (`---` ... `---`) from the markdown body.
 pub fn split_frontmatter(input: &str) -> (Option<ParsedFrontmatter>, &str) {
     let normalized = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -1073,5 +1122,31 @@ mod tests {
             extract_line_image_ref("![[assets/pic.png|400]]").as_deref(),
             Some("assets/pic.png")
         );
+    }
+
+    #[test]
+    fn updates_and_removes_yaml_frontmatter_fields_cleanly() {
+        let doc = "# Hello\nBody text\n";
+        let fields = vec![
+            YamlField {
+                key: "title".into(),
+                value: YamlDisplayValue::Scalar("My Note".into()),
+            },
+            YamlField {
+                key: "tags".into(),
+                value: YamlDisplayValue::List(vec!["rust".into(), "笔记".into()]),
+            },
+        ];
+        let updated = update_frontmatter_fields(doc, &fields);
+        let (fm, body) = split_frontmatter(&updated);
+        let fm = fm.expect("frontmatter should be created");
+        assert_eq!(fm.title.as_deref(), Some("My Note"));
+        assert_eq!(fm.tags, vec!["rust", "笔记"]);
+        assert!(body.contains("# Hello"));
+        assert!(body.contains("Body text"));
+
+        let cleared = update_frontmatter_fields(&updated, &[]);
+        assert!(split_frontmatter(&cleared).0.is_none());
+        assert!(cleared.starts_with("# Hello"));
     }
 }

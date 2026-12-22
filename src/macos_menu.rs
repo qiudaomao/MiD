@@ -39,7 +39,7 @@ impl NativeMenuEntry {
     }
 }
 
-/// Move a file to macOS Trash when possible, falling back to `std::fs::remove_file`.
+/// Move a file or directory to macOS Trash when possible, falling back to `std::fs::remove_file`/`remove_dir_all`.
 pub fn trash_or_remove_file(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -53,7 +53,11 @@ pub fn trash_or_remove_file(path: &Path) -> Result<(), String> {
             }
         }
     }
-    std::fs::remove_file(path).map_err(|e| format!("Failed to delete file: {}", e))
+    if path.is_dir() {
+        std::fs::remove_dir_all(path).map_err(|e| format!("Failed to delete folder: {}", e))
+    } else {
+        std::fs::remove_file(path).map_err(|e| format!("Failed to delete file: {}", e))
+    }
 }
 
 /// Reveal a local file or folder in macOS Finder (or OS file manager).
