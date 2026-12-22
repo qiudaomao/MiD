@@ -1,0 +1,164 @@
+use gpui::{Pixels, Point, Window};
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub enum NativeMenuEntry {
+    Item {
+        id: usize,
+        title: String,
+        key_equivalent: &'static str,
+        enabled: bool,
+    },
+    Separator,
+}
+
+impl NativeMenuEntry {
+    pub fn item(id: usize, title: impl Into<String>, key_equivalent: &'static str, enabled: bool) -> Self {
+        Self::Item {
+            id,
+            title: title.into(),
+            key_equivalent,
+            enabled,
+        }
+    }
+
+    pub fn separator() -> Self {
+        Self::Separator
+    }
+}
+
+/// Reveal a local file or folder in macOS Finder (or OS file manager).
+pub fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+}
+
+/// Show a genuine native macOS `NSMenu` context popup at the given GPUI window position.
+/// Returns the selected `id` if the user clicked an item, or `None` if dismissed.
+#[cfg(target_os = "macos")]
+pub fn show_native_context_menu(
+    window: &Window,
+    gpui_pos: Point<Pixels>,
+    entries: &[NativeMenuEntry],
+) -> Option<usize> {
+    use objc2::runtime::AnyObject;
+    use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{NSMenu, NSMenuItem, NSView};
+    use objc2_foundation::{NSObject, NSPoint, NSString};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CLICKED_TAG: Cell<Option<isize>> = const { Cell::new(None) };
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "MiDNativeContextMenuTarget"]
+        struct MenuTarget;
+
+        impl MenuTarget {
+            #[unsafe(method(menuItemClicked:))]
+            fn menu_item_clicked(&self, sender: &NSMenuItem) {
+                let tag = sender.tag();
+                CLICKED_TAG.with(|c| c.set(Some(tag)));
+            }
+        }
+    );
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return None;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+
+    unsafe {
+        let mtm = MainThreadMarker::new()?;
+        let metal_view: &NSView = &*(appkit.ns_view.as_ptr() as *const NSView);
+
+        let target: objc2::rc::Retained<MenuTarget> =
+            msg_send![MenuTarget::alloc(), init];
+        let target_obj: &AnyObject = &target;
+
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
+        menu.setAutoenablesItems(false);
+
+        for entry in entries {
+            match entry {
+                NativeMenuEntry::Separator => {
+                    let sep = NSMenuItem::separatorItem(mtm);
+                    menu.addItem(&sep);
+                }
+                NativeMenuEntry::Item {
+                    id,
+                    title,
+                    key_equivalent,
+                    enabled,
+                } => {
+                    let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &NSString::from_str(title),
+                        Some(sel!(menuItemClicked:)),
+                        &NSString::from_str(key_equivalent),
+                    );
+                    item.setTarget(Some(target_obj));
+                    item.setTag(*id as isize);
+                    item.setEnabled(*enabled);
+                    menu.addItem(&item);
+                }
+            }
+        }
+
+        // Convert GPUI top-left coordinates to AppKit NSView coordinates
+        let gpui_x: f64 = f32::from(gpui_pos.x) as f64;
+        let gpui_y: f64 = f32::from(gpui_pos.y) as f64;
+        let ns_y = if metal_view.isFlipped() {
+            gpui_y
+        } else {
+            metal_view.bounds().size.height - gpui_y
+        };
+        let location = NSPoint::new(gpui_x, ns_y);
+
+        CLICKED_TAG.with(|c| c.set(None));
+        let accepted = menu.popUpMenuPositioningItem_atLocation_inView(
+            None,
+            location,
+            Some(metal_view),
+        );
+
+        if accepted {
+            CLICKED_TAG
+                .with(|c| c.take())
+                .and_then(|t| usize::try_from(t).ok())
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_native_context_menu(
+    _window: &Window,
+    _gpui_pos: Point<Pixels>,
+    _entries: &[NativeMenuEntry],
+) -> Option<usize> {
+    None
+}

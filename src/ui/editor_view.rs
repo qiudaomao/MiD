@@ -2,7 +2,10 @@ use crate::icons::{Icon, icon};
 use crate::parser::{
     LineSyntaxKind, MdBlock, MdInline, ParsedFrontmatter, YamlDisplayValue, toggle_checkbox_at,
 };
-use crate::ui::{EditorMode, InputFocus, MiDWorkspace};
+use crate::ui::{
+    EditorMode, InputFocus, MiDWorkspace, PreviewPos, PreviewSelection, clamp_char_boundary,
+    word_bounds_at,
+};
 use crate::vault::NoteKind;
 use crate::vim::{VimBuffer, VimMode};
 use gpui::prelude::FluentBuilder;
@@ -155,6 +158,7 @@ impl MiDWorkspace {
                         effective_mode == EditorMode::View || effective_mode == EditorMode::Dual,
                         |el| {
                             el.child(self.render_preview_pane(
+                                active_idx,
                                 note_kind,
                                 frontmatter,
                                 blocks,
@@ -491,7 +495,17 @@ impl MiDWorkspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.input_focus = InputFocus::Editor;
+                    if let Some(tab) = this.active_tab_mut() {
+                        tab.preview_selection = None;
+                    }
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.input_focus = InputFocus::Editor;
+                    this.show_editor_context_menu(event.position, window, cx);
                 }),
             )
             .when_some(frontmatter, |el, fm| {
@@ -838,6 +852,7 @@ impl MiDWorkspace {
     #[allow(clippy::too_many_arguments)]
     fn render_preview_pane(
         &self,
+        tab_idx: usize,
         kind: NoteKind,
         frontmatter: Option<&ParsedFrontmatter>,
         blocks: &[MdBlock],
@@ -849,6 +864,9 @@ impl MiDWorkspace {
         let t = self.theme;
         let capped_blocks = &blocks[..blocks.len().min(MAX_PREVIEW_BLOCKS)];
         let remaining_blocks = blocks.len().saturating_sub(capped_blocks.len());
+
+        // Refresh live TextLayout registry for this render frame so selection hit-testing is exact
+        self.tabs[tab_idx].preview_layouts.borrow_mut().clear();
 
         let inner = div()
             .flex()
@@ -865,6 +883,13 @@ impl MiDWorkspace {
             })
             .when(kind == NoteKind::PlainText, |el| {
                 let preview: String = raw_text.chars().take(24_000).collect();
+                let selectable = self.render_selectable_text(
+                    tab_idx,
+                    0,
+                    preview,
+                    Vec::new(),
+                    cx,
+                );
                 el.child(
                     div()
                         .p(px(16.0))
@@ -875,12 +900,12 @@ impl MiDWorkspace {
                         .font_family("monospace")
                         .text_sm()
                         .text_color(t.text_primary)
-                        .child(preview),
+                        .child(selectable),
                 )
             })
             .when(kind == NoteKind::Markdown, |el| {
                 el.children(capped_blocks.iter().enumerate().map(|(bi, block)| {
-                    self.render_md_block(bi, block, image_paths, cx)
+                    self.render_md_block(tab_idx, bi, block, image_paths, cx)
                 }))
                 .when(remaining_blocks > 0, |inner| {
                     inner.child(
@@ -909,11 +934,126 @@ impl MiDWorkspace {
             .bg(t.bg_canvas)
             .px(px(if centered_reading { 40.0 } else { 26.0 }))
             .py(px(26.0))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.show_preview_context_menu(event.position, window, cx);
+                }),
+            )
             .child(inner)
+    }
+
+    /// Build a selectable `StyledText` block with native I-beam cursor, click/drag/double-click/
+    /// triple-click selection, Shift-extend, and preserved rich highlights under the selection tint.
+    fn render_selectable_text(
+        &self,
+        tab_idx: usize,
+        block_idx: usize,
+        text: String,
+        base_highlights: Vec<(Range<usize>, HighlightStyle)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let sel_range = self.tabs[tab_idx].preview_selection_range_for_block(block_idx, text.len());
+        let final_highlights = if let Some(sel) = sel_range {
+            merge_selection_highlight(base_highlights, sel, t.selection_bg.into())
+        } else {
+            base_highlights
+        };
+
+        let styled = if final_highlights.is_empty() {
+            StyledText::new(text.clone())
+        } else {
+            StyledText::new(text.clone()).with_highlights(final_highlights)
+        };
+        let layout_handle = styled.layout().clone();
+        self.tabs[tab_idx]
+            .preview_layouts
+            .borrow_mut()
+            .insert(block_idx, (text, layout_handle.clone()));
+
+        div()
+            .w_full()
+            .min_w_0()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.focus_handle.focus(window);
+                    let Some(tab) = this.tabs.get_mut(tab_idx) else {
+                        return;
+                    };
+                    let raw_text = tab
+                        .preview_layouts
+                        .borrow()
+                        .get(&block_idx)
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_default();
+                    let offset = match layout_handle.index_for_position(event.position) {
+                        Ok(ix) | Err(ix) => clamp_char_boundary(&raw_text, ix),
+                    };
+
+                    if event.click_count >= 3 {
+                        tab.preview_selection = Some(PreviewSelection {
+                            anchor: PreviewPos {
+                                block_idx,
+                                byte_offset: 0,
+                            },
+                            head: PreviewPos {
+                                block_idx,
+                                byte_offset: raw_text.len(),
+                            },
+                        });
+                        this.preview_dragging = false;
+                    } else if event.click_count == 2 {
+                        let range = word_bounds_at(&raw_text, offset);
+                        tab.preview_selection = Some(PreviewSelection {
+                            anchor: PreviewPos {
+                                block_idx,
+                                byte_offset: range.start,
+                            },
+                            head: PreviewPos {
+                                block_idx,
+                                byte_offset: range.end,
+                            },
+                        });
+                        this.preview_dragging = false;
+                    } else if event.modifiers.shift {
+                        let anchor = tab
+                            .preview_selection
+                            .map(|s| s.anchor)
+                            .unwrap_or(PreviewPos {
+                                block_idx,
+                                byte_offset: offset,
+                            });
+                        tab.preview_selection = Some(PreviewSelection {
+                            anchor,
+                            head: PreviewPos {
+                                block_idx,
+                                byte_offset: offset,
+                            },
+                        });
+                        this.preview_dragging = true;
+                    } else {
+                        let pos = PreviewPos {
+                            block_idx,
+                            byte_offset: offset,
+                        };
+                        tab.preview_selection = Some(PreviewSelection {
+                            anchor: pos,
+                            head: pos,
+                        });
+                        this.preview_dragging = true;
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(styled)
     }
 
     fn render_md_block(
         &self,
+        tab_idx: usize,
         block_idx: usize,
         block: &MdBlock,
         image_paths: &HashMap<String, Option<PathBuf>>,
@@ -943,10 +1083,11 @@ impl MiDWorkspace {
                     3 => d.text_lg(),
                     _ => d.text_base(),
                 };
-                d.child(text.clone()).into_any_element()
+                d.child(self.render_selectable_text(tab_idx, block_idx, text.clone(), Vec::new(), cx))
+                    .into_any_element()
             }
             MdBlock::Paragraph(inlines) => {
-                self.render_inlines(block_idx, inlines, false, cx)
+                self.render_inlines(tab_idx, block_idx, inlines, false, cx)
             }
             MdBlock::ListItem {
                 depth,
@@ -1031,6 +1172,7 @@ impl MiDWorkspace {
                             .flex_1()
                             .min_w_0()
                             .child(self.render_inlines(
+                                tab_idx,
                                 block_idx,
                                 inlines,
                                 checked == &Some(true),
@@ -1104,7 +1246,13 @@ impl MiDWorkspace {
                             .font_family("monospace")
                             .text_xs()
                             .text_color(t.text_primary)
-                            .child(code_trimmed),
+                            .child(self.render_selectable_text(
+                                tab_idx,
+                                block_idx,
+                                code_trimmed,
+                                Vec::new(),
+                                cx,
+                            )),
                     )
                     .into_any_element()
             }
@@ -1121,7 +1269,7 @@ impl MiDWorkspace {
                 .text_sm()
                 .italic()
                 .text_color(t.text_secondary)
-                .child(text.clone())
+                .child(self.render_selectable_text(tab_idx, block_idx, text.clone(), Vec::new(), cx))
                 .into_any_element(),
             MdBlock::Table { headers, rows } => div()
                 .flex()
@@ -1222,11 +1370,10 @@ impl MiDWorkspace {
         }
     }
 
-    /// Render inline runs cleanly with native word-wrapping!
-    /// Uses single-run `StyledText` when there are no interactive widgets (zero horizontal clipping!),
-    /// and cleanly groups interactive `WikiLink` / `Tag` pills alongside wrapping text runs.
+    /// Render inline runs cleanly with native word-wrapping AND full mouse text selection!
     fn render_inlines(
         &self,
+        tab_idx: usize,
         block_idx: usize,
         inlines: &[MdInline],
         strike_all: bool,
@@ -1313,12 +1460,6 @@ impl MiDWorkspace {
                 }
             }
 
-            let styled = if highlights.is_empty() {
-                StyledText::new(full_text)
-            } else {
-                StyledText::new(full_text).with_highlights(highlights)
-            };
-
             return div()
                 .w_full()
                 .min_w_0()
@@ -1330,7 +1471,7 @@ impl MiDWorkspace {
                     t.text_secondary
                 })
                 .when(strike_all, |d| d.line_through())
-                .child(styled)
+                .child(self.render_selectable_text(tab_idx, block_idx, full_text, highlights, cx))
                 .into_any_element();
         }
 
@@ -1431,5 +1572,97 @@ impl MiDWorkspace {
                 }
             }))
             .into_any_element()
+    }
+}
+
+/// Overlay a selection background range onto sorted non-overlapping `base` highlight ranges,
+/// guaranteeing strictly sorted, non-overlapping output required by `StyledText::with_highlights`.
+pub fn merge_selection_highlight(
+    base: Vec<(Range<usize>, HighlightStyle)>,
+    sel: Range<usize>,
+    sel_bg: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if sel.start >= sel.end {
+        return base;
+    }
+    let sel_style = HighlightStyle {
+        background_color: Some(sel_bg),
+        ..Default::default()
+    };
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(base.len() + 3);
+    let mut sel_cursor = sel.start;
+
+    for (r, style) in base {
+        if r.start >= r.end {
+            continue;
+        }
+        // Entirely before selection
+        if r.end <= sel.start {
+            out.push((r, style));
+            continue;
+        }
+        // Entirely after selection
+        if r.start >= sel.end {
+            if sel_cursor < sel.end {
+                out.push((sel_cursor..sel.end, sel_style));
+                sel_cursor = sel.end;
+            }
+            out.push((r, style));
+            continue;
+        }
+        // Overlaps selection: emit leading gap inside selection if needed
+        let overlap_start = r.start.max(sel.start);
+        let overlap_end = r.end.min(sel.end);
+
+        if r.start < sel.start {
+            out.push((r.start..sel.start, style));
+        } else if sel_cursor < overlap_start {
+            out.push((sel_cursor..overlap_start, sel_style));
+        }
+
+        let mut merged = style;
+        merged.background_color = Some(sel_bg);
+        out.push((overlap_start..overlap_end, merged));
+        sel_cursor = overlap_end;
+
+        if r.end > sel.end {
+            out.push((sel.end..r.end, style));
+        }
+    }
+
+    if sel_cursor < sel.end {
+        out.push((sel_cursor..sel.end, sel_style));
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn merges_selection_highlight_without_overlaps() {
+        let sel_bg: Hsla = rgba(0x2563eb40).into();
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        let base = vec![(2..6, bold), (10..14, bold)];
+        let merged = merge_selection_highlight(base, 4..12, sel_bg);
+
+        assert_eq!(merged.len(), 5);
+        assert_eq!(merged[0].0, 2..4);
+        assert!(merged[0].1.background_color.is_none());
+        assert_eq!(merged[1].0, 4..6);
+        assert_eq!(merged[1].1.background_color, Some(sel_bg));
+        assert_eq!(merged[1].1.font_weight, Some(FontWeight::BOLD));
+        assert_eq!(merged[2].0, 6..10);
+        assert_eq!(merged[2].1.background_color, Some(sel_bg));
+        assert_eq!(merged[3].0, 10..12);
+        assert_eq!(merged[3].1.background_color, Some(sel_bg));
+        assert_eq!(merged[3].1.font_weight, Some(FontWeight::BOLD));
+        assert_eq!(merged[4].0, 12..14);
+        assert!(merged[4].1.background_color.is_none());
     }
 }

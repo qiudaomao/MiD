@@ -4,8 +4,10 @@ pub mod search_view;
 pub mod sidebar;
 pub mod todo_view;
 
+use crate::actions;
 use crate::config::AppConfig;
 use crate::icons::{Icon, icon};
+use crate::macos_menu::{NativeMenuEntry, reveal_in_file_manager, show_native_context_menu};
 use crate::parser::{
     LineSyntaxKind, MdBlock, ParsedFrontmatter, compute_line_syntax, parse_markdown_blocks,
     split_frontmatter,
@@ -21,8 +23,11 @@ use crate::vim::{VimBuffer, VimCommandResult, VimMode};
 use chrono::Local;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 const INDEX_BATCH_SIZE: usize = 64;
@@ -100,6 +105,32 @@ pub enum SidebarRow {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PreviewPos {
+    pub block_idx: usize,
+    pub byte_offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewSelection {
+    pub anchor: PreviewPos,
+    pub head: PreviewPos,
+}
+
+impl PreviewSelection {
+    pub fn ordered(&self) -> (PreviewPos, PreviewPos) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
 pub struct OpenTab {
     pub rel_path: String,
     pub kind: NoteKind,
@@ -113,6 +144,9 @@ pub struct OpenTab {
     pub cached_blocks: Vec<MdBlock>,
     pub cached_raw: String,
     pub cached_image_paths: HashMap<String, Option<PathBuf>>,
+    // View/Preview text selection state + live TextLayout registry for hit-testing
+    pub preview_selection: Option<PreviewSelection>,
+    pub preview_layouts: Rc<RefCell<BTreeMap<usize, (String, TextLayout)>>>,
 }
 
 impl OpenTab {
@@ -130,10 +164,126 @@ impl OpenTab {
             cached_blocks: Vec::new(),
             cached_raw: String::new(),
             cached_image_paths: HashMap::new(),
+            preview_selection: None,
+            preview_layouts: Rc::new(RefCell::new(BTreeMap::new())),
         };
         tab.ensure_meta_cache();
         tab.ensure_preview_cache(vault);
         tab
+    }
+
+    pub fn preview_selection_range_for_block(
+        &self,
+        block_idx: usize,
+        text_len: usize,
+    ) -> Option<Range<usize>> {
+        let sel = self.preview_selection?;
+        if sel.is_empty() || text_len == 0 {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        if block_idx < start.block_idx || block_idx > end.block_idx {
+            return None;
+        }
+        let s = if block_idx == start.block_idx {
+            start.byte_offset.min(text_len)
+        } else {
+            0
+        };
+        let e = if block_idx == end.block_idx {
+            end.byte_offset.min(text_len)
+        } else {
+            text_len
+        };
+        if s < e { Some(s..e) } else { None }
+    }
+
+    pub fn selected_preview_text(&self) -> Option<String> {
+        let sel = self.preview_selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let layouts = self.preview_layouts.borrow();
+        let mut pieces = Vec::new();
+        for (&bidx, (text, _)) in layouts.range(start.block_idx..=end.block_idx) {
+            let len = text.len();
+            let s = if bidx == start.block_idx {
+                clamp_char_boundary(text, start.byte_offset)
+            } else {
+                0
+            };
+            let e = if bidx == end.block_idx {
+                clamp_char_boundary(text, end.byte_offset)
+            } else {
+                len
+            };
+            if s < e {
+                pieces.push(text[s..e].to_string());
+            }
+        }
+        if pieces.is_empty() {
+            None
+        } else {
+            Some(pieces.join("\n\n"))
+        }
+    }
+
+    pub fn select_all_preview(&mut self) {
+        let layouts = self.preview_layouts.borrow();
+        let Some((&first_idx, _)) = layouts.iter().next() else {
+            return;
+        };
+        let Some((&last_idx, (last_text, _))) = layouts.iter().next_back() else {
+            return;
+        };
+        self.preview_selection = Some(PreviewSelection {
+            anchor: PreviewPos {
+                block_idx: first_idx,
+                byte_offset: 0,
+            },
+            head: PreviewPos {
+                block_idx: last_idx,
+                byte_offset: last_text.len(),
+            },
+        });
+    }
+
+    pub fn hit_test_preview(&self, pos: Point<Pixels>) -> Option<PreviewPos> {
+        let layouts = self.preview_layouts.borrow();
+        if layouts.is_empty() {
+            return None;
+        }
+        let mut closest: Option<(f32, usize, usize)> = None;
+        for (&bidx, (text, layout)) in layouts.iter() {
+            let bounds = layout.bounds();
+            if bounds.size.width <= px(0.0) && bounds.size.height <= px(0.0) {
+                continue;
+            }
+            // Exact or vertical-band hit
+            if pos.y >= bounds.top() && pos.y <= bounds.bottom() {
+                let offset = match layout.index_for_position(pos) {
+                    Ok(ix) | Err(ix) => clamp_char_boundary(text, ix),
+                };
+                return Some(PreviewPos {
+                    block_idx: bidx,
+                    byte_offset: offset,
+                });
+            }
+            let dist = if pos.y < bounds.top() {
+                f32::from(bounds.top() - pos.y)
+            } else {
+                f32::from(pos.y - bounds.bottom())
+            };
+            let offset = if pos.y < bounds.top() { 0 } else { text.len() };
+            if closest.is_none_or(|(best_d, _, _)| dist < best_d) {
+                closest = Some((dist, bidx, offset));
+            }
+        }
+        closest.map(|(_, block_idx, byte_offset)| PreviewPos {
+            block_idx,
+            byte_offset,
+        })
     }
 
     /// Fast O(lines) metadata cache: word count, per-line syntax kinds, and YAML frontmatter.
@@ -272,6 +422,7 @@ pub struct MiDWorkspace {
     pub tabs: Vec<OpenTab>,
     pub active_tab: Option<usize>,
     pub preview_parse_gen: u64,
+    pub preview_dragging: bool,
 
     // Command Palette (Cmd+Shift+P)
     pub palette_open: bool,
@@ -358,6 +509,7 @@ impl MiDWorkspace {
             tabs: Vec::new(),
             active_tab: None,
             preview_parse_gen: 0,
+            preview_dragging: false,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -989,6 +1141,328 @@ impl MiDWorkspace {
         .detach();
     }
 
+    pub fn handle_copy(&mut self, cx: &mut Context<Self>) {
+        if self.nav == ActiveNav::Notes {
+            if let Some(selected) = self.active_tab_ref().and_then(|t| t.selected_preview_text()) {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                self.notify_toast("Copied selection", cx);
+                return;
+            }
+            if self.input_focus == InputFocus::Editor && self.editor_mode != EditorMode::View {
+                if let Some(tab) = self.active_tab_ref() {
+                    if tab.buffer.mode == VimMode::Visual {
+                        if let Some((ar, _)) = tab.buffer.visual_anchor {
+                            let (s, e) = if ar <= tab.buffer.row {
+                                (ar, tab.buffer.row)
+                            } else {
+                                (tab.buffer.row, ar)
+                            };
+                            let text = tab.buffer.lines[s..=e].join("\n");
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            self.notify_toast("Copied selection", cx);
+                            return;
+                        }
+                    }
+                    if let Some(line) = tab.buffer.lines.get(tab.buffer.row) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+                        self.notify_toast("Copied line", cx);
+                        return;
+                    }
+                }
+            }
+        }
+        match self.input_focus {
+            InputFocus::GlobalSearch if !self.search_query.is_empty() => {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.search_query.clone()));
+                self.notify_toast("Copied search query", cx);
+            }
+            InputFocus::SidebarFilter if !self.sidebar_filter.is_empty() => {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.sidebar_filter.clone()));
+                self.notify_toast("Copied filter", cx);
+            }
+            InputFocus::Palette if !self.palette_query.is_empty() => {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.palette_query.clone()));
+                self.notify_toast("Copied query", cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_cut(&mut self, cx: &mut Context<Self>) {
+        if self.nav == ActiveNav::Notes
+            && self.input_focus == InputFocus::Editor
+            && self.editor_mode != EditorMode::View
+        {
+            if let Some(idx) = self.active_tab {
+                if let Some(line) = self.tabs[idx].buffer.lines.get(self.tabs[idx].buffer.row).cloned() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(line));
+                    self.tabs[idx].buffer.handle_key_ext("d", Some("d"), false, false, false);
+                    self.tabs[idx].buffer.handle_key_ext("d", Some("d"), false, false, false);
+                    self.sync_active_tab_after_edit(cx);
+                    self.notify_toast("Cut line", cx);
+                }
+            }
+        }
+    }
+
+    pub fn handle_select_all(&mut self) {
+        if self.nav == ActiveNav::Notes {
+            let mode = self.editor_mode;
+            if let Some(tab) = self.active_tab_mut() {
+                if mode == EditorMode::View || mode == EditorMode::Dual {
+                    tab.select_all_preview();
+                } else {
+                    tab.buffer.mode = VimMode::Visual;
+                    tab.buffer.visual_anchor = Some((0, 0));
+                    let last = tab.buffer.lines.len().saturating_sub(1);
+                    tab.buffer.set_cursor(last, 0);
+                }
+            }
+        }
+    }
+
+    pub fn reveal_active_in_finder(&mut self, cx: &mut Context<Self>) {
+        if let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) {
+            if let Some(note) = self.vault.note(&rel) {
+                reveal_in_file_manager(&note.abs_path);
+                return;
+            }
+        }
+        reveal_in_file_manager(&self.vault.root);
+        self.notify_toast("Revealed vault in Finder", cx);
+    }
+
+    pub fn show_preview_context_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) else {
+            return;
+        };
+        let has_selection = self
+            .active_tab_ref()
+            .and_then(|t| t.selected_preview_text())
+            .is_some();
+        let is_bookmarked = self.vault.bookmarks.contains(&rel);
+
+        let entries = [
+            NativeMenuEntry::item(1, "Copy", "c", has_selection),
+            NativeMenuEntry::item(2, "Copy All Text", "", true),
+            NativeMenuEntry::item(3, "Select All", "a", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(
+                4,
+                if self.editor_mode == EditorMode::View {
+                    "Switch to Dual Column"
+                } else {
+                    "Switch to View Mode"
+                },
+                "",
+                true,
+            ),
+            NativeMenuEntry::item(5, "Switch to Edit Mode", "", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(
+                6,
+                if is_bookmarked {
+                    "Remove Bookmark"
+                } else {
+                    "Add Bookmark"
+                },
+                "d",
+                true,
+            ),
+            NativeMenuEntry::item(7, "Copy Note Path", "", true),
+            NativeMenuEntry::item(8, "Reveal in Finder", "", true),
+        ];
+
+        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
+            match chosen {
+                1 => self.handle_copy(cx),
+                2 => {
+                    if let Some(tab) = self.active_tab_ref() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(tab.cached_raw.clone()));
+                        self.notify_toast("Copied full note", cx);
+                    }
+                }
+                3 => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.select_all_preview();
+                    }
+                }
+                4 => {
+                    let target = if self.editor_mode == EditorMode::View {
+                        EditorMode::Dual
+                    } else {
+                        EditorMode::View
+                    };
+                    self.set_editor_mode(target);
+                }
+                5 => self.set_editor_mode(EditorMode::Edit),
+                6 => {
+                    let added = self.vault.toggle_bookmark(&rel);
+                    self.notify_toast(
+                        if added {
+                            format!("Bookmarked {}", rel)
+                        } else {
+                            format!("Removed bookmark {}", rel)
+                        },
+                        cx,
+                    );
+                }
+                7 => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(rel));
+                    self.notify_toast("Copied note path", cx);
+                }
+                8 => self.reveal_active_in_finder(cx),
+                _ => {}
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn show_editor_context_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) else {
+            return;
+        };
+        let is_bookmarked = self.vault.bookmarks.contains(&rel);
+        let entries = [
+            NativeMenuEntry::item(1, "Cut Line", "x", true),
+            NativeMenuEntry::item(2, "Copy Line", "c", true),
+            NativeMenuEntry::item(3, "Paste", "v", true),
+            NativeMenuEntry::item(4, "Paste Clipboard Image", "", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(5, "Undo", "z", true),
+            NativeMenuEntry::item(6, "Redo", "", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(7, "Save", "s", true),
+            NativeMenuEntry::item(
+                8,
+                if is_bookmarked {
+                    "Remove Bookmark"
+                } else {
+                    "Add Bookmark"
+                },
+                "d",
+                true,
+            ),
+            NativeMenuEntry::item(
+                9,
+                if self.config.vim_enabled {
+                    "Disable Vim Keybindings"
+                } else {
+                    "Enable Vim Keybindings"
+                },
+                "",
+                true,
+            ),
+            NativeMenuEntry::item(10, "Reveal in Finder", "", true),
+        ];
+
+        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
+            match chosen {
+                1 => self.handle_cut(cx),
+                2 => self.handle_copy(cx),
+                3 => self.handle_paste(cx),
+                4 => self.paste_image_explicit(cx),
+                5 => {
+                    if let Some(idx) = self.active_tab {
+                        self.tabs[idx].buffer.undo();
+                        self.sync_active_tab_after_edit(cx);
+                    }
+                }
+                6 => {
+                    if let Some(idx) = self.active_tab {
+                        self.tabs[idx].buffer.redo();
+                        self.sync_active_tab_after_edit(cx);
+                    }
+                }
+                7 => self.save_active_note(cx),
+                8 => {
+                    let added = self.vault.toggle_bookmark(&rel);
+                    self.notify_toast(
+                        if added {
+                            format!("Bookmarked {}", rel)
+                        } else {
+                            format!("Removed bookmark {}", rel)
+                        },
+                        cx,
+                    );
+                }
+                9 => self.toggle_vim(cx),
+                10 => self.reveal_active_in_finder(cx),
+                _ => {}
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn show_sidebar_file_context_menu(
+        &mut self,
+        rel_path: &str,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_bookmarked = self.vault.bookmarks.contains(rel_path);
+        let entries = [
+            NativeMenuEntry::item(1, "Open Note", "", true),
+            NativeMenuEntry::item(
+                2,
+                if is_bookmarked {
+                    "Remove Bookmark"
+                } else {
+                    "Bookmark Note"
+                },
+                "",
+                true,
+            ),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(3, "Copy Relative Path", "", true),
+            NativeMenuEntry::item(4, "Reveal in Finder", "", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(5, "New Markdown Note", "n", true),
+            NativeMenuEntry::item(6, "New Plain Text Note", "", true),
+        ];
+
+        if let Some(chosen) = show_native_context_menu(window, pos, &entries) {
+            match chosen {
+                1 => self.open_note(rel_path, None),
+                2 => {
+                    let added = self.vault.toggle_bookmark(rel_path);
+                    self.notify_toast(
+                        if added {
+                            format!("Bookmarked {}", rel_path)
+                        } else {
+                            format!("Unbookmarked {}", rel_path)
+                        },
+                        cx,
+                    );
+                }
+                3 => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(rel_path.to_string()));
+                    self.notify_toast("Copied relative path", cx);
+                }
+                4 => {
+                    if let Some(note) = self.vault.note(rel_path) {
+                        reveal_in_file_manager(&note.abs_path);
+                    }
+                }
+                5 => self.start_new_note("md"),
+                6 => self.start_new_note("txt"),
+                _ => {}
+            }
+            cx.notify();
+        }
+    }
+
     pub fn handle_paste(&mut self, cx: &mut Context<Self>) {
         if self.input_focus != InputFocus::Editor {
             if let Some(text) = read_clipboard_text(cx) {
@@ -1160,94 +1634,7 @@ impl MiDWorkspace {
         let key_char = ks.key_char.as_deref();
         let primary = is_primary_mod(mods);
 
-        if primary && mods.shift && key.eq_ignore_ascii_case("p") {
-            if self.palette_open {
-                self.close_palette();
-            } else {
-                self.open_palette();
-            }
-            cx.notify();
-            return;
-        }
-        if primary && mods.shift && key.eq_ignore_ascii_case("f") {
-            self.open_global_search(cx);
-            cx.notify();
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("s") {
-            self.save_active_note(cx);
-            cx.notify();
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("e") {
-            let next = self.editor_mode.cycle();
-            self.set_editor_mode(next);
-            cx.notify();
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("o") {
-            self.open_vault_dialog(cx);
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("n") {
-            self.start_new_note("md");
-            cx.notify();
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("w") {
-            if let Some(idx) = self.active_tab {
-                self.close_tab(idx);
-                cx.notify();
-            }
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("t") {
-            self.nav = ActiveNav::Todos;
-            self.input_focus = InputFocus::TodoTitle;
-            cx.notify();
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("d") {
-            if let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) {
-                let added = self.vault.toggle_bookmark(&rel);
-                self.notify_toast(
-                    if added {
-                        format!("Bookmarked {}", rel)
-                    } else {
-                        format!("Removed bookmark {}", rel)
-                    },
-                    cx,
-                );
-                cx.notify();
-            }
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("b") {
-            self.sidebar_visible = !self.sidebar_visible;
-            cx.notify();
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("z") {
-            if self.input_focus == InputFocus::Editor {
-                if let Some(idx) = self.active_tab {
-                    self.tabs[idx].buffer.undo();
-                    self.sync_active_tab_after_edit(cx);
-                    cx.notify();
-                }
-            }
-            return;
-        }
-        if primary && mods.shift && key.eq_ignore_ascii_case("z") {
-            if self.input_focus == InputFocus::Editor {
-                if let Some(idx) = self.active_tab {
-                    self.tabs[idx].buffer.redo();
-                    self.sync_active_tab_after_edit(cx);
-                    cx.notify();
-                }
-            }
-            return;
-        }
-        // Cmd/Ctrl + 1..9 switches tabs cleanly
+        // Cmd/Ctrl + 1..9 switches tabs cleanly (other primary shortcuts handled via menu actions)
         if primary && !mods.shift && key.len() == 1 {
             if let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10)) {
                 if (1..=9).contains(&digit) {
@@ -1266,27 +1653,8 @@ impl MiDWorkspace {
                 }
             }
         }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("v") {
-            self.handle_paste(cx);
-            cx.notify();
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("c") {
-            if self.input_focus == InputFocus::Editor {
-                if let Some(tab) = self.active_tab_ref() {
-                    if let Some(line) = tab.buffer.lines.get(tab.buffer.row) {
-                        cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
-                        self.notify_toast("Copied line to clipboard", cx);
-                        cx.notify();
-                    }
-                }
-            }
-            return;
-        }
-        if primary && !mods.shift && key.eq_ignore_ascii_case("r") {
-            let root = self.vault.root.clone();
-            self.start_vault_load(root, cx);
-            cx.notify();
+        // Let GPUI's menu action bindings handle remaining primary-modifier shortcuts cleanly
+        if primary {
             return;
         }
 
@@ -2337,11 +2705,181 @@ impl Render for MiDWorkspace {
             .bg(t.bg_vibrancy)
             .text_color(t.text_primary)
             .track_focus(&self.focus_handle)
+            // Wire standard macOS application menu bar actions
+            .on_action(cx.listener(|this, _: &actions::About, _, cx| {
+                this.notify_toast("MiD v0.1.0 — Native GPUI Markdown & Obsidian Vault App", cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenPreferences, _, cx| {
+                this.nav = ActiveNav::Settings;
+                this.input_focus = InputFocus::Editor;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::NewMarkdownNote, _, cx| {
+                this.start_new_note("md");
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::NewPlainTextNote, _, cx| {
+                this.start_new_note("txt");
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenVault, _, cx| {
+                this.open_vault_dialog(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::PickAssetsFolder, _, cx| {
+                this.pick_assets_folder_dialog(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SaveNote, _, cx| {
+                this.save_active_note(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::CloseTab, _, cx| {
+                if let Some(idx) = this.active_tab {
+                    this.close_tab(idx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::ReloadVault, _, cx| {
+                let root = this.vault.root.clone();
+                this.start_vault_load(root, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::RevealInFinder, _, cx| {
+                this.reveal_active_in_finder(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::Undo, _, cx| {
+                if this.input_focus == InputFocus::Editor {
+                    if let Some(idx) = this.active_tab {
+                        this.tabs[idx].buffer.undo();
+                        this.sync_active_tab_after_edit(cx);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::Redo, _, cx| {
+                if this.input_focus == InputFocus::Editor {
+                    if let Some(idx) = this.active_tab {
+                        this.tabs[idx].buffer.redo();
+                        this.sync_active_tab_after_edit(cx);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::Cut, _, cx| {
+                this.handle_cut(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::Copy, _, cx| {
+                this.handle_copy(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::Paste, _, cx| {
+                this.handle_paste(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::PasteImage, _, cx| {
+                this.paste_image_explicit(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::SelectAll, _, cx| {
+                this.handle_select_all();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenGlobalSearch, _, cx| {
+                this.open_global_search(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleSidebar, _, cx| {
+                this.sidebar_visible = !this.sidebar_visible;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ModeEdit, _, cx| {
+                this.set_editor_mode(EditorMode::Edit);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ModeDual, _, cx| {
+                this.set_editor_mode(EditorMode::Dual);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ModeView, _, cx| {
+                this.set_editor_mode(EditorMode::View);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::CycleEditorMode, _, cx| {
+                let next = this.editor_mode.cycle();
+                this.set_editor_mode(next);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleBookmark, _, cx| {
+                if let Some(rel) = this.active_tab_ref().map(|t| t.rel_path.clone()) {
+                    let added = this.vault.toggle_bookmark(&rel);
+                    this.notify_toast(
+                        if added {
+                            format!("Bookmarked {}", rel)
+                        } else {
+                            format!("Removed bookmark {}", rel)
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenTodos, _, cx| {
+                this.nav = ActiveNav::Todos;
+                this.input_focus = InputFocus::TodoTitle;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenPalette, _, cx| {
+                if this.palette_open {
+                    this.close_palette();
+                } else {
+                    this.open_palette();
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleVim, _, cx| {
+                this.toggle_vim(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleTheme, _, cx| {
+                this.toggle_theme();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_, _: &actions::Minimize, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &actions::Zoom, window, _| {
+                window.zoom_window();
+            }))
+            .on_action(cx.listener(|_, _: &actions::ToggleFullScreen, window, _| {
+                window.toggle_fullscreen();
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, _| {
                     this.focus_handle.focus(window);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.preview_dragging && event.pressed_button == Some(MouseButton::Left) {
+                    if let Some(tab) = this.active_tab_mut() {
+                        if let Some(hit) = tab.hit_test_preview(event.position) {
+                            if let Some(ref mut sel) = tab.preview_selection {
+                                if sel.head != hit {
+                                    sel.head = hit;
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.preview_dragging = false;
                 }),
             )
             .child(self.render_topbar(window, cx))
@@ -2461,6 +2999,44 @@ fn apply_text_input_key(target: &mut String, key: &str, key_char: Option<&str>) 
             false
         }
     }
+}
+
+pub fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+pub fn word_bounds_at(s: &str, byte_idx: usize) -> Range<usize> {
+    if s.is_empty() {
+        return 0..0;
+    }
+    let idx = clamp_char_boundary(s, byte_idx);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut start = idx;
+    for (i, ch) in s[..idx].char_indices().rev() {
+        if is_word(ch) {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx;
+    for (i, ch) in s[idx..].char_indices() {
+        if is_word(ch) {
+            end = idx + i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if start == end && idx < s.len() {
+        if let Some(ch) = s[idx..].chars().next() {
+            end = idx + ch.len_utf8();
+        }
+    }
+    start..end
 }
 
 fn read_clipboard_text(cx: &Context<MiDWorkspace>) -> Option<String> {

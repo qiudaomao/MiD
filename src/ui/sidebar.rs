@@ -416,6 +416,7 @@ impl MiDWorkspace {
                             let is_active = active_rel == Some(rel_path.as_str());
                             let is_bookmarked = this.vault.bookmarks.contains(rel_path);
                             let rel_open = rel_path.clone();
+                            let rel_ctx = rel_path.clone();
                             let rel_star = rel_path.clone();
                             let fname = file_name.clone();
                             let pad_left = px(12.0 + *depth as f32 * 13.0);
@@ -455,6 +456,17 @@ impl MiDWorkspace {
                                     this.open_note(&rel_open, None);
                                     cx.notify();
                                 }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        this.show_sidebar_file_context_menu(
+                                            &rel_ctx,
+                                            event.position,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
                                 .child(
                                     div()
                                         .flex()

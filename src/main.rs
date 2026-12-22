@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
 mod config;
 mod icons;
+mod macos_menu;
 mod macos_vibrancy;
 mod parser;
 mod search;
@@ -18,6 +20,15 @@ fn main() {
     Application::new()
         .with_assets(icons::IconAssets)
         .run(|cx: &mut App| {
+            // Register standard macOS menus & keybindings
+            cx.bind_keys(actions::build_keybindings());
+            cx.set_menus(actions::build_app_menus());
+
+            // App-level standard macOS actions
+            cx.on_action(|_: &actions::Quit, cx| cx.quit());
+            cx.on_action(|_: &actions::Hide, cx| cx.hide());
+            cx.on_action(|_: &actions::HideOthers, cx| cx.hide_other_apps());
+
             let bounds = Bounds::centered(None, size(px(1380.0), px(880.0)), cx);
             let window_background = if cfg!(target_os = "macos") {
                 // Transparent Metal layer backed by our genuine NSVisualEffectView(Sidebar)

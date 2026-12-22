@@ -48,6 +48,7 @@ pub struct Theme {
     pub syntax_link: Rgba,
     pub match_highlight_bg: Rgba,
     pub match_highlight_fg: Rgba,
+    pub selection_bg: Rgba,
 }
 
 impl Theme {
@@ -98,6 +99,7 @@ impl Theme {
             syntax_link: rgb(0x63a1ff),
             match_highlight_bg: rgba(0xf7ab2d44),
             match_highlight_fg: rgb(0xffd275),
+            selection_bg: rgba(0x5e9cff55),
         }
     }
 
@@ -148,6 +150,7 @@ impl Theme {
             syntax_link: rgb(0x2563eb),
             match_highlight_bg: rgba(0xf59e0b38),
             match_highlight_fg: rgb(0x92400e),
+            selection_bg: rgba(0x2563eb3a),
         }
     }
 
