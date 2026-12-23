@@ -484,7 +484,7 @@ fn tool_list_files(vault_root: &Path, args: &Value) -> String {
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(80)
-        .clamp(1, 300) as usize;
+        .clamp(1, 20_000) as usize;
 
     let mut matched = Vec::new();
     let all = walk_vault_note_files(vault_root);

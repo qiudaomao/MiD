@@ -1,6 +1,6 @@
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -264,6 +264,14 @@ impl Backend {
     }
 
     fn list_files(&self, pattern: Option<&str>, limit: usize) -> Result<Vec<String>, String> {
+        self.list_files_with_total(pattern, limit).map(|(f, _)| f)
+    }
+
+    fn list_files_with_total(
+        &self,
+        pattern: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, usize), String> {
         let val = match self {
             Backend::Local { vault_root } => {
                 let mut args = json!({ "limit": limit });
@@ -280,13 +288,18 @@ impl Backend {
                 Self::remote_request(base_url, token, "GET", &qs, None)?
             }
         };
-        Ok(val["files"]
+        let files: Vec<String> = val["files"]
             .as_array()
             .cloned()
             .unwrap_or_default()
             .into_iter()
             .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect())
+            .collect();
+        let total = val["total_vault_notes"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or(files.len());
+        Ok((files, total))
     }
 
     fn open_tabs(&self) -> Result<Value, String> {
@@ -1149,7 +1162,7 @@ enum FocusPane {
     Content,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContentViewMode {
     Dual,
     Preview,
@@ -1159,17 +1172,9 @@ enum ContentViewMode {
 impl ContentViewMode {
     fn cycle(self) -> Self {
         match self {
-            Self::Dual => Self::Preview,
-            Self::Preview => Self::Edit,
-            Self::Edit => Self::Dual,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Dual => "DUAL",
-            Self::Preview => "PREVIEW",
-            Self::Edit => "EDIT",
+            Self::Preview => Self::Dual,
+            Self::Dual => Self::Edit,
+            Self::Edit => Self::Preview,
         }
     }
 }
@@ -1196,6 +1201,7 @@ struct TodoRow {
 enum QuickOpenKind {
     File(String),
     Tab(String),
+    SearchHit(String, usize),
     Todo(String, String),
     Action(&'static str),
 }
@@ -1215,6 +1221,7 @@ struct TuiApp {
     view_mode: ContentViewMode,
     input_mode: InputMode,
     files: Vec<String>,
+    total_vault_notes: usize,
     open_tabs: Vec<String>,
     search_results: Vec<(String, usize, String)>,
     todos: Vec<TodoRow>,
@@ -1227,7 +1234,10 @@ struct TuiApp {
     quick_query: String,
     quick_items: Vec<QuickOpenItem>,
     quick_state: ListState,
-    // Rendered pane rects for mouse hit-testing (click to focus/open/position cursor + wheel scroll)
+    // Rendered pane & mode-switcher rects for mouse hit-testing
+    btn_preview_area: Rect,
+    btn_dual_area: Rect,
+    btn_edit_area: Rect,
     sidebar_area: Rect,
     content_area: Rect,
     editor_area: Rect,
@@ -1253,7 +1263,7 @@ impl TuiApp {
         let dev = health["device"].as_str().unwrap_or("MiD");
         let vault = health["vault"].as_str().unwrap_or("");
         let connection_title = format!("{} · {} ({})", backend.label(), dev, vault);
-        let files = backend.list_files(None, 2000)?;
+        let (files, total_vault_notes) = backend.list_files_with_total(None, 20_000)?;
         let mut list_state = ListState::default();
         if !files.is_empty() {
             list_state.select(Some(0));
@@ -1270,9 +1280,10 @@ impl TuiApp {
             connection_title,
             sidebar_mode: SidebarMode::Files,
             focus_pane: FocusPane::Sidebar,
-            view_mode: ContentViewMode::Dual,
+            view_mode: ContentViewMode::Preview,
             input_mode: InputMode::Browse,
             files,
+            total_vault_notes,
             open_tabs: Vec::new(),
             search_results: Vec::new(),
             todos: Vec::new(),
@@ -1284,6 +1295,9 @@ impl TuiApp {
             quick_query: String::new(),
             quick_items: Vec::new(),
             quick_state: ListState::default(),
+            btn_preview_area: Rect::default(),
+            btn_dual_area: Rect::default(),
+            btn_edit_area: Rect::default(),
             sidebar_area: Rect::default(),
             content_area: Rect::default(),
             editor_area: Rect::default(),
@@ -1299,7 +1313,7 @@ impl TuiApp {
             update_banner: None,
             update_rx: Some(rx),
             prompt_buf: String::new(),
-            status_msg: "Ready — Ctrl+P goto anything, Tab/Click switch pane, e/i Vim edit, c AI, / search, q quit"
+            status_msg: "Preview mode — Ctrl+P goto, Cmd+E/Ctrl+E Dual Edit, 1/2/3 view, c AI, / search, q quit"
                 .to_string(),
         };
         app.refresh_tabs_and_todos(backend);
@@ -1310,8 +1324,9 @@ impl TuiApp {
     }
 
     fn refresh_all(&mut self, backend: &Backend) {
-        if let Ok(files) = backend.list_files(None, 2000) {
+        if let Ok((files, total)) = backend.list_files_with_total(None, 20_000) {
             self.files = files;
+            self.total_vault_notes = total;
         }
         self.refresh_tabs_and_todos(backend);
         if self.ai_open {
@@ -1383,10 +1398,10 @@ impl TuiApp {
         self.refresh_tabs_and_todos(backend);
         self.input_mode = InputMode::QuickOpen;
         self.quick_query.clear();
-        self.rebuild_quick_open_items();
+        self.rebuild_quick_open_items(Some(backend));
     }
 
-    fn rebuild_quick_open_items(&mut self) {
+    fn rebuild_quick_open_items(&mut self, backend: Option<&Backend>) {
         let raw = self.quick_query.trim();
         let (filter_kind, q_str) = if let Some(rest) = raw.strip_prefix('>') {
             ("action", rest.trim())
@@ -1397,11 +1412,12 @@ impl TuiApp {
         };
         let q_lower = q_str.to_lowercase();
         let mut results: Vec<QuickOpenItem> = Vec::new();
+        let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         let actions: &[(&'static str, &'static str)] = &[
-            ("view_dual", "View: Dual Column (Editor + Preview)"),
-            ("view_preview", "View: Markdown Preview Only"),
-            ("view_edit", "View: Editor Only"),
+            ("view_preview", "View: Preview Only (预览)"),
+            ("view_dual", "View: Dual Column — Editor + Preview (双栏)"),
+            ("view_edit", "View: Single Column Editor (单栏编辑)"),
             ("new_note", "New Note…"),
             ("new_todo", "New Todo…"),
             ("search", "Full-text Content Search (/)"),
@@ -1417,7 +1433,7 @@ impl TuiApp {
             for &(id, title) in actions {
                 let sc = if q_lower.is_empty() {
                     200
-                } else if let Some(s) = fuzzy_score_lower(&q_lower, title) {
+                } else if let Some(s) = quick_open_score(&q_lower, title) {
                     s
                 } else {
                     continue;
@@ -1431,14 +1447,15 @@ impl TuiApp {
             }
         }
 
+        let mut file_hit_count = 0usize;
         if filter_kind == "all" {
             for tab in &self.open_tabs {
                 let name = tab.rsplit('/').next().unwrap_or(tab);
                 let sc = if q_lower.is_empty() {
                     300
                 } else {
-                    let s_name = fuzzy_score_lower(&q_lower, name).map(|s| s + 80);
-                    let s_path = fuzzy_score_lower(&q_lower, tab);
+                    let s_name = quick_open_score(&q_lower, name).map(|s| s + 80);
+                    let s_path = quick_open_score(&q_lower, tab);
                     match (s_name, s_path) {
                         (Some(a), Some(b)) => a.max(b),
                         (Some(a), None) => a,
@@ -1446,6 +1463,8 @@ impl TuiApp {
                         (None, None) => continue,
                     }
                 };
+                seen_files.insert(tab.clone());
+                file_hit_count += 1;
                 results.push(QuickOpenItem {
                     label: tab.clone(),
                     badge: "Tab",
@@ -1455,12 +1474,15 @@ impl TuiApp {
             }
 
             for rel in &self.files {
+                if seen_files.contains(rel) {
+                    continue;
+                }
                 let name = rel.rsplit('/').next().unwrap_or(rel);
                 let sc = if q_lower.is_empty() {
                     150
                 } else {
-                    let s_name = fuzzy_score_lower(&q_lower, name).map(|s| s + 60);
-                    let s_path = fuzzy_score_lower(&q_lower, rel);
+                    let s_name = quick_open_score(&q_lower, name).map(|s| s + 60);
+                    let s_path = quick_open_score(&q_lower, rel);
                     match (s_name, s_path) {
                         (Some(a), Some(b)) => a.max(b),
                         (Some(a), None) => a,
@@ -1468,6 +1490,8 @@ impl TuiApp {
                         (None, None) => continue,
                     }
                 };
+                seen_files.insert(rel.clone());
+                file_hit_count += 1;
                 results.push(QuickOpenItem {
                     label: rel.clone(),
                     badge: if rel.ends_with(".todo.md") {
@@ -1481,13 +1505,84 @@ impl TuiApp {
                     score: sc,
                 });
             }
+
+            // Backwards-compatible server fallback: if connected to an older remote server
+            // whose `/api/files` was capped at 300 notes, query `/api/files?pattern=<q>` so
+            // notes beyond the first 300 (e.g. Chinese folders & Notes/) are still found!
+            if !q_str.is_empty() && self.files.len() < self.total_vault_notes {
+                if let Some(be) = backend {
+                    if let Ok(remote_matches) = be.list_files(Some(q_str), 200) {
+                        for rel in remote_matches {
+                            if !seen_files.insert(rel.clone()) {
+                                continue;
+                            }
+                            let name = rel.rsplit('/').next().unwrap_or(&rel);
+                            let sc = quick_open_score(&q_lower, name)
+                                .map(|s| s + 60)
+                                .or_else(|| quick_open_score(&q_lower, &rel))
+                                .unwrap_or(320);
+                            file_hit_count += 1;
+                            results.push(QuickOpenItem {
+                                label: rel.clone(),
+                                badge: if rel.ends_with(".todo.md") {
+                                    "Todo"
+                                } else if rel.ends_with(".txt") {
+                                    "Text"
+                                } else {
+                                    "Note"
+                                },
+                                kind: QuickOpenKind::File(rel),
+                                score: sc,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Content & YAML `title:` fallback when filename matching returns 0 hits (great for
+            // Chinese note titles stored in YAML frontmatter or `# Heading` with ASCII filenames!)
+            if !q_str.is_empty() && file_hit_count == 0 {
+                if let Some(be) = backend {
+                    if let Ok(v) = be.search(q_str, false, false) {
+                        if let Some(hits) = v["hits"].as_array() {
+                            for h in hits.iter().take(40) {
+                                let rel = h["rel_path"].as_str().unwrap_or("").to_string();
+                                if rel.is_empty() || !seen_files.insert(rel.clone()) {
+                                    continue;
+                                }
+                                let (line, snippet) = h["matches"]
+                                    .as_array()
+                                    .and_then(|arr| arr.first())
+                                    .map(|m| {
+                                        (
+                                            m["line"].as_u64().unwrap_or(1) as usize,
+                                            m["text"].as_str().unwrap_or("").trim().to_string(),
+                                        )
+                                    })
+                                    .unwrap_or((1, String::new()));
+                                let label = if snippet.is_empty() {
+                                    rel.clone()
+                                } else {
+                                    format!("{} · {}", rel, snippet)
+                                };
+                                results.push(QuickOpenItem {
+                                    label,
+                                    badge: "Match",
+                                    kind: QuickOpenKind::SearchHit(rel, line),
+                                    score: 260,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if filter_kind == "todo" || (filter_kind == "all" && !q_lower.is_empty()) {
             for td in &self.todos {
                 let sc = if q_lower.is_empty() {
                     200
-                } else if let Some(s) = fuzzy_score_lower(&q_lower, &td.title) {
+                } else if let Some(s) = quick_open_score(&q_lower, &td.title) {
                     s
                 } else {
                     continue;
@@ -1532,6 +1627,21 @@ impl TuiApp {
                     self.list_state.select(Some(fidx));
                 }
             }
+            QuickOpenKind::SearchHit(rel, line) => {
+                self.ai_open = false;
+                self.open_note(backend, &rel);
+                let row = line
+                    .saturating_sub(1)
+                    .min(self.vim.lines.len().saturating_sub(1));
+                self.vim.set_cursor(row, 0);
+                self.scroll_y = row.saturating_sub(4) as u16;
+                self.preview_scroll_y = row.saturating_sub(4) as u16;
+                self.focus_pane = FocusPane::Content;
+                if let Some(fidx) = self.files.iter().position(|f| f == &rel) {
+                    self.sidebar_mode = SidebarMode::Files;
+                    self.list_state.select(Some(fidx));
+                }
+            }
             QuickOpenKind::Todo(id, title) => {
                 if backend
                     .todos_action(&json!({ "action": "toggle", "id": id }))
@@ -1544,21 +1654,9 @@ impl TuiApp {
                 }
             }
             QuickOpenKind::Action(act) => match act {
-                "view_dual" => {
-                    self.view_mode = ContentViewMode::Dual;
-                    self.ai_open = false;
-                    self.status_msg = "View mode: Dual (Editor + Markdown Preview)".to_string();
-                }
-                "view_preview" => {
-                    self.view_mode = ContentViewMode::Preview;
-                    self.ai_open = false;
-                    self.status_msg = "View mode: Markdown Preview".to_string();
-                }
-                "view_edit" => {
-                    self.view_mode = ContentViewMode::Edit;
-                    self.ai_open = false;
-                    self.status_msg = "View mode: Editor".to_string();
-                }
+                "view_dual" => self.set_view_mode(ContentViewMode::Dual, false),
+                "view_preview" => self.set_view_mode(ContentViewMode::Preview, false),
+                "view_edit" => self.set_view_mode(ContentViewMode::Edit, false),
                 "new_note" => {
                     self.input_mode = InputMode::NewNoteInput;
                     self.prompt_buf.clear();
@@ -1723,6 +1821,49 @@ impl TuiApp {
         }
     }
 
+    fn set_view_mode(&mut self, mode: ContentViewMode, start_edit: bool) {
+        self.ai_open = false;
+        self.view_mode = mode;
+        match mode {
+            ContentViewMode::Preview => {
+                if self.input_mode == InputMode::Edit {
+                    self.input_mode = InputMode::Browse;
+                }
+                self.status_msg =
+                    "View: Preview — Cmd+E / Ctrl+E for Dual Edit, 1:Preview 2:Dual 3:Edit"
+                        .to_string();
+            }
+            ContentViewMode::Dual => {
+                if start_edit && self.active_note.is_some() {
+                    self.enter_vim_edit(false);
+                } else {
+                    self.status_msg =
+                        "View: Dual (Editor + Preview) — 1:Preview 2:Dual 3:Edit".to_string();
+                }
+            }
+            ContentViewMode::Edit => {
+                if start_edit && self.active_note.is_some() {
+                    self.enter_vim_edit(false);
+                } else {
+                    self.status_msg =
+                        "View: Single Editor — 1:Preview 2:Dual 3:Edit".to_string();
+                }
+            }
+        }
+    }
+
+    fn toggle_dual_edit(&mut self) {
+        if self.active_note.is_none() {
+            return;
+        }
+        if self.input_mode == InputMode::Edit {
+            self.set_view_mode(ContentViewMode::Preview, false);
+        } else {
+            self.view_mode = ContentViewMode::Dual;
+            self.enter_vim_edit(false);
+        }
+    }
+
     fn enter_vim_edit(&mut self, start_insert: bool) {
         if self.active_note.is_none() {
             return;
@@ -1740,9 +1881,9 @@ impl TuiApp {
         };
         self.ensure_vim_cursor_visible();
         self.status_msg = if start_insert {
-            "VIM INSERT — Esc for Normal, Ctrl+S save".to_string()
+            "VIM INSERT — Esc Normal, Ctrl+S save, Cmd+E Preview".to_string()
         } else {
-            "VIM NORMAL — i/a/o insert, hjkl/w/b/gg/G move, dd/yy/p/u, :w save, :q or Esc browse"
+            "VIM NORMAL (Dual) — i/a/o insert, :w save, Cmd+E/Ctrl+E Preview, Esc browse"
                 .to_string()
         };
     }
@@ -1751,10 +1892,37 @@ impl TuiApp {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let shift = mods.contains(KeyModifiers::SHIFT);
         let alt = mods.contains(KeyModifiers::ALT);
+        let super_mod = mods.contains(KeyModifiers::SUPER);
 
         if ctrl && matches!(code, KeyCode::Char('s')) {
             self.save_active_note(backend);
             return;
+        }
+        // Cmd+E / Alt+E (any Vim mode) or Ctrl+E (Normal mode) toggles back to Preview
+        if ((super_mod || alt) && matches!(code, KeyCode::Char('e') | KeyCode::Char('E')))
+            || (ctrl
+                && self.vim.mode == VimMode::Normal
+                && matches!(code, KeyCode::Char('e') | KeyCode::Char('E')))
+        {
+            self.toggle_dual_edit();
+            return;
+        }
+        if super_mod || alt {
+            match code {
+                KeyCode::Char('1') => {
+                    self.set_view_mode(ContentViewMode::Preview, false);
+                    return;
+                }
+                KeyCode::Char('2') => {
+                    self.set_view_mode(ContentViewMode::Dual, false);
+                    return;
+                }
+                KeyCode::Char('3') => {
+                    self.set_view_mode(ContentViewMode::Edit, false);
+                    return;
+                }
+                _ => {}
+            }
         }
         if ctrl && matches!(code, KeyCode::Char('p')) && self.vim.mode == VimMode::Normal {
             self.open_quick_open(backend);
@@ -1817,13 +1985,13 @@ impl TuiApp {
             }
             VimCommandResult::Message(msg) => self.status_msg = msg,
             VimCommandResult::SwitchMode(m) => {
-                self.view_mode = match m {
+                let target = match m {
                     "view" => ContentViewMode::Preview,
                     "dual" => ContentViewMode::Dual,
                     "edit" => ContentViewMode::Edit,
                     _ => self.view_mode.cycle(),
                 };
-                self.status_msg = format!("View mode: {}", self.view_mode.label());
+                self.set_view_mode(target, false);
             }
             VimCommandResult::None => {
                 if !self.vim.status_hint.is_empty() {
@@ -1911,6 +2079,20 @@ impl TuiApp {
                     return;
                 }
 
+                // Top-bar clickable view mode switcher: [1 Preview] [2 Dual] [3 Edit]
+                if in_rect(self.btn_preview_area) {
+                    self.set_view_mode(ContentViewMode::Preview, false);
+                    return;
+                }
+                if in_rect(self.btn_dual_area) {
+                    self.set_view_mode(ContentViewMode::Dual, true);
+                    return;
+                }
+                if in_rect(self.btn_edit_area) {
+                    self.set_view_mode(ContentViewMode::Edit, true);
+                    return;
+                }
+
                 if in_rect(self.sidebar_area) {
                     if self.input_mode == InputMode::Edit {
                         self.input_mode = InputMode::Browse;
@@ -1966,6 +2148,24 @@ impl TuiApp {
     }
 }
 
+fn quick_open_score(q_lower: &str, candidate: &str) -> Option<i32> {
+    if q_lower.is_empty() {
+        return Some(0);
+    }
+    if let Some(full) = fuzzy_score_lower(q_lower, candidate) {
+        return Some(full);
+    }
+    // Multi-word support (e.g. "android 进程" or "工作 周报"): every token must match
+    let mut tokens = q_lower.split_whitespace();
+    let first = tokens.next()?;
+    let second = tokens.next()?;
+    let mut total = fuzzy_score_lower(first, candidate)? + fuzzy_score_lower(second, candidate)?;
+    for tok in tokens {
+        total += fuzzy_score_lower(tok, candidate)?;
+    }
+    Some(total)
+}
+
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
@@ -1978,7 +2178,13 @@ fn run_tui(backend: &Backend) -> Result<(), String> {
 
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).map_err(|e| e.to_string())?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )
+    .map_err(|e| e.to_string())?;
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend).map_err(|e| e.to_string())?;
 
@@ -1987,6 +2193,7 @@ fn run_tui(backend: &Backend) -> Result<(), String> {
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
+        DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen
     );
@@ -2016,10 +2223,59 @@ fn run_tui_loop(
             app.handle_mouse(mouse, backend);
             continue;
         }
+        // Handle terminal paste & IME multi-char CJK commits cleanly across all input modes!
+        if let Event::Paste(pasted) = ev {
+            let single_line: String = pasted
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n'))
+                .collect();
+            match app.input_mode {
+                InputMode::QuickOpen => {
+                    if !single_line.is_empty() {
+                        app.quick_query.push_str(&single_line);
+                        app.rebuild_quick_open_items(Some(backend));
+                    }
+                }
+                InputMode::SearchInput
+                | InputMode::NewNoteInput
+                | InputMode::NewTodoInput
+                | InputMode::AiChatInput => {
+                    app.prompt_buf.push_str(&single_line);
+                }
+                InputMode::Edit => match app.vim.mode {
+                    VimMode::Insert => {
+                        for ch in pasted.chars() {
+                            if ch == '\r' {
+                                continue;
+                            }
+                            if ch == '\n' {
+                                let _ = app.vim.handle_key_ext("enter", None, false, false, false);
+                            } else {
+                                let s = ch.to_string();
+                                let _ = app.vim.handle_key_ext(
+                                    &ch.to_ascii_lowercase().to_string(),
+                                    Some(&s),
+                                    false,
+                                    false,
+                                    false,
+                                );
+                            }
+                        }
+                        app.ensure_vim_cursor_visible();
+                    }
+                    VimMode::Command => {
+                        app.vim.command_line.push_str(&single_line);
+                    }
+                    _ => {}
+                },
+                InputMode::Browse => {}
+            }
+            continue;
+        }
         let Event::Key(key) = ev else {
             continue;
         };
-        if key.kind != KeyEventKind::Press {
+        if key.kind == KeyEventKind::Release {
             continue;
         }
 
@@ -2061,11 +2317,15 @@ fn run_tui_loop(
                 }
                 KeyCode::Backspace => {
                     app.quick_query.pop();
-                    app.rebuild_quick_open_items();
+                    app.rebuild_quick_open_items(Some(backend));
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+                {
                     app.quick_query.push(c);
-                    app.rebuild_quick_open_items();
+                    app.rebuild_quick_open_items(Some(backend));
                 }
                 _ => {}
             },
@@ -2225,12 +2485,21 @@ fn run_tui_loop(
             }
             InputMode::Browse => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                let super_mod = key.modifiers.contains(KeyModifiers::SUPER);
                 if ctrl && matches!(key.code, KeyCode::Char('s')) {
                     app.save_active_note(backend);
                     continue;
                 }
-                if ctrl && matches!(key.code, KeyCode::Char('p')) {
+                if (ctrl || super_mod) && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
                     app.open_quick_open(backend);
+                    continue;
+                }
+                // Cmd+E / Ctrl+E / Alt+E enters Dual-column Edit mode (from Preview/Browse)
+                if (super_mod || ctrl || alt)
+                    && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E'))
+                {
+                    app.toggle_dual_edit();
                     continue;
                 }
                 if ctrl && matches!(key.code, KeyCode::Char('h')) {
@@ -2243,6 +2512,9 @@ fn run_tui_loop(
                 }
                 match key.code {
                     KeyCode::Char('q') => break,
+                    KeyCode::Char('1') => app.set_view_mode(ContentViewMode::Preview, false),
+                    KeyCode::Char('2') => app.set_view_mode(ContentViewMode::Dual, false),
+                    KeyCode::Char('3') => app.set_view_mode(ContentViewMode::Edit, false),
                     KeyCode::Tab => {
                         app.focus_pane = match app.focus_pane {
                             FocusPane::Sidebar => FocusPane::Content,
@@ -2278,14 +2550,10 @@ fn run_tui_loop(
                         }
                     }
                     KeyCode::Char('v') => {
-                        app.ai_open = false;
-                        app.view_mode = app.view_mode.cycle();
-                        app.status_msg = format!(
-                            "View mode: {} (v cycles Dual / Preview / Edit)",
-                            app.view_mode.label()
-                        );
+                        let next = app.view_mode.cycle();
+                        app.set_view_mode(next, false);
                     }
-                    KeyCode::Enter | KeyCode::Char(' ') => match app.focus_pane {
+                    KeyCode::Char(' ') => match app.focus_pane {
                         FocusPane::Sidebar => {
                             app.activate_selected(backend);
                             if app.sidebar_mode != SidebarMode::Todos {
@@ -2296,6 +2564,28 @@ fn run_tui_loop(
                             if app.ai_open {
                                 app.input_mode = InputMode::AiChatInput;
                                 app.prompt_buf.clear();
+                            } else if app.view_mode == ContentViewMode::Preview {
+                                app.scroll_content(8);
+                            } else {
+                                app.enter_vim_edit(false);
+                            }
+                        }
+                    },
+                    KeyCode::Enter => match app.focus_pane {
+                        FocusPane::Sidebar => {
+                            app.activate_selected(backend);
+                            if app.sidebar_mode != SidebarMode::Todos {
+                                app.focus_pane = FocusPane::Content;
+                            }
+                        }
+                        FocusPane::Content => {
+                            if app.ai_open {
+                                app.input_mode = InputMode::AiChatInput;
+                                app.prompt_buf.clear();
+                            } else if app.view_mode == ContentViewMode::Preview {
+                                app.status_msg =
+                                    "Preview mode — press Cmd+E / Ctrl+E to enter Dual Edit (1:Preview 2:Dual 3:Edit)"
+                                        .to_string();
                             } else {
                                 app.enter_vim_edit(false);
                             }
@@ -2422,6 +2712,28 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         InputMode::AiChatInput => (" AI CHAT ", Color::Magenta, Color::White),
     };
     let dirty_mark = if app.vim.dirty { " [modified]" } else { "" };
+    let pill_style = |active: bool| {
+        if active {
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        }
+    };
+    let p_lbl = " 1:Preview ";
+    let d_lbl = " 2:Dual ";
+    let e_lbl = " 3:Edit ";
+    let x0 = chunks[0].x;
+    let y0 = chunks[0].y;
+    let mut cursor_x = x0 + mode_label.len() as u16 + 1;
+    app.btn_preview_area = Rect::new(cursor_x, y0, p_lbl.len() as u16, 1);
+    cursor_x += p_lbl.len() as u16 + 1;
+    app.btn_dual_area = Rect::new(cursor_x, y0, d_lbl.len() as u16, 1);
+    cursor_x += d_lbl.len() as u16 + 1;
+    app.btn_edit_area = Rect::new(cursor_x, y0, e_lbl.len() as u16, 1);
+
     let mut top_spans = vec![
         Span::styled(
             mode_label,
@@ -2431,13 +2743,12 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(
-            format!(" {} [v] ", app.view_mode.label()),
-            Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(p_lbl, pill_style(!app.ai_open && app.view_mode == ContentViewMode::Preview)),
         Span::raw(" "),
+        Span::styled(d_lbl, pill_style(!app.ai_open && app.view_mode == ContentViewMode::Dual)),
+        Span::raw(" "),
+        Span::styled(e_lbl, pill_style(!app.ai_open && app.view_mode == ContentViewMode::Edit)),
+        Span::raw("  "),
         Span::styled(
             &app.connection_title,
             Style::default()
@@ -2885,7 +3196,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " | ^P:Goto  v:Dual/Prev/Edit  Tab:Pane  e/i:Vim  /:Search  c:AI  q:Quit",
+                " | ^P:Goto  ^E/⌘E:DualEdit  1:Preview 2:Dual 3:Edit  v:Cycle  /:Search  c:AI  q:Quit",
                 Style::default().add_modifier(Modifier::DIM),
             ),
         ]),
@@ -2946,6 +3257,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                 let badge_col = match it.badge {
                     "Tab" => Color::Green,
                     "Action" => Color::Magenta,
+                    "Match" => Color::Green,
                     "Task" | "Todo" => Color::Yellow,
                     _ => Color::Blue,
                 };
@@ -3386,9 +3698,14 @@ mod tests {
 
     #[test]
     fn quick_open_matches_note_titles_and_chinese_queries() {
-        assert!(fuzzy_score_lower("adb", "Android/adb environment.md").is_some());
-        assert!(fuzzy_score_lower("dump", "Android/Android C 获取进程名与dump stack.md").is_some());
-        assert!(fuzzy_score_lower("进程", "Android/Android C 获取进程名与dump stack.md").is_some());
+        assert!(quick_open_score("adb", "Android/adb environment.md").is_some());
+        assert!(quick_open_score("dump", "Android/Android C 获取进程名与dump stack.md").is_some());
+        assert!(quick_open_score("进程", "Android/Android C 获取进程名与dump stack.md").is_some());
+        assert!(quick_open_score("android 进程", "Android/Android C 获取进程名与dump stack.md").is_some());
+        assert!(quick_open_score("日记", "日记/2026-12-23 工作总结.md").is_some());
+        assert_eq!(ContentViewMode::Preview.cycle(), ContentViewMode::Dual);
+        assert_eq!(ContentViewMode::Dual.cycle(), ContentViewMode::Edit);
+        assert_eq!(ContentViewMode::Edit.cycle(), ContentViewMode::Preview);
     }
 
     #[test]
