@@ -635,6 +635,8 @@ pub struct MiDWorkspace {
 
     // Right-side AI Chat Sidebar (persisted as JSONL in `<vault>/.mid/chats/*.jsonl`)
     pub ai_sidebar_open: bool,
+    pub ai_anim_progress: f32,
+    pub ai_anim_gen: u64,
     pub ai_session_id: String,
     pub ai_sessions: Vec<AiSessionSummary>,
     pub ai_history_open: bool,
@@ -825,6 +827,8 @@ impl MiDWorkspace {
             sync_in_progress: false,
             pending_conflicts: Vec::new(),
             ai_sidebar_open: false,
+            ai_anim_progress: 0.0,
+            ai_anim_gen: 0,
             ai_session_id: initial_session_id,
             ai_sessions: initial_sessions,
             ai_history_open: false,
@@ -2202,6 +2206,7 @@ impl MiDWorkspace {
         }
     }
 
+    /// Smoothly animate right-side AI Chat sidebar hide/show (220ms ease-out cubic, matching left sidebar).
     pub fn toggle_ai_sidebar(&mut self, cx: &mut Context<Self>) {
         self.ai_sidebar_open = !self.ai_sidebar_open;
         if self.ai_sidebar_open {
@@ -2217,6 +2222,38 @@ impl MiDWorkspace {
                 self.input_focus = InputFocus::Editor;
             }
         }
+
+        self.ai_anim_gen = self.ai_anim_gen.wrapping_add(1);
+        let gen_id = self.ai_anim_gen;
+        let start_val = self.ai_anim_progress;
+        let target_val = if self.ai_sidebar_open { 1.0_f32 } else { 0.0_f32 };
+        let start_time = Instant::now();
+        let total_ms = 220.0_f32;
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let t = (start_time.elapsed().as_secs_f32() * 1000.0 / total_ms).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let val = start_val + (target_val - start_val) * eased;
+                let keep_going = this
+                    .update(cx, |ws, cx| {
+                        if ws.ai_anim_gen != gen_id {
+                            return false;
+                        }
+                        ws.ai_anim_progress = if t >= 1.0 { target_val } else { val };
+                        cx.notify();
+                        t < 1.0
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn send_ai_message(&mut self, cx: &mut Context<Self>) {
@@ -7508,6 +7545,11 @@ impl Render for MiDWorkspace {
                 let slide_x = -272.0 * (1.0 - p) * 0.35;
                 let card_pl = 10.0 - 8.0 * p;
 
+                let ai_p = self.ai_anim_progress.clamp(0.0, 1.0);
+                let ai_w = 268.0 * ai_p;
+                let ai_slide_x = 268.0 * (1.0 - ai_p) * 0.35;
+                let card_pr = 10.0 - 8.0 * ai_p;
+
                 div()
                     .flex()
                     .flex_1()
@@ -7539,7 +7581,7 @@ impl Render for MiDWorkspace {
                             .min_w_0()
                             .h_full()
                             .pt(px(2.0))
-                            .pr(px(if self.ai_sidebar_open { 2.0 } else { 10.0 }))
+                            .pr(px(card_pr))
                             .pb(px(10.0))
                             .pl(px(card_pl))
                             .child(
@@ -7573,12 +7615,21 @@ impl Render for MiDWorkspace {
                                     .child(self.render_statusbar(cx)),
                             ),
                     )
-                    .when(self.ai_sidebar_open, |el| {
+                    .when(ai_w > 0.5, |el| {
                         el.child(
                             div()
-                                .flex_shrink_0()
+                                .w(px(ai_w))
                                 .h_full()
-                                .child(self.render_ai_sidebar(cx)),
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .opacity(ai_p)
+                                .child(
+                                    div()
+                                        .w(px(268.0))
+                                        .h_full()
+                                        .ml(px(ai_slide_x))
+                                        .child(self.render_ai_sidebar(cx)),
+                                ),
                         )
                     })
             })
