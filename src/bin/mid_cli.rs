@@ -30,7 +30,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1214,6 +1214,43 @@ struct QuickOpenItem {
     score: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionPane {
+    Editor,
+    Preview,
+    AiChat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextSelection {
+    pane: SelectionPane,
+    anchor_row: usize,
+    anchor_col: usize,
+    focus_row: usize,
+    focus_col: usize,
+    dragging: bool,
+}
+
+impl TextSelection {
+    fn is_empty(&self) -> bool {
+        self.anchor_row == self.focus_row && self.anchor_col == self.focus_col
+    }
+
+    fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        let a = (self.anchor_row, self.anchor_col);
+        let b = (self.focus_row, self.focus_col);
+        if a <= b { (a, b) } else { (b, a) }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VisualRowInfo {
+    plain: String,
+    gutter_cols: usize,
+    logical_row: usize,
+    soft_wrapped: bool,
+}
+
 struct TuiApp {
     connection_title: String,
     sidebar_mode: SidebarMode,
@@ -1242,7 +1279,13 @@ struct TuiApp {
     content_area: Rect,
     editor_area: Rect,
     preview_area: Rect,
+    ai_area: Rect,
     quick_area: Option<Rect>,
+    // Copy-on-select state + exact wrapped visual rows for Preview / Editor / AI Chat
+    selection: Option<TextSelection>,
+    editor_visual_rows: Vec<VisualRowInfo>,
+    preview_visual_rows: Vec<VisualRowInfo>,
+    ai_visual_rows: Vec<VisualRowInfo>,
     // Interactive AI Chat panel (`c` to toggle!)
     ai_open: bool,
     ai_session_id: String,
@@ -1302,7 +1345,12 @@ impl TuiApp {
             content_area: Rect::default(),
             editor_area: Rect::default(),
             preview_area: Rect::default(),
+            ai_area: Rect::default(),
             quick_area: None,
+            selection: None,
+            editor_visual_rows: Vec::new(),
+            preview_visual_rows: Vec::new(),
+            ai_visual_rows: Vec::new(),
             ai_open: false,
             ai_session_id: String::new(),
             ai_sessions: Vec::new(),
@@ -1748,6 +1796,7 @@ impl TuiApp {
     }
 
     fn open_note(&mut self, backend: &Backend, rel_path: &str) {
+        self.selection = None;
         match backend.read_note(rel_path) {
             Ok(content) => {
                 self.active_note = Some(rel_path.to_string());
@@ -1822,6 +1871,7 @@ impl TuiApp {
     }
 
     fn set_view_mode(&mut self, mode: ContentViewMode, start_edit: bool) {
+        self.selection = None;
         self.ai_open = false;
         self.view_mode = mode;
         match mode {
@@ -2024,6 +2074,15 @@ impl TuiApp {
                 && row < r.y.saturating_add(r.height)
         };
 
+        let inner_rect = |r: Rect| -> Rect {
+            Rect::new(
+                r.x.saturating_add(1),
+                r.y.saturating_add(1),
+                r.width.saturating_sub(2),
+                r.height.saturating_sub(2),
+            )
+        };
+
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if self.input_mode == InputMode::QuickOpen {
@@ -2050,15 +2109,21 @@ impl TuiApp {
                 } else if in_rect(self.sidebar_area) {
                     self.move_selection(3);
                 } else if !self.ai_open && in_rect(self.preview_area) {
-                    self.preview_scroll_y = self.preview_scroll_y.saturating_add(3);
+                    let max_y = self.preview_visual_rows.len().saturating_sub(1) as u16;
+                    self.preview_scroll_y = self.preview_scroll_y.saturating_add(3).min(max_y);
                 } else if !self.ai_open && in_rect(self.editor_area) {
-                    let max_y = self.vim.lines.len().saturating_sub(1) as u16;
+                    let max_y = self
+                        .editor_visual_rows
+                        .len()
+                        .max(self.vim.lines.len())
+                        .saturating_sub(1) as u16;
                     self.scroll_y = self.scroll_y.saturating_add(3).min(max_y);
                 } else if in_rect(self.content_area) {
                     self.scroll_content(3);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                self.selection = None;
                 if self.input_mode == InputMode::QuickOpen {
                     if let Some(qa) = self.quick_area {
                         if !in_rect(qa) {
@@ -2113,33 +2178,168 @@ impl TuiApp {
                 } else if in_rect(self.content_area) {
                     self.focus_pane = FocusPane::Content;
                     if !self.ai_open && self.active_note.is_some() && in_rect(self.editor_area) {
-                        let inner_top = self.editor_area.y.saturating_add(1);
-                        let inner_left = self.editor_area.x.saturating_add(1);
-                        let target_row = self.scroll_y as usize
-                            + row.saturating_sub(inner_top) as usize;
-                        // 5-char line number gutter `"  12 "`
-                        let target_col = col
-                            .saturating_sub(inner_left)
-                            .saturating_sub(5) as usize;
-                        let clamped_row =
-                            target_row.min(self.vim.lines.len().saturating_sub(1));
-                        self.vim.set_cursor(clamped_row, target_col);
-                        if self.input_mode != InputMode::Edit {
-                            self.status_msg = format!(
-                                "Editor focused (Ln {}) — j/k scroll, e/i Vim edit, v switch Dual/Preview/Edit",
-                                clamped_row + 1
-                            );
+                        let inner = inner_rect(self.editor_area);
+                        if in_rect(inner) {
+                            let vis_row = self.scroll_y as usize + (row - inner.y) as usize;
+                            let vis_col = (col - inner.x) as usize;
+                            self.selection = Some(TextSelection {
+                                pane: SelectionPane::Editor,
+                                anchor_row: vis_row,
+                                anchor_col: vis_col,
+                                focus_row: vis_row,
+                                focus_col: vis_col,
+                                dragging: true,
+                            });
+                            let logical_row = self
+                                .editor_visual_rows
+                                .get(vis_row)
+                                .map(|r| r.logical_row)
+                                .unwrap_or(vis_row)
+                                .min(self.vim.lines.len().saturating_sub(1));
+                            let target_col = vis_col.saturating_sub(5);
+                            self.vim.set_cursor(logical_row, target_col);
+                            if self.input_mode != InputMode::Edit {
+                                self.status_msg = format!(
+                                    "Editor focused (Ln {}) — drag to copy, e/i Vim edit, 1/2/3 view",
+                                    logical_row + 1
+                                );
+                            }
                         }
                     } else if !self.ai_open && in_rect(self.preview_area) {
                         if self.input_mode == InputMode::Edit {
                             self.input_mode = InputMode::Browse;
                         }
+                        let inner = inner_rect(self.preview_area);
+                        if in_rect(inner) {
+                            let vis_row = self.preview_scroll_y as usize + (row - inner.y) as usize;
+                            let vis_col = (col - inner.x) as usize;
+                            self.selection = Some(TextSelection {
+                                pane: SelectionPane::Preview,
+                                anchor_row: vis_row,
+                                anchor_col: vis_col,
+                                focus_row: vis_row,
+                                focus_col: vis_col,
+                                dragging: true,
+                            });
+                        }
                         self.status_msg =
-                            "Preview focused — wheel or j/k scroll, v switch Dual/Preview/Edit, e/i Vim edit"
+                            "Preview focused — drag to copy, wheel/j/k scroll, Cmd+E/Ctrl+E Dual Edit"
                                 .to_string();
-                    } else if self.ai_open {
+                    } else if self.ai_open && in_rect(self.ai_area) {
+                        let inner = inner_rect(self.ai_area);
+                        if in_rect(inner) {
+                            let vis_row = self.ai_scroll_y as usize + (row - inner.y) as usize;
+                            let vis_col = (col - inner.x) as usize;
+                            self.selection = Some(TextSelection {
+                                pane: SelectionPane::AiChat,
+                                anchor_row: vis_row,
+                                anchor_col: vis_col,
+                                focus_row: vis_row,
+                                focus_col: vis_col,
+                                dragging: true,
+                            });
+                        }
                         self.status_msg =
-                            "AI Chat focused — j/k/wheel scroll, i ask, c close".to_string();
+                            "AI Chat focused — drag to copy, wheel/j/k scroll, i ask, c close"
+                                .to_string();
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(mut sel) = self.selection {
+                    if sel.dragging {
+                        let pane_rect = match sel.pane {
+                            SelectionPane::Editor => self.editor_area,
+                            SelectionPane::Preview => self.preview_area,
+                            SelectionPane::AiChat => self.ai_area,
+                        };
+                        let inner = inner_rect(pane_rect);
+                        if inner.width > 0 && inner.height > 0 {
+                            // Auto-scroll when dragging past top/bottom edge of content pane
+                            if row < inner.y {
+                                match sel.pane {
+                                    SelectionPane::Editor => {
+                                        self.scroll_y = self.scroll_y.saturating_sub(1);
+                                    }
+                                    SelectionPane::Preview => {
+                                        self.preview_scroll_y =
+                                            self.preview_scroll_y.saturating_sub(1);
+                                    }
+                                    SelectionPane::AiChat => {
+                                        self.ai_scroll_y = self.ai_scroll_y.saturating_sub(1);
+                                    }
+                                }
+                            } else if row >= inner.y.saturating_add(inner.height) {
+                                match sel.pane {
+                                    SelectionPane::Editor => {
+                                        let max_y =
+                                            self.editor_visual_rows.len().saturating_sub(1) as u16;
+                                        self.scroll_y = self.scroll_y.saturating_add(1).min(max_y);
+                                    }
+                                    SelectionPane::Preview => {
+                                        let max_y =
+                                            self.preview_visual_rows.len().saturating_sub(1) as u16;
+                                        self.preview_scroll_y =
+                                            self.preview_scroll_y.saturating_add(1).min(max_y);
+                                    }
+                                    SelectionPane::AiChat => {
+                                        let max_y =
+                                            self.ai_visual_rows.len().saturating_sub(1) as u16;
+                                        self.ai_scroll_y =
+                                            self.ai_scroll_y.saturating_add(1).min(max_y);
+                                    }
+                                }
+                            }
+                            let scroll = match sel.pane {
+                                SelectionPane::Editor => self.scroll_y as usize,
+                                SelectionPane::Preview => self.preview_scroll_y as usize,
+                                SelectionPane::AiChat => self.ai_scroll_y as usize,
+                            };
+                            let clamped_row = row.clamp(
+                                inner.y,
+                                inner.y.saturating_add(inner.height.saturating_sub(1)),
+                            );
+                            let clamped_col = col.clamp(
+                                inner.x,
+                                inner.x.saturating_add(inner.width.saturating_sub(1)),
+                            );
+                            sel.focus_row = scroll + (clamped_row - inner.y) as usize;
+                            sel.focus_col = (clamped_col - inner.x) as usize;
+                            self.selection = Some(sel);
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(mut sel) = self.selection {
+                    if sel.dragging {
+                        sel.dragging = false;
+                        if !sel.is_empty() {
+                            let rows = match sel.pane {
+                                SelectionPane::Editor => &self.editor_visual_rows,
+                                SelectionPane::Preview => &self.preview_visual_rows,
+                                SelectionPane::AiChat => &self.ai_visual_rows,
+                            };
+                            let copied = extract_selected_text(rows, sel);
+                            if !copied.is_empty() {
+                                copy_text_to_clipboard(&copied);
+                                let char_count = copied.chars().count();
+                                let line_count = copied.lines().count().max(1);
+                                self.status_msg = if line_count > 1 {
+                                    format!(
+                                        "Copied {} lines ({} chars) to clipboard ✓",
+                                        line_count, char_count
+                                    )
+                                } else {
+                                    format!("Copied {} chars to clipboard ✓", char_count)
+                                };
+                                self.selection = Some(sel);
+                            } else {
+                                self.selection = None;
+                            }
+                        } else {
+                            self.selection = None;
+                        }
                     }
                 }
             }
@@ -2277,6 +2477,10 @@ fn run_tui_loop(
         };
         if key.kind == KeyEventKind::Release {
             continue;
+        }
+        // Clear post-copy mouse selection highlight on any keypress
+        if app.selection.is_some() {
+            app.selection = None;
         }
 
         match app.input_mode {
@@ -2881,6 +3085,9 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
     if app.ai_open {
         app.editor_area = Rect::default();
         app.preview_area = Rect::default();
+        app.ai_area = body[1];
+        app.editor_visual_rows.clear();
+        app.preview_visual_rows.clear();
         let model_disp = if app.ai_model.is_empty() {
             "default"
         } else {
@@ -2892,8 +3099,8 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
             model_disp,
             app.ai_sessions.len()
         );
-        let max_w = body[1].width.saturating_sub(4) as usize;
-        let mut chat_lines: Vec<Line> = Vec::new();
+        let max_w = body[1].width.saturating_sub(2) as usize;
+        let mut chat_lines: Vec<Line<'static>> = Vec::new();
         if app.ai_messages.is_empty() {
             chat_lines.push(Line::from(Span::styled(
                 "Press 'i' to ask AI to search, read, summarize, or edit notes in your vault.",
@@ -2943,12 +3150,20 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                             )));
                         }
                     }
-                    chat_lines.extend(render_markdown_to_tui_lines(&msg.content, max_w));
+                    chat_lines.extend(render_markdown_to_tui_lines(
+                        &msg.content,
+                        max_w.saturating_sub(2),
+                    ));
                 }
                 chat_lines.push(Line::from(""));
             }
         }
-        let chat_widget = Paragraph::new(chat_lines)
+        let (mut wrapped_ai, ai_rows) = wrap_styled_lines(chat_lines, max_w, 0);
+        if let Some(sel) = app.selection {
+            apply_selection_highlight(&mut wrapped_ai, sel, SelectionPane::AiChat, 0);
+        }
+        app.ai_visual_rows = ai_rows;
+        let chat_widget = Paragraph::new(wrapped_ai)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -2961,10 +3176,11 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                         inactive_border
                     }),
             )
-            .scroll((app.ai_scroll_y, 0))
-            .wrap(Wrap { trim: false });
+            .scroll((app.ai_scroll_y, 0));
         f.render_widget(chat_widget, body[1]);
     } else {
+        app.ai_area = Rect::default();
+        app.ai_visual_rows.clear();
         let is_editing = app.input_mode == InputMode::Edit;
         let (ed_rect, pv_rect) = match app.view_mode {
             ContentViewMode::Edit => (body[1], Rect::default()),
@@ -2996,7 +3212,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                 })
                 .unwrap_or_else(|| " MiD Editor ".to_string());
 
-            let styled_lines: Vec<Line> = app
+            let styled_lines: Vec<Line<'static>> = app
                 .vim
                 .lines
                 .iter()
@@ -3059,6 +3275,13 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                 })
                 .collect();
 
+            let ed_inner_w = ed_rect.width.saturating_sub(2) as usize;
+            let (mut wrapped_ed, ed_rows) = wrap_styled_lines(styled_lines, ed_inner_w, 5);
+            if let Some(sel) = app.selection {
+                apply_selection_highlight(&mut wrapped_ed, sel, SelectionPane::Editor, 5);
+            }
+            app.editor_visual_rows = ed_rows;
+
             let editor_border = if is_editing {
                 match app.vim.mode {
                     VimMode::Insert => Style::default()
@@ -3075,16 +3298,17 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                 inactive_border
             };
 
-            let editor = Paragraph::new(styled_lines)
+            let editor = Paragraph::new(wrapped_ed)
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
                         .title(note_title)
                         .border_style(editor_border),
                 )
-                .scroll((app.scroll_y, 0))
-                .wrap(Wrap { trim: false });
+                .scroll((app.scroll_y, 0));
             f.render_widget(editor, ed_rect);
+        } else {
+            app.editor_visual_rows.clear();
         }
 
         if pv_rect.width > 0 {
@@ -3094,35 +3318,42 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                     .as_deref()
                     .map(|p| {
                         format!(
-                            " {}Preview: {}{} [v:Dual/Edit] ",
+                            " {}Preview: {}{} [drag:Copy · ^E/⌘E:Dual] ",
                             if content_focused { "● " } else { "" },
                             p,
                             if app.vim.dirty { " •" } else { "" }
                         )
                     })
                     .unwrap_or_else(|| " Markdown Preview ".to_string()),
-                _ => " Preview [v:Mode] ".to_string(),
+                _ => " Preview [drag:Copy] ".to_string(),
             };
             let raw_doc = app.vim.to_text();
+            let pv_inner_w = pv_rect.width.saturating_sub(2) as usize;
             let pv_lines = render_markdown_to_tui_lines(
                 &raw_doc,
-                pv_rect.width.saturating_sub(3) as usize,
+                pv_inner_w.saturating_sub(1),
             );
+            let (mut wrapped_pv, pv_rows) = wrap_styled_lines(pv_lines, pv_inner_w, 0);
+            if let Some(sel) = app.selection {
+                apply_selection_highlight(&mut wrapped_pv, sel, SelectionPane::Preview, 0);
+            }
+            app.preview_visual_rows = pv_rows;
             let pv_border = if content_focused && app.view_mode == ContentViewMode::Preview {
                 active_border
             } else {
                 inactive_border
             };
-            let preview = Paragraph::new(pv_lines)
+            let preview = Paragraph::new(wrapped_pv)
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
                         .title(preview_title)
                         .border_style(pv_border),
                 )
-                .scroll((app.preview_scroll_y, 0))
-                .wrap(Wrap { trim: false });
+                .scroll((app.preview_scroll_y, 0));
             f.render_widget(preview, pv_rect);
+        } else {
+            app.preview_visual_rows.clear();
         }
     }
 
@@ -3563,25 +3794,264 @@ fn render_tui_inlines(inlines: &[MdInline], strike_all: bool) -> Vec<Span<'stati
     spans
 }
 
+fn char_tui_width(c: char) -> usize {
+    let cp = c as u32;
+    // CJK Unified Ideographs, Hiragana/Katakana, Hangul, Fullwidth punctuation, Emoji
+    if (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
+        || (0x20000..=0x2FFFD).contains(&cp)
+    {
+        2
+    } else {
+        1
+    }
+}
+
 fn tui_display_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| {
-            let cp = c as u32;
-            // CJK Unified Ideographs, Hiragana/Katakana, Hangul, Fullwidth punctuation
-            if (0x1100..=0x115F).contains(&cp)
-                || (0x2E80..=0xA4CF).contains(&cp)
-                || (0xAC00..=0xD7A3).contains(&cp)
-                || (0xF900..=0xFAFF).contains(&cp)
-                || (0xFE10..=0xFE6F).contains(&cp)
-                || (0xFF00..=0xFF60).contains(&cp)
-                || (0x20000..=0x2FFFD).contains(&cp)
-            {
-                2
-            } else {
-                1
+    s.chars().map(char_tui_width).sum()
+}
+
+/// Wrap styled Ratatui lines to exact display column width `max_width`, returning both the wrapped
+/// visual `Line`s (rendered without Ratatui's `.wrap`) and matching `VisualRowInfo` metadata so
+/// mouse drag-to-select & copy-on-select align cell-for-cell (including CJK wide chars & gutters).
+fn wrap_styled_lines(
+    lines: Vec<Line<'static>>,
+    max_width: usize,
+    gutter_cols: usize,
+) -> (Vec<Line<'static>>, Vec<VisualRowInfo>) {
+    let limit = max_width.max(gutter_cols + 4);
+    let mut out_lines: Vec<Line<'static>> = Vec::with_capacity(lines.len());
+    let mut out_info: Vec<VisualRowInfo> = Vec::with_capacity(lines.len());
+
+    for (logical_row, line) in lines.into_iter().enumerate() {
+        let mut cur_spans: Vec<Span<'static>> = Vec::new();
+        let mut cur_plain = String::new();
+        let mut cur_w = 0usize;
+        let mut is_cont = false;
+
+        let flush_row = |cur_spans: &mut Vec<Span<'static>>,
+                         cur_plain: &mut String,
+                         out_lines: &mut Vec<Line<'static>>,
+                         out_info: &mut Vec<VisualRowInfo>,
+                         is_cont: bool| {
+            out_lines.push(Line::from(std::mem::take(cur_spans)));
+            out_info.push(VisualRowInfo {
+                plain: std::mem::take(cur_plain),
+                gutter_cols,
+                logical_row,
+                soft_wrapped: is_cont,
+            });
+        };
+
+        let mut total_chars = 0usize;
+        for span in line.spans {
+            let style = span.style;
+            let mut seg = String::new();
+            for ch in span.content.chars() {
+                total_chars += 1;
+                let w = char_tui_width(ch);
+                if cur_w + w > limit && cur_w > gutter_cols {
+                    if !seg.is_empty() {
+                        cur_spans.push(Span::styled(std::mem::take(&mut seg), style));
+                    }
+                    flush_row(&mut cur_spans, &mut cur_plain, &mut out_lines, &mut out_info, is_cont);
+                    is_cont = true;
+                    cur_w = gutter_cols;
+                    if gutter_cols > 0 {
+                        cur_spans.push(Span::raw(" ".repeat(gutter_cols)));
+                    }
+                }
+                if cur_w >= gutter_cols {
+                    cur_plain.push(ch);
+                }
+                seg.push(ch);
+                cur_w += w;
             }
-        })
-        .sum()
+            if !seg.is_empty() {
+                cur_spans.push(Span::styled(seg, style));
+            }
+        }
+
+        if total_chars == 0 || !cur_spans.is_empty() || !cur_plain.is_empty() {
+            flush_row(&mut cur_spans, &mut cur_plain, &mut out_lines, &mut out_info, is_cont);
+        }
+    }
+
+    (out_lines, out_info)
+}
+
+/// Overlay live drag-selection highlight directly onto wrapped Ratatui lines by display column.
+fn apply_selection_highlight(
+    lines: &mut [Line<'static>],
+    sel: TextSelection,
+    pane: SelectionPane,
+    gutter_cols: usize,
+) {
+    if sel.pane != pane || sel.is_empty() || lines.is_empty() {
+        return;
+    }
+    let ((r0, c0), (r1, c1)) = sel.ordered();
+    let max_row = lines.len() - 1;
+    let hl_style = Style::default().bg(Color::Blue).fg(Color::White);
+
+    for r in r0..=r1.min(max_row) {
+        let (sel_start, sel_end) = if r0 == r1 {
+            (c0.max(gutter_cols), c1.saturating_add(1).max(gutter_cols))
+        } else if r == r0 {
+            (c0.max(gutter_cols), usize::MAX)
+        } else if r == r1 {
+            (gutter_cols, c1.saturating_add(1).max(gutter_cols))
+        } else {
+            (gutter_cols, usize::MAX)
+        };
+        if sel_start >= sel_end {
+            continue;
+        }
+        let orig_spans = std::mem::take(&mut lines[r].spans);
+        let mut new_spans: Vec<Span<'static>> = Vec::with_capacity(orig_spans.len() + 2);
+        let mut col = 0usize;
+        for span in orig_spans {
+            let base_style = span.style;
+            let mut cur_buf = String::new();
+            let mut cur_hl = false;
+            let mut first = true;
+            for ch in span.content.chars() {
+                let w = char_tui_width(ch);
+                let ch_start = col;
+                let ch_end = col + w;
+                let in_sel = ch_end > sel_start && ch_start < sel_end;
+                if first {
+                    cur_hl = in_sel;
+                    first = false;
+                } else if in_sel != cur_hl {
+                    let st = if cur_hl { hl_style } else { base_style };
+                    new_spans.push(Span::styled(std::mem::take(&mut cur_buf), st));
+                    cur_hl = in_sel;
+                }
+                cur_buf.push(ch);
+                col = ch_end;
+            }
+            if !cur_buf.is_empty() {
+                let st = if cur_hl { hl_style } else { base_style };
+                new_spans.push(Span::styled(cur_buf, st));
+            }
+        }
+        lines[r].spans = new_spans;
+    }
+}
+
+fn slice_by_display_cols(s: &str, start_col: usize, end_col: usize) -> String {
+    if start_col >= end_col {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in s.chars() {
+        let w = char_tui_width(ch);
+        let ch_start = col;
+        let ch_end = col + w;
+        if ch_end > start_col && ch_start < end_col {
+            out.push(ch);
+        }
+        col = ch_end;
+        if col >= end_col {
+            break;
+        }
+    }
+    out
+}
+
+/// Extract the exact selected text across wrapped visual rows (skipping Editor line-number gutters
+/// and joining soft-wrapped continuation rows cleanly without bogus line breaks).
+fn extract_selected_text(rows: &[VisualRowInfo], sel: TextSelection) -> String {
+    if sel.is_empty() || rows.is_empty() {
+        return String::new();
+    }
+    let ((r0, c0), (r1, c1)) = sel.ordered();
+    let last = r1.min(rows.len() - 1);
+    let mut out = String::new();
+    for r in r0..=last {
+        let info = &rows[r];
+        let g = info.gutter_cols;
+        let (s_col, e_col) = if r0 == r1 {
+            (c0.saturating_sub(g), c1.saturating_add(1).saturating_sub(g))
+        } else if r == r0 {
+            (c0.saturating_sub(g), usize::MAX)
+        } else if r == r1 {
+            (0, c1.saturating_add(1).saturating_sub(g))
+        } else {
+            (0, usize::MAX)
+        };
+        let piece = slice_by_display_cols(&info.plain, s_col, e_col);
+        if r > r0 && !info.soft_wrapped {
+            out.push('\n');
+        }
+        let next_is_soft = rows.get(r + 1).is_some_and(|n| n.soft_wrapped);
+        if r < last && !next_is_soft {
+            out.push_str(piece.trim_end());
+        } else {
+            out.push_str(&piece);
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn pipe_to_cmd(program: &str, args: &[&str], text: &str) -> bool {
+    if let Ok(mut child) = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = io::Write::write_all(&mut stdin, text.as_bytes());
+        }
+        return child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+    false
+}
+
+/// Copy selected text to the user's clipboard using OSC 52 (works natively over SSH into Ghostty,
+/// iTerm2, Sheprd, WezTerm, Kitty, Alacritty, Windows Terminal, VSCode, etc.), plus tmux & local OS fallback.
+fn copy_text_to_clipboard(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut stdout = io::stdout();
+    let _ = io::Write::write_all(&mut stdout, format!("\x1b]52;c;{}\x07", b64).as_bytes());
+    let _ = io::Write::flush(&mut stdout);
+
+    if std::env::var_os("TMUX").is_some() {
+        let _ = pipe_to_cmd("tmux", &["load-buffer", "-w", "-"], text);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pipe_to_cmd("pbcopy", &[], text);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = pipe_to_cmd("clip", &[], text);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let _ = pipe_to_cmd("wl-copy", &[], text);
+        } else if std::env::var_os("DISPLAY").is_some() {
+            if !pipe_to_cmd("xsel", &["--clipboard", "--input"], text) {
+                let _ = pipe_to_cmd("xclip", &["-selection", "clipboard"], text);
+            }
+        }
+    }
 }
 
 fn pad_cell(s: &str, width: usize) -> String {
@@ -3721,5 +4191,63 @@ mod tests {
         assert!(joined.contains("标题"));
         assert!(joined.contains("┌"));
         assert!(joined.contains("同步"));
+    }
+
+    #[test]
+    fn copy_on_select_extracts_cjk_wrapped_and_gutter_free_text() {
+        // 1. Preview / CJK single-line & soft-wrapped extraction
+        let preview_lines = vec![
+            Line::from("Hello 世界 World"),
+            Line::from("Second line"),
+        ];
+        let (mut wrapped, rows) = wrap_styled_lines(preview_lines, 10, 0);
+        assert!(rows.len() >= 3);
+        let sel_cjk = TextSelection {
+            pane: SelectionPane::Preview,
+            anchor_row: 0,
+            anchor_col: 6, // '世' starts at display col 6
+            focus_row: 0,
+            focus_col: 9, // '界' occupies cols 8..10
+            dragging: false,
+        };
+        assert_eq!(extract_selected_text(&rows, sel_cjk), "世界");
+        apply_selection_highlight(&mut wrapped, sel_cjk, SelectionPane::Preview, 0);
+        assert!(wrapped[0]
+            .spans
+            .iter()
+            .any(|s| s.content.as_ref() == "世界" && s.style.bg == Some(Color::Blue)));
+
+        // Soft-wrapped line joins without fake newline, real newline preserved
+        let sel_all = TextSelection {
+            pane: SelectionPane::Preview,
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: rows.len() - 1,
+            focus_col: 40,
+            dragging: false,
+        };
+        assert_eq!(
+            extract_selected_text(&rows, sel_all),
+            "Hello 世界 World\nSecond line"
+        );
+
+        // 2. Editor gutter ("   1 ") is excluded from copied text
+        let ed_lines = vec![
+            Line::from(vec![Span::raw("   1 "), Span::raw("fn main() {}")]),
+            Line::from(vec![Span::raw("   2 "), Span::raw("println!(\"hi\");")]),
+        ];
+        let (_, ed_rows) = wrap_styled_lines(ed_lines, 40, 5);
+        let sel_ed = TextSelection {
+            pane: SelectionPane::Editor,
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: 1,
+            focus_col: 30,
+            dragging: false,
+        };
+        assert_eq!(
+            extract_selected_text(&ed_rows, sel_ed),
+            "fn main() {}\nprintln!(\"hi\");"
+        );
     }
 }
