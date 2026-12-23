@@ -829,13 +829,18 @@ fn handle_connection(mut stream: TcpStream, state: &HttpServerState) {
             }
         }
         ("GET", "/api/todos") => {
+            let mut args = serde_json::Map::new();
+            args.insert("action".into(), Value::String("list".into()));
+            if let Some(p) = req.query.get("path").filter(|s| !s.trim().is_empty()) {
+                args.insert("path".into(), Value::String(p.clone()));
+            }
             let out = execute_native_tool(
                 &vault_root,
                 &todo_file,
                 active_note.as_ref(),
                 &ws_state.open_tabs,
                 "manage_todos",
-                &json!({ "action": "list" }),
+                &Value::Object(args),
                 &mut modified_files,
                 &mut todo_modified,
             );

@@ -4,14 +4,18 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>MiD WebUI</title>
+<link id="vditor-css" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/vditor@3.11.3/dist/index.css" onerror="this.onerror=null;this.href='https://unpkg.com/vditor@3.11.3/dist/index.css'" />
 <style>
 :root {
   --bg: #eef1f6;
   --surface: #ffffff;
   --elev: #f6f8fb;
+  --sidebar-chip: #edf0f6;
   --hover: #ebeff5;
   --border: #dfe4ec;
+  --border-strong: #c8d0de;
   --text: #1b2230;
+  --text-sec: #4b5568;
   --muted: #647084;
   --accent: #3b82f6;
   --accent-soft: rgba(59, 130, 246, 0.12);
@@ -19,36 +23,45 @@
   --ok: #10b981;
   --code-bg: #f1f4f9;
   --radius: 10px;
+  --shadow-pop: 0 12px 32px rgba(15, 23, 42, 0.16);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #11141b;
     --surface: #181c26;
     --elev: #1f2431;
+    --sidebar-chip: #232938;
     --hover: #272d3d;
     --border: #2c3345;
+    --border-strong: #3e475e;
     --text: #e6ebf5;
+    --text-sec: #b5bfd3;
     --muted: #8b96ab;
     --accent: #60a5fa;
     --accent-soft: rgba(96, 165, 250, 0.16);
     --danger: #f87171;
     --ok: #34d399;
     --code-bg: #131720;
+    --shadow-pop: 0 14px 36px rgba(0, 0, 0, 0.45);
   }
 }
 :root[data-theme="dark"] {
   --bg: #11141b;
   --surface: #181c26;
   --elev: #1f2431;
+  --sidebar-chip: #232938;
   --hover: #272d3d;
   --border: #2c3345;
+  --border-strong: #3e475e;
   --text: #e6ebf5;
+  --text-sec: #b5bfd3;
   --muted: #8b96ab;
   --accent: #60a5fa;
   --accent-soft: rgba(96, 165, 250, 0.16);
   --danger: #f87171;
   --ok: #34d399;
   --code-bg: #131720;
+  --shadow-pop: 0 14px 36px rgba(0, 0, 0, 0.45);
 }
 * { box-sizing: border-box; }
 html, body {
@@ -56,7 +69,7 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
   background: var(--bg); color: var(--text); overflow: hidden;
 }
-button, input, textarea { font-family: inherit; color: inherit; }
+button, input, textarea, select { font-family: inherit; color: inherit; }
 .hidden { display: none !important; }
 
 /* Login overlay */
@@ -66,25 +79,27 @@ button, input, textarea { font-family: inherit; color: inherit; }
 }
 .login-card {
   width: 100%; max-width: 360px; background: var(--surface); border: 1px solid var(--border);
-  border-radius: 14px; padding: 26px 24px; box-shadow: 0 14px 40px rgba(0,0,0,0.12);
+  border-radius: 14px; padding: 26px 24px; box-shadow: var(--shadow-pop);
   display: flex; flex-direction: column; gap: 14px;
 }
 .login-brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 700; }
 .login-sub { font-size: 12.5px; color: var(--muted); margin-top: -6px; }
 .field {
-  width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
-  background: var(--elev); font-size: 13.5px; outline: none;
+  width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--elev); font-size: 13px; outline: none; color: var(--text);
 }
 .field:focus { border-color: var(--accent); }
 .btn {
-  border: 1px solid var(--border); background: var(--elev); padding: 6px 11px;
-  border-radius: 8px; font-size: 12.5px; cursor: pointer; display: inline-flex;
-  align-items: center; gap: 5px; transition: background 0.12s;
+  border: 1px solid var(--border); background: var(--elev); padding: 5px 10px;
+  border-radius: 8px; font-size: 12px; cursor: pointer; display: inline-flex;
+  align-items: center; gap: 5px; transition: background 0.12s, border-color 0.12s;
+  white-space: nowrap;
 }
-.btn:hover { background: var(--hover); }
+.btn:hover { background: var(--hover); border-color: var(--border-strong); }
 .btn-primary { background: var(--accent); color: #fff; border-color: transparent; font-weight: 600; }
-.btn-primary:hover { filter: brightness(1.07); background: var(--accent); }
+.btn-primary:hover { filter: brightness(1.07); background: var(--accent); border-color: transparent; }
 .btn-danger { color: var(--danger); }
+.btn-sm { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
 .err-msg { font-size: 12px; color: var(--danger); min-height: 16px; }
 
 /* Main layout */
@@ -105,7 +120,7 @@ header {
 }
 .seg button {
   border: none; background: transparent; padding: 4px 10px; border-radius: 99px;
-  font-size: 12px; color: var(--muted); cursor: pointer;
+  font-size: 11.5px; color: var(--muted); cursor: pointer; white-space: nowrap;
 }
 .seg button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
@@ -125,13 +140,17 @@ aside {
   padding-right: 2px;
 }
 .sb-item {
-  padding: 7px 9px; border-radius: 8px; font-size: 12.5px; cursor: pointer;
+  padding: 6px 9px; border-radius: 8px; font-size: 12.5px; cursor: pointer;
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
   color: var(--text); word-break: break-all;
 }
 .sb-item:hover { background: var(--hover); }
 .sb-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.sb-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.sb-sub { font-size: 11px; color: var(--muted); margin-top: 2px; flex-shrink: 0; }
+.sb-todo-badge {
+  font-size: 10px; padding: 1px 5px; border-radius: 99px;
+  background: rgba(16, 185, 129, 0.14); color: var(--ok); font-weight: 600; flex-shrink: 0;
+}
 
 .card {
   flex: 1; min-width: 0; min-height: 0; background: var(--surface);
@@ -141,76 +160,295 @@ aside {
 .note-bar {
   height: 40px; flex-shrink: 0; padding: 0 14px; border-bottom: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--elev);
 }
 .note-path { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status-dot {
   display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted);
-  padding: 2px 8px; border-radius: 99px; background: var(--elev);
+  padding: 2px 8px; border-radius: 99px; background: var(--surface); border: 1px solid var(--border);
 }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
 .dot.dirty { background: #f59e0b; }
 
-.workspace { flex: 1; min-height: 0; display: flex; }
+/* YAML Frontmatter Properties card */
+#props-card {
+  flex-shrink: 0; border-bottom: 1px solid var(--border); background: var(--elev);
+  padding: 8px 16px; font-size: 12px;
+}
+.props-hdr {
+  display: flex; align-items: center; justify-content: space-between; cursor: pointer;
+  user-select: none; color: var(--muted); font-weight: 600; font-size: 11px; letter-spacing: 0.04em;
+}
+.props-grid {
+  margin-top: 6px; display: grid; grid-template-columns: minmax(90px, auto) 1fr; gap: 4px 12px;
+  align-items: center;
+}
+.props-key { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11.5px; }
+.props-val { color: var(--text); display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.props-chip {
+  padding: 1px 7px; border-radius: 99px; background: var(--accent-soft); color: var(--accent);
+  font-size: 11px; font-weight: 500;
+}
+#props-raw-ta {
+  margin-top: 6px; width: 100%; min-height: 74px; resize: vertical; padding: 7px 9px;
+  border-radius: 7px; border: 1px solid var(--border); background: var(--surface);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+  line-height: 1.5; outline: none;
+}
+
+/* Note workspace: Vditor + Preview + Plaintext/Fallback */
+.workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+#vditor-host { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; }
+#vditor-mount { flex: 1; min-height: 0; width: 100%; border: none !important; border-radius: 0 !important; }
+.vditor { border: none !important; border-radius: 0 !important; background: var(--surface) !important; }
+.vditor-toolbar {
+  background: var(--elev) !important; border-bottom: 1px solid var(--border) !important;
+  padding-left: 12px !important; padding-right: 12px !important;
+}
+.vditor-reset {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif !important;
+  font-size: 14.5px !important; line-height: 1.72 !important;
+}
+.vditor-ir pre.vditor-reset, .vditor-wysiwyg pre.vditor-reset, .vditor-sv {
+  background: var(--surface) !important;
+}
+
+#vditor-preview-wrap {
+  flex: 1; min-height: 0; width: 100%; overflow-y: auto; padding: 24px 36px;
+}
+#vditor-preview-inner { max-width: 840px; margin: 0 auto; }
+
+/* Plaintext & Offline fallback workspace */
+#fallback-workspace { flex: 1; min-height: 0; display: flex; width: 100%; }
 #editor {
   flex: 1; min-width: 0; height: 100%; border: none; outline: none; resize: none;
   padding: 18px 22px; background: transparent; font-size: 14px; line-height: 1.65;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: break-word;
 }
 #preview {
   flex: 1; min-width: 0; height: 100%; overflow-y: auto; padding: 20px 28px;
   border-left: 1px solid var(--border); font-size: 14.5px; line-height: 1.7;
 }
-#preview.full { border-left: none; max-width: 820px; margin: 0 auto; }
-#preview h1 { font-size: 1.7em; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
-#preview h2 { font-size: 1.35em; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
-#preview h3 { font-size: 1.15em; }
-#preview pre {
-  background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto;
-  border: 1px solid var(--border); font-size: 13px;
+#preview.full { border-left: none; max-width: 840px; margin: 0 auto; }
+#preview h1, .ai-md h1 { font-size: 1.65em; border-bottom: 1px solid var(--border); padding-bottom: 6px; margin: 14px 0 8px; }
+#preview h2, .ai-md h2 { font-size: 1.35em; border-bottom: 1px solid var(--border); padding-bottom: 4px; margin: 12px 0 6px; }
+#preview h3, .ai-md h3 { font-size: 1.15em; margin: 10px 0 5px; }
+#preview pre, .ai-md pre {
+  background: var(--code-bg); padding: 10px 12px; border-radius: 8px; overflow-x: auto;
+  border: 1px solid var(--border); font-size: 12.5px; margin: 8px 0;
 }
-#preview code {
+#preview code, .ai-md code {
   background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 0.9em;
-  color: var(--accent);
+  color: var(--accent); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
-#preview pre code { background: transparent; padding: 0; color: var(--text); }
-#preview blockquote {
-  margin: 10px 0; padding: 8px 14px; border-left: 3px solid var(--accent);
-  background: var(--elev); border-radius: 0 8px 8px 0; color: var(--muted);
+#preview pre code, .ai-md pre code { background: transparent; padding: 0; color: var(--text); }
+#preview blockquote, .ai-md blockquote {
+  margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--accent);
+  background: var(--elev); border-radius: 0 7px 7px 0; color: var(--muted);
 }
-#preview table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13px; }
-#preview th, #preview td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
-#preview th { background: var(--elev); }
-#preview .math-inline {
+#preview table, .ai-md table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 12.5px; }
+#preview th, #preview td, .ai-md th, .ai-md td { border: 1px solid var(--border); padding: 5px 9px; text-align: left; }
+#preview th, .ai-md th { background: var(--elev); font-weight: 600; }
+.math-inline {
   background: var(--accent-soft); color: var(--accent); padding: 1px 6px;
   border-radius: 4px; font-family: ui-monospace, monospace; font-style: italic;
 }
-#preview .math-block {
+.math-block {
   background: var(--elev); border: 1px solid var(--border); color: var(--accent);
-  padding: 12px; border-radius: 8px; text-align: center; font-family: ui-monospace, monospace;
-  margin: 10px 0;
+  padding: 10px; border-radius: 8px; text-align: center; font-family: ui-monospace, monospace;
+  margin: 8px 0;
 }
 
-/* Todos pane */
+/* ================= DESKTOP-PARITY .todo.md WORKSPACE ================= */
 #todos-pane {
-  flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px 20px; gap: 12px;
-  overflow-y: auto;
+  flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--surface);
 }
-.todo-row {
-  display: flex; align-items: center; gap: 10px; padding: 9px 12px;
-  border: 1px solid var(--border); border-radius: 9px; background: var(--elev); cursor: pointer;
+.td-header {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 8px; padding: 8px 14px; background: var(--elev); border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
-.todo-row:hover { background: var(--hover); }
-.todo-row.done { opacity: 0.6; text-decoration: line-through; }
+.td-header-left, .td-header-right { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+.td-title-name { font-size: 13.5px; font-weight: 700; color: var(--text); }
+.td-stat-pill {
+  padding: 2px 8px; border-radius: 99px; background: var(--surface); border: 1px solid var(--border);
+  font-size: 11px; color: var(--muted);
+}
+.td-prog-wrap { display: inline-flex; align-items: center; gap: 5px; }
+.td-prog-track { width: 68px; height: 5px; border-radius: 99px; background: var(--border); overflow: hidden; }
+.td-prog-fill { height: 100%; border-radius: 99px; background: var(--ok); transition: width 0.2s; }
+.td-prog-pct { font-size: 11px; font-weight: 600; color: var(--ok); }
+.td-file-pill {
+  padding: 2px 7px; border-radius: 6px; font-size: 11px; cursor: pointer; border: none;
+  background: var(--sidebar-chip); color: var(--muted);
+}
+.td-file-pill:hover { background: var(--hover); color: var(--text); }
+.td-file-pill.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+/* Quick Add Bar */
+.td-add-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+  padding: 8px 14px; background: var(--surface); border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.td-swatches { display: inline-flex; align-items: center; gap: 4px; }
+.td-swatch {
+  width: 15px; height: 15px; border-radius: 50%; cursor: pointer; border: 2px solid transparent;
+  transition: transform 0.1s;
+}
+.td-swatch:hover { transform: scale(1.12); }
+.td-swatch.active { border-color: var(--text); transform: scale(1.12); }
+.td-tag-chip {
+  padding: 2px 8px; border-radius: 99px; font-size: 11px; cursor: pointer;
+  border: 1px solid transparent; background: var(--elev); color: var(--muted);
+  user-select: none; display: inline-flex; align-items: center; gap: 4px;
+}
+.td-tag-chip:hover { color: var(--text); }
+
+/* Filter Bar */
+.td-filter-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 6px 14px; background: var(--elev); border-bottom: 1px solid var(--border);
+  flex-shrink: 0; font-size: 11.5px;
+}
+.td-filter-group { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.td-filter-lbl { color: var(--muted); font-size: 11px; }
+.td-cat-chip {
+  padding: 2px 8px; border-radius: 6px; cursor: pointer; border: none;
+  background: var(--surface); color: var(--muted); font-size: 11.5px;
+}
+.td-cat-chip:hover { color: var(--text); background: var(--hover); }
+.td-cat-chip.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+/* Todo Body (List + Timeline) */
+.td-body {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.td-sec-title {
+  font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase;
+  letter-spacing: 0.04em; margin-bottom: 5px;
+}
+.td-list-wrap { display: flex; flex-direction: column; gap: 4px; }
+.td-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 9px; border-radius: 7px; background: var(--elev);
+  border: 1px solid var(--border); transition: border-color 0.1s;
+}
+.td-row:hover { border-color: var(--border-strong); }
+.td-row-left { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.td-row-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.td-chk {
+  width: 17px; height: 17px; border-radius: 4px; border: 1.5px solid var(--border-strong);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  flex-shrink: 0; font-size: 11px; color: #fff; background: transparent;
+}
+.td-chk.done { background: var(--ok); border-color: var(--ok); }
+.td-cbar {
+  width: 4px; height: 18px; border-radius: 2px; flex-shrink: 0; cursor: pointer;
+}
+.td-item-title {
+  flex: 1; min-width: 0; font-size: 12.5px; font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.td-item-title.done { color: var(--muted); text-decoration: line-through; }
+.td-cat-badge {
+  padding: 1px 6px; border-radius: 4px; background: var(--sidebar-chip);
+  color: var(--text-sec); font-size: 10.5px; flex-shrink: 0;
+}
+.td-tag-pill {
+  padding: 1px 6px; border-radius: 99px; font-size: 10.5px; font-weight: 600; flex-shrink: 0;
+}
+.td-date { font-size: 10.5px; color: var(--muted); font-family: ui-monospace, monospace; }
+.td-span-badge {
+  padding: 1px 6px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border);
+  font-size: 10.5px; font-weight: 600; color: var(--text-sec); font-family: ui-monospace, monospace;
+}
+.td-mini-btn {
+  border: none; background: var(--sidebar-chip); color: var(--muted);
+  padding: 2px 5px; border-radius: 4px; font-size: 10.5px; cursor: pointer;
+}
+.td-mini-btn:hover { background: var(--hover); color: var(--text); }
+
+/* Timeline Card */
+.tl-card {
+  background: var(--elev); border: 1px solid var(--border); border-radius: 10px;
+  padding: 11px 13px; display: flex; flex-direction: column; gap: 6px;
+}
+.tl-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.tl-now-pill {
+  padding: 2px 7px; border-radius: 5px; background: var(--accent-soft);
+  color: var(--accent); font-size: 11px; font-weight: 600;
+}
+.tl-axis {
+  display: flex; align-items: center; gap: 10px; padding-bottom: 4px;
+  border-bottom: 1px solid var(--border); font-size: 10.5px; color: var(--muted);
+}
+.tl-col-title { width: 280px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl-col-track { flex: 1; min-width: 140px; position: relative; }
+.tl-col-span { width: 64px; flex-shrink: 0; text-align: right; font-family: ui-monospace, monospace; }
+.tl-ticks { display: flex; justify-content: space-between; }
+.tl-row {
+  display: flex; align-items: center; gap: 10px; padding: 4px 5px; border-radius: 6px;
+  cursor: pointer; font-size: 12px;
+}
+.tl-row:hover { background: var(--hover); }
+.tl-track-bg {
+  height: 16px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border);
+  position: relative; overflow: hidden;
+}
+.tl-now-line {
+  position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--accent); z-index: 2;
+}
+.tl-bar {
+  position: absolute; top: 3px; bottom: 3px; border-radius: 3px; z-index: 1;
+  min-width: 4px; transition: left 0.15s, width 0.15s;
+}
+.tl-bar.future { opacity: 0.7; border: 1px dashed currentColor; background: transparent !important; }
+.tl-bar.done { opacity: 0.4; }
+
+/* Context Menu & Modal */
+#ctx-menu {
+  position: fixed; z-index: 300; min-width: 196px; background: var(--surface);
+  border: 1px solid var(--border-strong); border-radius: 10px; padding: 5px;
+  box-shadow: var(--shadow-pop); display: flex; flex-direction: column; gap: 1px;
+  font-size: 12.5px;
+}
+.ctx-item {
+  padding: 6px 9px; border-radius: 6px; cursor: pointer; display: flex;
+  align-items: center; justify-content: space-between; gap: 10px;
+}
+.ctx-item:hover { background: var(--hover); }
+.ctx-item.danger { color: var(--danger); }
+.ctx-sep { height: 1px; background: var(--border); margin: 4px 2px; }
+.ctx-lbl { font-size: 10.5px; color: var(--muted); padding: 3px 9px; font-weight: 600; }
+
+#modal-backdrop {
+  position: fixed; inset: 0; z-index: 350; background: rgba(0, 0, 0, 0.36);
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+}
+.modal-card {
+  width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border-strong);
+  border-radius: 13px; padding: 18px 20px; box-shadow: var(--shadow-pop);
+  display: flex; flex-direction: column; gap: 12px;
+}
+.modal-title { font-size: 15px; font-weight: 700; }
+.modal-row { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
+/* Toast */
 .toast {
   position: fixed; bottom: 16px; right: 16px; background: var(--text); color: var(--surface);
   padding: 7px 13px; border-radius: 8px; font-size: 12.5px; opacity: 0; pointer-events: none;
-  transition: opacity 0.2s; z-index: 200;
+  transition: opacity 0.2s; z-index: 400;
 }
 .toast.show { opacity: 0.95; }
 
-/* Right-side translucent bubble AI Chat Sidebar (matches native MiD GUI!) */
+/* Right-side translucent bubble AI Chat Sidebar */
 #ai-pane {
-  width: 272px; flex-shrink: 0; display: flex; flex-direction: column; gap: 7px; min-height: 0;
+  width: 290px; flex-shrink: 0; display: flex; flex-direction: column; gap: 7px; min-height: 0;
 }
 .ai-top { display: flex; align-items: center; gap: 4px; }
 .ai-select {
@@ -227,13 +465,13 @@ aside {
 }
 .ai-row { display: flex; flex-direction: column; max-width: 100%; }
 .ai-row.user { align-items: flex-end; padding-left: 18px; }
-.ai-row.assistant { align-items: flex-start; padding-right: 10px; }
+.ai-row.assistant { align-items: flex-start; padding-right: 8px; }
 .ai-bubble {
   max-width: 100%; padding: 8px 11px; border-radius: 12px; font-size: 12.5px; line-height: 1.55;
-  white-space: pre-wrap; word-break: break-word;
+  word-break: break-word;
 }
 .ai-row.user .ai-bubble {
-  background: var(--accent); color: #fff; border-bottom-right-radius: 4px;
+  background: var(--accent); color: #fff; border-bottom-right-radius: 4px; white-space: pre-wrap;
 }
 .ai-row.assistant .ai-bubble {
   background: var(--surface); border: 1px solid var(--border); border-bottom-left-radius: 4px;
@@ -247,9 +485,10 @@ aside {
 .ai-tools ul { margin: 4px 0 2px 0; padding-left: 14px; font-family: ui-monospace, monospace; font-size: 10.5px; }
 .ai-composer { display: flex; gap: 5px; padding-top: 4px; border-top: 1px solid var(--border); }
 
-@media (max-width: 780px) {
-  aside { width: 210px; }
-  #ai-pane { width: 230px; }
+@media (max-width: 900px) {
+  aside { width: 215px; }
+  #ai-pane { width: 240px; }
+  .tl-col-title { width: 170px; }
   .device-badge { display: none; }
 }
 </style>
@@ -275,9 +514,10 @@ aside {
     </div>
     <div class="header-right">
       <div class="seg" id="mode-seg">
-        <button data-mode="edit">Edit</button>
-        <button data-mode="split" class="active">Split</button>
-        <button data-mode="preview">Preview</button>
+        <button data-mode="ir" class="active" title="Instant Rendering (Live Preview)">Live</button>
+        <button data-mode="sv" title="Split View (Editor + Synced Preview)">Split</button>
+        <button data-mode="wysiwyg" title="Rich WYSIWYG">WYSIWYG</button>
+        <button data-mode="preview" title="Clean Rendered Preview">Preview</button>
       </div>
       <button class="btn" id="btn-ai-toggle" title="AI Assistant">✨ AI</button>
       <button class="btn" id="btn-refresh" title="Refresh">↻</button>
@@ -295,42 +535,137 @@ aside {
         <button data-sb="todos">Todos</button>
       </div>
       <div class="sb-search-row">
-        <input class="field" id="search-input" placeholder="Search notes… (Enter)" style="padding:6px 9px;font-size:12.5px;" />
-        <button class="btn btn-primary" id="btn-new-note" title="New Note">+</button>
+        <input class="field" id="search-input" placeholder="Filter or Enter to search…" style="padding:6px 9px;font-size:12.5px;" />
+        <button class="btn btn-primary" id="btn-new-note" title="New Note / .todo.md">+</button>
       </div>
       <div class="sb-list" id="sb-list"></div>
     </aside>
 
     <section class="card">
-      <div class="note-bar">
+      <!-- Standard Markdown / Plaintext Note Header -->
+      <div class="note-bar" id="note-bar">
         <div class="note-path" id="note-path">Select a note</div>
-        <div style="display:flex;align-items:center;gap:6px;">
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <button class="btn btn-sm hidden" id="btn-back-todo">☑ Todo View</button>
           <span class="status-dot" id="save-status"><span class="dot" id="save-dot"></span><span id="save-text">Ready</span></span>
-          <button class="btn" id="btn-save">Save</button>
-          <button class="btn btn-danger" id="btn-delete">Delete</button>
+          <button class="btn btn-sm" id="btn-save">Save</button>
+          <button class="btn btn-sm btn-danger" id="btn-delete">Delete</button>
         </div>
       </div>
 
-      <div class="workspace" id="note-workspace">
-        <textarea id="editor" spellcheck="false" placeholder="Start writing Markdown..."></textarea>
-        <div id="preview"></div>
+      <!-- Collapsible YAML Frontmatter Properties Bar -->
+      <div id="props-card" class="hidden">
+        <div class="props-hdr" id="props-toggle">
+          <span id="props-summary">PROPERTIES</span>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span id="props-raw-btn" style="color:var(--accent);font-weight:500;">Raw YAML</span>
+            <span id="props-chevron">▾</span>
+          </div>
+        </div>
+        <div id="props-grid" class="props-grid"></div>
+        <textarea id="props-raw-ta" class="hidden" spellcheck="false"></textarea>
       </div>
 
+      <!-- Markdown (Vditor / Preview) & Plaintext Workspace -->
+      <div class="workspace" id="note-workspace">
+        <div id="vditor-host" class="hidden">
+          <div id="vditor-mount"></div>
+        </div>
+        <div id="vditor-preview-wrap" class="hidden">
+          <div id="vditor-preview-inner" class="vditor-reset"></div>
+        </div>
+        <div id="fallback-workspace">
+          <textarea id="editor" spellcheck="false" placeholder="Start writing..."></textarea>
+          <div id="preview"></div>
+        </div>
+      </div>
+
+      <!-- Desktop-Parity .todo.md Workspace (List + Interactive Timeline + Filters + Right-Click Edit) -->
       <div id="todos-pane" class="hidden">
-        <form id="todo-add-form" style="display:flex;gap:8px;">
-          <input class="field" id="todo-new-title" placeholder="Add a new todo…" />
-          <button class="btn btn-primary" type="submit">+ Add</button>
+        <div class="td-header">
+          <div class="td-header-left">
+            <span style="color:var(--ok);font-size:15px;">☑</span>
+            <span class="td-title-name" id="td-file-title">MiD.todo.md</span>
+            <span class="td-stat-pill" id="td-stat-pill">0 active · 0 done</span>
+            <span class="td-prog-wrap" id="td-prog-wrap">
+              <span class="td-prog-track"><span class="td-prog-fill" id="td-prog-fill" style="width:0%"></span></span>
+              <span class="td-prog-pct" id="td-prog-pct">0%</span>
+            </span>
+            <div id="td-file-pills" style="display:flex;gap:4px;align-items:center;"></div>
+          </div>
+          <div class="td-header-right">
+            <button class="btn btn-sm" id="btn-td-new-file">+ .todo.md</button>
+            <button class="btn btn-sm" id="btn-td-sort">Sort: Start ↑</button>
+            <div class="seg" id="td-layout-seg">
+              <button data-tdlayout="list">List</button>
+              <button data-tdlayout="split" class="active">Split</button>
+              <button data-tdlayout="timeline">Timeline</button>
+            </div>
+            <button class="btn btn-sm" id="btn-td-raw" title="Inspect/Edit raw Markdown">Raw</button>
+          </div>
+        </div>
+
+        <form class="td-add-bar" id="todo-add-form">
+          <input class="field" id="todo-new-title" placeholder="Add a new todo…" style="flex:1;min-width:180px;padding:6px 9px;font-size:12.5px;" />
+          <input class="field" id="todo-new-cat" placeholder="Category" value="Work" style="width:105px;padding:6px 8px;font-size:12px;" />
+          <div class="td-swatches" id="td-add-swatches"></div>
+          <div style="display:inline-flex;gap:4px;align-items:center;" id="td-add-tags"></div>
+          <select class="field" id="todo-new-offset" style="width:74px;padding:5px 6px;font-size:11.5px;">
+            <option value="0">Now</option>
+            <option value="-1">-1d</option>
+            <option value="-3">-3d</option>
+            <option value="1">+1d</option>
+          </select>
+          <button class="btn btn-primary btn-sm" type="submit" style="padding:6px 12px;">+ Add</button>
         </form>
-        <div id="todos-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+
+        <div class="td-filter-bar">
+          <div class="td-filter-group">
+            <span class="td-filter-lbl">Category:</span>
+            <div id="td-cat-filters" style="display:flex;gap:4px;flex-wrap:wrap;"></div>
+          </div>
+          <div class="td-filter-group">
+            <span class="td-filter-lbl">Tag:</span>
+            <div id="td-tag-filters" style="display:flex;gap:4px;flex-wrap:wrap;"></div>
+            <button class="btn btn-sm hidden" id="btn-td-clear-flt" style="color:var(--danger);border-color:rgba(239,68,68,0.35);">Clear</button>
+            <button class="btn btn-sm" id="btn-td-show-done">Hide Done</button>
+          </div>
+        </div>
+
+        <div class="td-body" id="td-body">
+          <div id="td-list-section">
+            <div class="td-sec-title" id="td-list-hdr">TASKS (0)</div>
+            <div class="td-list-wrap" id="todos-list"></div>
+          </div>
+          <div id="td-timeline-section" class="tl-card">
+            <div class="tl-hdr">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="td-sec-title" style="margin:0;">TIMELINE</span>
+                <span class="tl-now-pill" id="tl-now-pill">▼ NOW</span>
+              </div>
+              <div class="seg" id="tl-zoom-seg">
+                <button data-zoom="day">3-Day</button>
+                <button data-zoom="week" class="active">Week</button>
+                <button data-zoom="month">3-Week</button>
+              </div>
+            </div>
+            <div class="tl-axis">
+              <div class="tl-col-title">Task (click to toggle, right-click to edit)</div>
+              <div class="tl-col-track tl-ticks" id="tl-ticks"></div>
+              <div class="tl-col-span">Span</div>
+            </div>
+            <div id="tl-rows" style="display:flex;flex-direction:column;gap:3px;"></div>
+          </div>
+        </div>
       </div>
     </section>
 
     <section id="ai-pane" class="hidden">
       <div class="ai-top">
         <select class="ai-select" id="ai-model-select" title="Model"></select>
-        <button class="btn" id="btn-ai-models" title="Fetch models" style="padding:4px 6px;">↻</button>
-        <button class="btn" id="btn-ai-new" title="New Chat" style="padding:4px 7px;">+</button>
-        <button class="btn" id="btn-ai-history" title="Sessions" style="padding:4px 7px;">0</button>
+        <button class="btn btn-sm" id="btn-ai-models" title="Fetch models">↻</button>
+        <button class="btn btn-sm" id="btn-ai-new" title="New Chat">+</button>
+        <button class="btn btn-sm" id="btn-ai-history" title="Sessions">0</button>
       </div>
       <div id="ai-history" class="ai-history hidden"></div>
       <div id="ai-msgs" class="ai-msgs"></div>
@@ -342,21 +677,102 @@ aside {
   </main>
 </div>
 
+<!-- Right-click Todo Context Menu -->
+<div id="ctx-menu" class="hidden"></div>
+
+<!-- Edit Todo Modal -->
+<div id="modal-backdrop" class="hidden">
+  <form class="modal-card" id="todo-edit-form">
+    <div class="modal-title">Edit Todo</div>
+    <label class="modal-row">Title
+      <input class="field" id="edit-td-title" required />
+    </label>
+    <label class="modal-row">Category
+      <input class="field" id="edit-td-cat" placeholder="Work / Personal / Engineering" />
+    </label>
+    <div class="modal-row">Color
+      <div class="td-swatches" id="edit-td-swatches"></div>
+    </div>
+    <div class="modal-row">Tags
+      <div style="display:flex;gap:5px;flex-wrap:wrap;" id="edit-td-preset-tags"></div>
+      <input class="field" id="edit-td-extra-tags" placeholder="Extra comma-separated tags (optional)" style="margin-top:4px;font-size:12px;" />
+    </div>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="btn-edit-td-cancel">Cancel</button>
+      <button class="btn btn-primary" type="submit">Save Changes</button>
+    </div>
+  </form>
+</div>
+
 <div class="toast" id="toast"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/vditor@3.11.3/dist/index.min.js" onerror="window.__midVditorCdn='https://unpkg.com/vditor@3.11.3';var s=document.createElement('script');s.src=window.__midVditorCdn+'/dist/index.min.js';s.onload=function(){if(typeof applyMode==='function')applyMode();};document.head.appendChild(s);"></script>
 <script>
+const getVditorCdn = () => window.__midVditorCdn || 'https://cdn.jsdelivr.net/npm/vditor@3.11.3';
+const TODO_COLORS = [
+  { name: 'Red', hex: '#f45d6d' },
+  { name: 'Amber', hex: '#f5a623' },
+  { name: 'Blue', hex: '#5e9cff' },
+  { name: 'Green', hex: '#34d399' },
+  { name: 'Purple', hex: '#a78bfa' },
+  { name: 'Pink', hex: '#f472b6' },
+  { name: 'Slate', hex: '#94a3b8' },
+];
+const PRESET_TAGS = [
+  { name: 'Emergency', color: '#f45d6d' },
+  { name: 'Important', color: '#f5a623' },
+  { name: 'Hard', color: '#a78bfa' },
+  { name: 'Easy', color: '#34d399' },
+];
+const TODO_SORTS = [
+  { id: 'start_asc', label: 'Start ↑ (Oldest)' },
+  { id: 'start_desc', label: 'Start ↓ (Newest)' },
+  { id: 'priority', label: 'Priority' },
+  { id: 'difficulty', label: 'Difficulty' },
+  { id: 'category', label: 'Category (A→Z)' },
+  { id: 'color', label: 'Color' },
+];
+
 const state = {
   sb: 'files',
-  mode: 'split',
+  mode: 'ir', // 'ir' | 'sv' | 'wysiwyg' | 'preview'
   files: [],
   tabs: [],
   tags: [],
-  todos: [],
   searchHits: [],
   activePath: null,
+  activeIsTodoRaw: false,
+  activeIsPlainText: false,
+  frontmatterRaw: null, // inner YAML without --- fences
+  propsCollapsed: false,
+  propsRawMode: false,
+  bodyContent: '',
   dirty: false,
   autoSaveTimer: null,
   authRequired: false,
+  usernameRequired: false,
+  // Vditor instance
+  vditor: null,
+  vditorMode: null,
+  vditorReady: false,
+  vditorIgnoreInput: false,
+  // Todo workspace state
+  inTodoView: false,
+  activeTodoFile: 'MiD.todo.md',
+  todoFiles: [],
+  todos: [],
+  todoLayout: 'split', // 'list' | 'split' | 'timeline'
+  todoZoom: 'week',    // 'day' | 'week' | 'month'
+  todoSortIdx: 0,
+  todoCatFilter: null,
+  todoTagFilter: null,
+  todoShowDone: true,
+  addColor: 'Blue',
+  addTags: new Set(['Important']),
+  editingTodoId: null,
+  editColor: 'Blue',
+  editTags: new Set(),
+  // AI sidebar
   aiOpen: false,
   aiSessionId: '',
   aiSessions: [],
@@ -368,6 +784,31 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+function isTodoPath(p) {
+  return !!p && p.toLowerCase().endsWith('.todo.md');
+}
+function isPlainTextPath(p) {
+  return !!p && p.toLowerCase().endsWith('.txt');
+}
+function isDarkTheme() {
+  const attr = document.documentElement.getAttribute('data-theme');
+  if (attr === 'dark') return true;
+  if (attr === 'light') return false;
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+function colorHex(name) {
+  const found = TODO_COLORS.find((c) => c.name.toLowerCase() === String(name || '').toLowerCase());
+  return found ? found.hex : '#5e9cff';
+}
+function tagColor(tag) {
+  const t = String(tag || '').toLowerCase();
+  if (t === 'emergency' || t === 'urgent') return '#f45d6d';
+  if (t === 'important') return '#f5a623';
+  if (t === 'hard') return '#a78bfa';
+  if (t === 'easy') return '#34d399';
+  return '#5e9cff';
+}
 
 function showToast(msg) {
   const el = $('toast');
@@ -417,10 +858,106 @@ function setDirty(flag) {
 }
 
 function escHtml(s) {
-  return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  return String(s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-function renderInline(s) {
+// ================= YAML FRONTMATTER SPLIT / RENDER =================
+function splitFrontmatter(doc) {
+  const norm = (doc || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  if (!norm.startsWith('---\n')) return { fm: null, body: norm };
+  const lines = norm.split('\n');
+  let endIdx = -1;
+  for (let i = 1; i < lines.length; i++) {
+    const tr = lines[i].trim();
+    if (tr === '---' || tr === '...') { endIdx = i; break; }
+  }
+  if (endIdx < 0) return { fm: null, body: norm };
+  const fm = lines.slice(1, endIdx).join('\n');
+  const body = lines.slice(endIdx + 1).join('\n').replace(/^\n+/, '');
+  return { fm, body };
+}
+
+function combineFrontmatter(fm, body) {
+  if (fm === null || fm.trim() === '') return body;
+  const cleanFm = fm.replace(/\r\n/g, '\n').trimEnd();
+  return `---\n${cleanFm}\n---\n\n${body}`;
+}
+
+function parseSimpleYamlFields(raw) {
+  const fields = [];
+  if (!raw) return fields;
+  const lines = raw.split('\n');
+  let cur = null;
+  for (const line of lines) {
+    if (/^\s*-\s+/.test(line) && cur) {
+      if (!Array.isArray(cur.val)) cur.val = cur.val ? [cur.val] : [];
+      cur.val.push(line.replace(/^\s*-\s+/, '').trim());
+      continue;
+    }
+    const m = line.match(/^([A-Za-z0-9_\-\u4e00-\u9fff]+)\s*:\s*(.*)$/);
+    if (m) {
+      let v = m[2].trim();
+      if (v.startsWith('[') && v.endsWith(']')) {
+        v = v.slice(1, -1).split(',').map((x) => x.trim()).filter(Boolean);
+      }
+      cur = { key: m[1], val: v };
+      fields.push(cur);
+    }
+  }
+  return fields;
+}
+
+function renderPropsCard() {
+  const card = $('props-card');
+  if (state.inTodoView || state.activeIsPlainText || state.frontmatterRaw === null) {
+    card.classList.add('hidden');
+    return;
+  }
+  card.classList.remove('hidden');
+  const fields = parseSimpleYamlFields(state.frontmatterRaw);
+  $('props-summary').textContent = `PROPERTIES (${fields.length})`;
+  $('props-chevron').textContent = state.propsCollapsed ? '▸' : '▾';
+  $('props-raw-btn').textContent = state.propsRawMode ? 'Formatted' : 'Raw YAML';
+
+  const grid = $('props-grid');
+  const ta = $('props-raw-ta');
+  if (state.propsCollapsed) {
+    grid.classList.add('hidden');
+    ta.classList.add('hidden');
+    return;
+  }
+  if (state.propsRawMode) {
+    grid.classList.add('hidden');
+    ta.classList.remove('hidden');
+    if (ta.value !== state.frontmatterRaw) ta.value = state.frontmatterRaw;
+  } else {
+    ta.classList.add('hidden');
+    grid.classList.remove('hidden');
+    grid.innerHTML = '';
+    for (const f of fields) {
+      const k = document.createElement('div');
+      k.className = 'props-key';
+      k.textContent = f.key + ':';
+      const v = document.createElement('div');
+      v.className = 'props-val';
+      if (Array.isArray(f.val)) {
+        for (const item of f.val) {
+          const sp = document.createElement('span');
+          sp.className = 'props-chip';
+          sp.textContent = item;
+          v.appendChild(sp);
+        }
+      } else {
+        v.textContent = f.val;
+      }
+      grid.appendChild(k);
+      grid.appendChild(v);
+    }
+  }
+}
+
+// ================= FALLBACK / AI MARKDOWN RENDERER (Offline-safe + Nested Fenced Tables!) =================
+function renderInlineFallback(s) {
   let out = escHtml(s);
   out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
   out = out.replace(/\$([^$\n]+)\$/g, '<span class="math-inline">$1</span>');
@@ -431,18 +968,12 @@ function renderInline(s) {
   return out;
 }
 
-function renderMarkdown(md) {
-  const lines = md.replace(/\r\n/g, '\n').split('\n');
+function renderMarkdownFallback(md) {
+  const lines = (md || '').replace(/\r\n/g, '\n').split('\n');
   let html = '';
-  let inCode = false, codeBuf = [];
+  let inCode = false, codeLang = '', codeBuf = [];
   let inMath = false, mathBuf = [];
   let i = 0;
-
-  // Strip YAML frontmatter
-  if (lines[0] && lines[0].trim() === '---') {
-    const end = lines.slice(1).findIndex((l) => l.trim() === '---' || l.trim() === '...');
-    if (end >= 0) i = end + 2;
-  }
 
   while (i < lines.length) {
     const line = lines[i];
@@ -450,11 +981,19 @@ function renderMarkdown(md) {
 
     if (!inMath && (trimmed.startsWith('```') || trimmed.startsWith('~~~'))) {
       if (inCode) {
-        html += `<pre><code>${escHtml(codeBuf.join('\n'))}</code></pre>`;
-        codeBuf = [];
-        inCode = false;
+        const joined = codeBuf.join('\n');
+        const lang = codeLang.trim().toLowerCase();
+        const maybeTable = (!lang || ['md', 'markdown', 'gfm', 'table', 'text', 'txt'].includes(lang))
+          && joined.includes('|') && /^\s*\|?\s*[-:]+\s*(\|\s*[-:]+\s*)+\|?/m.test(joined);
+        if (maybeTable) {
+          html += renderMarkdownFallback(joined);
+        } else {
+          html += `<pre><code>${escHtml(joined)}</code></pre>`;
+        }
+        codeBuf = []; codeLang = ''; inCode = false;
       } else {
         inCode = true;
+        codeLang = trimmed.replace(/^`+|^~+/, '');
       }
       i++; continue;
     }
@@ -463,8 +1002,7 @@ function renderMarkdown(md) {
     if (trimmed === '$$') {
       if (inMath) {
         html += `<div class="math-block">${escHtml(mathBuf.join('\n'))}</div>`;
-        mathBuf = [];
-        inMath = false;
+        mathBuf = []; inMath = false;
       } else {
         inMath = true;
       }
@@ -472,15 +1010,14 @@ function renderMarkdown(md) {
     }
     if (inMath) { mathBuf.push(line); i++; continue; }
 
-    // Table
     if (trimmed.includes('|') && i + 1 < lines.length && /^\|?\s*[-:]+\s*(\|\s*[-:]+\s*)+\|?$/.test(lines[i + 1].trim())) {
       const parseRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
       const headers = parseRow(line);
-      html += '<table><thead><tr>' + headers.map((h) => `<th>${renderInline(h)}</th>`).join('') + '</tr></thead><tbody>';
+      html += '<table><thead><tr>' + headers.map((h) => `<th>${renderInlineFallback(h)}</th>`).join('') + '</tr></thead><tbody>';
       i += 2;
       while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
         const cols = parseRow(lines[i]);
-        html += '<tr>' + cols.map((c) => `<td>${renderInline(c)}</td>`).join('') + '</tr>';
+        html += '<tr>' + cols.map((c) => `<td>${renderInlineFallback(c)}</td>`).join('') + '</tr>';
         i++;
       }
       html += '</tbody></table>';
@@ -490,64 +1027,251 @@ function renderMarkdown(md) {
     const hMatch = line.match(/^(#{1,6})\s+(.*)$/);
     if (hMatch) {
       const lvl = hMatch[1].length;
-      html += `<h${lvl}>${renderInline(hMatch[2])}</h${lvl}>`;
+      html += `<h${lvl}>${renderInlineFallback(hMatch[2])}</h${lvl}>`;
     } else if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
       html += '<hr />';
     } else if (trimmed.startsWith('>')) {
-      html += `<blockquote>${renderInline(trimmed.replace(/^>\s?/, ''))}</blockquote>`;
+      html += `<blockquote>${renderInlineFallback(trimmed.replace(/^>\s?/, ''))}</blockquote>`;
     } else if (/^-\s+\[( |x|X)\]\s+/.test(trimmed)) {
       const checked = /^-\s+\[(x|X)\]/.test(trimmed);
       const body = trimmed.replace(/^-\s+\[( |x|X)\]\s+/, '');
-      html += `<div style="display:flex;gap:8px;align-items:center;margin:3px 0;"><input type="checkbox" disabled ${checked ? 'checked' : ''} /><span style="${checked ? 'text-decoration:line-through;opacity:0.65;' : ''}">${renderInline(body)}</span></div>`;
+      html += `<div style="display:flex;gap:8px;align-items:center;margin:3px 0;"><input type="checkbox" disabled ${checked ? 'checked' : ''} /><span style="${checked ? 'text-decoration:line-through;opacity:0.65;' : ''}">${renderInlineFallback(body)}</span></div>`;
     } else if (/^[-*+]\s+/.test(trimmed)) {
-      html += `<div style="padding-left:14px;margin:2px 0;">• ${renderInline(trimmed.replace(/^[-*+]\s+/, ''))}</div>`;
+      html += `<div style="padding-left:14px;margin:2px 0;">• ${renderInlineFallback(trimmed.replace(/^[-*+]\s+/, ''))}</div>`;
     } else if (trimmed === '') {
-      html += '<div style="height:8px;"></div>';
+      html += '<div style="height:6px;"></div>';
     } else {
-      html += `<p style="margin:5px 0;">${renderInline(line)}</p>`;
+      html += `<p style="margin:4px 0;">${renderInlineFallback(line)}</p>`;
     }
     i++;
   }
   return html;
 }
 
-function updatePreview() {
-  $('preview').innerHTML = renderMarkdown($('editor').value);
+// ================= VDITOR RICH MARKDOWN EDITOR & PREVIEW =================
+function hasVditor() {
+  return typeof window.Vditor !== 'undefined';
+}
+
+function getCurrentFullDocument() {
+  let body = state.bodyContent;
+  if (state.activeIsPlainText) {
+    return $('editor').value;
+  }
+  if (hasVditor() && state.vditor && state.vditorReady && state.mode !== 'preview') {
+    body = state.vditor.getValue();
+  } else if (!hasVditor() && state.mode !== 'preview') {
+    body = $('editor').value;
+  }
+  return combineFrontmatter(state.frontmatterRaw, body);
+}
+
+function scheduleAutoSave() {
+  setDirty(true);
+  clearTimeout(state.autoSaveTimer);
+  state.autoSaveTimer = setTimeout(() => saveActiveNote(true), 900);
+}
+
+function destroyVditor() {
+  if (state.vditor) {
+    try { state.vditor.destroy(); } catch (_) {}
+    state.vditor = null;
+    state.vditorReady = false;
+    state.vditorMode = null;
+  }
+  $('vditor-mount').innerHTML = '';
+}
+
+function mountVditor(mode, content) {
+  if (!hasVditor()) return false;
+  const dark = isDarkTheme();
+  if (state.vditor && state.vditorReady && state.vditorMode === mode) {
+    state.vditorIgnoreInput = true;
+    state.vditor.setValue(content || '');
+    setTimeout(() => { state.vditorIgnoreInput = false; }, 60);
+    return true;
+  }
+  destroyVditor();
+  state.vditorMode = mode;
+  state.vditorReady = false;
+  state.vditor = new Vditor('vditor-mount', {
+    cdn: getVditorCdn(),
+    height: '100%',
+    width: '100%',
+    mode, // 'ir' | 'sv' | 'wysiwyg'
+    value: content || '',
+    theme: dark ? 'dark' : 'classic',
+    icon: 'ant',
+    cache: { enable: false },
+    outline: { enable: false },
+    counter: { enable: true, type: 'text' },
+    toolbarConfig: { pin: true },
+    toolbar: [
+      'headings', 'bold', 'italic', 'strike', '|',
+      'list', 'ordered-list', 'check', 'quote', '|',
+      'code', 'inline-code', 'table', 'link', 'line', '|',
+      'undo', 'redo', '|', 'outline', 'fullscreen',
+    ],
+    preview: {
+      theme: {
+        current: dark ? 'dark' : 'light',
+        path: `${getVditorCdn()}/dist/css/content-theme`,
+      },
+      hljs: {
+        enable: true,
+        lineNumber: true,
+        style: dark ? 'github-dark' : 'github',
+      },
+      math: {
+        engine: 'KaTeX',
+        inlineDigit: true,
+      },
+      markdown: {
+        toc: true,
+        mark: true,
+        footnotes: true,
+        autoSpace: false,
+      },
+    },
+    after: () => {
+      state.vditorReady = true;
+      state.vditorIgnoreInput = true;
+      state.vditor.setValue(state.bodyContent || '');
+      setTimeout(() => { state.vditorIgnoreInput = false; }, 60);
+    },
+    input: (val) => {
+      if (state.vditorIgnoreInput) return;
+      state.bodyContent = val;
+      scheduleAutoSave();
+    },
+  });
+  return true;
+}
+
+function renderVditorPreview(content) {
+  const el = $('vditor-preview-inner');
+  const dark = isDarkTheme();
+  if (hasVditor() && typeof Vditor.preview === 'function') {
+    Vditor.preview(el, content || '', {
+      cdn: getVditorCdn(),
+      mode: dark ? 'dark' : 'light',
+      theme: {
+        current: dark ? 'dark' : 'light',
+        path: `${getVditorCdn()}/dist/css/content-theme`,
+      },
+      hljs: {
+        enable: true,
+        lineNumber: true,
+        style: dark ? 'github-dark' : 'github',
+      },
+      math: { engine: 'KaTeX', inlineDigit: true },
+      markdown: { toc: true, mark: true, footnotes: true },
+    });
+  } else {
+    el.innerHTML = renderMarkdownFallback(content || '');
+  }
+}
+
+function syncVditorTheme() {
+  const dark = isDarkTheme();
+  if (hasVditor() && state.vditor && state.vditorReady) {
+    state.vditor.setTheme(
+      dark ? 'dark' : 'classic',
+      dark ? 'dark' : 'light',
+      dark ? 'github-dark' : 'github',
+    );
+  }
+  if (!state.inTodoView && !state.activeIsPlainText && state.mode === 'preview') {
+    renderVditorPreview(state.bodyContent);
+  }
 }
 
 function applyMode() {
-  const ed = $('editor'), pr = $('preview');
-  ed.classList.toggle('hidden', state.mode === 'preview');
-  pr.classList.toggle('hidden', state.mode === 'edit');
-  pr.classList.toggle('full', state.mode === 'preview');
   document.querySelectorAll('#mode-seg button').forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === state.mode);
   });
-  if (state.mode !== 'edit') updatePreview();
+  $('mode-seg').classList.toggle('hidden', state.inTodoView || state.activeIsPlainText);
+  if (state.inTodoView) return;
+
+  // Capture latest body from active editor before switching mode
+  if (!state.activeIsPlainText && hasVditor() && state.vditor && state.vditorReady) {
+    state.bodyContent = state.vditor.getValue();
+  }
+
+  renderPropsCard();
+
+  if (state.activeIsPlainText) {
+    $('vditor-host').classList.add('hidden');
+    $('vditor-preview-wrap').classList.add('hidden');
+    $('fallback-workspace').classList.remove('hidden');
+    $('editor').classList.remove('hidden');
+    $('preview').classList.add('hidden');
+    $('editor').value = state.bodyContent;
+    return;
+  }
+
+  if (hasVditor()) {
+    $('fallback-workspace').classList.add('hidden');
+    if (state.mode === 'preview') {
+      $('vditor-host').classList.add('hidden');
+      $('vditor-preview-wrap').classList.remove('hidden');
+      renderVditorPreview(state.bodyContent);
+    } else {
+      $('vditor-preview-wrap').classList.add('hidden');
+      $('vditor-host').classList.remove('hidden');
+      mountVditor(state.mode, state.bodyContent);
+    }
+  } else {
+    // Offline fallback
+    $('vditor-host').classList.add('hidden');
+    $('vditor-preview-wrap').classList.add('hidden');
+    $('fallback-workspace').classList.remove('hidden');
+    $('editor').value = state.bodyContent;
+    const isPrev = state.mode === 'preview';
+    $('editor').classList.toggle('hidden', isPrev);
+    $('preview').classList.toggle('hidden', false);
+    $('preview').classList.toggle('full', isPrev);
+    $('preview').innerHTML = renderMarkdownFallback(state.bodyContent);
+  }
 }
 
+// ================= SIDEBAR =================
 function renderSidebar() {
   const list = $('sb-list');
   list.innerHTML = '';
+  const q = $('search-input').value.trim();
 
-  if (state.searchHits.length > 0 && $('search-input').value.trim()) {
+  if (state.searchHits.length > 0 && q) {
     for (const h of state.searchHits) {
       const div = document.createElement('div');
       div.className = 'sb-item' + (h.rel_path === state.activePath ? ' active' : '');
       const snippet = (h.matches && h.matches[0]) ? `L${h.matches[0].line}: ${h.matches[0].text}` : '';
       div.innerHTML = `<div style="min-width:0;flex:1;"><div>${escHtml(h.rel_path)}</div><div class="sb-sub">${escHtml(snippet)}</div></div>`;
-      div.onclick = () => openNote(h.rel_path);
+      div.onclick = () => openPathSmart(h.rel_path);
       list.appendChild(div);
     }
     return;
   }
 
   if (state.sb === 'files') {
-    for (const rel of state.files) {
+    const qLower = q.toLowerCase();
+    const filtered = qLower
+      ? state.files.filter((f) => f.toLowerCase().includes(qLower))
+      : state.files;
+    for (const rel of filtered.slice(0, 500)) {
       const div = document.createElement('div');
-      div.className = 'sb-item' + (rel === state.activePath ? ' active' : '');
-      div.textContent = rel;
-      div.onclick = () => openNote(rel);
+      const isActive = state.inTodoView ? (rel === state.activeTodoFile) : (rel === state.activePath);
+      div.className = 'sb-item' + (isActive ? ' active' : '');
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = rel;
+      div.appendChild(nameSpan);
+      if (isTodoPath(rel)) {
+        const badge = document.createElement('span');
+        badge.className = 'sb-todo-badge';
+        badge.textContent = '☑';
+        div.appendChild(badge);
+      }
+      div.onclick = () => openPathSmart(rel);
       list.appendChild(div);
     }
   } else if (state.sb === 'tabs') {
@@ -558,7 +1282,7 @@ function renderSidebar() {
       const div = document.createElement('div');
       div.className = 'sb-item' + (t.rel_path === state.activePath ? ' active' : '');
       div.innerHTML = `<span>${escHtml(t.rel_path)}</span><span class="sb-sub">${t.is_active ? '●' : ''}</span>`;
-      div.onclick = () => openNote(t.rel_path);
+      div.onclick = () => openPathSmart(t.rel_path);
       list.appendChild(div);
     }
   } else if (state.sb === 'tags') {
@@ -573,51 +1297,61 @@ function renderSidebar() {
       list.appendChild(div);
     }
   } else if (state.sb === 'todos') {
-    renderTodosPane();
+    const files = state.todoFiles.length ? state.todoFiles : [state.activeTodoFile];
+    for (const rel of files) {
+      const div = document.createElement('div');
+      div.className = 'sb-item' + (rel === state.activeTodoFile && state.inTodoView ? ' active' : '');
+      div.innerHTML = `<span>☑ ${escHtml(rel)}</span>`;
+      div.onclick = () => openTodoFile(rel);
+      list.appendChild(div);
+    }
   }
 }
 
-function renderTodosPane() {
-  const list = $('todos-list');
-  list.innerHTML = '';
-  for (const item of state.todos) {
-    const row = document.createElement('div');
-    row.className = 'todo-row' + (item.done ? ' done' : '');
-    row.innerHTML = `<input type="checkbox" ${item.done ? 'checked' : ''} style="pointer-events:none;" /><span>${escHtml(item.title)}</span>`;
-    row.onclick = async () => {
-      try {
-        await api('/api/todos', { method: 'POST', body: JSON.stringify({ action: 'toggle', id: item.id }) });
-        await loadTodos();
-        showToast('Updated todo');
-      } catch (e) { showToast(e.message); }
-    };
-    list.appendChild(row);
-  }
-}
-
-function showNotesView(isTodo) {
+function setWorkspaceMode(isTodo) {
+  state.inTodoView = isTodo;
+  $('note-bar').classList.toggle('hidden', isTodo);
   $('note-workspace').classList.toggle('hidden', isTodo);
   $('todos-pane').classList.toggle('hidden', !isTodo);
-  $('btn-save').classList.toggle('hidden', isTodo);
-  $('btn-delete').classList.toggle('hidden', isTodo);
   if (isTodo) {
-    $('note-path').textContent = 'Todos';
-    $('save-text').textContent = `${state.todos.filter(t => !t.done).length} active`;
+    $('props-card').classList.add('hidden');
+    $('mode-seg').classList.add('hidden');
+  } else {
+    applyMode();
   }
 }
 
-async function openNote(rel) {
-  if (state.dirty && state.activePath) {
+async function openPathSmart(rel) {
+  if (isTodoPath(rel)) {
+    await openTodoFile(rel);
+  } else {
+    await openNote(rel, false);
+  }
+}
+
+async function openNote(rel, fromTodoRaw = false) {
+  if (state.dirty && state.activePath && !state.inTodoView) {
     await saveActiveNote(true);
   }
   try {
     const data = await api('/api/note?path=' + encodeURIComponent(rel));
     state.activePath = rel;
-    $('editor').value = data.content || '';
+    state.activeIsTodoRaw = fromTodoRaw || isTodoPath(rel);
+    state.activeIsPlainText = isPlainTextPath(rel);
+    const raw = data.content || '';
+    if (state.activeIsPlainText) {
+      state.frontmatterRaw = null;
+      state.bodyContent = raw;
+    } else {
+      const { fm, body } = splitFrontmatter(raw);
+      state.frontmatterRaw = fm;
+      state.bodyContent = body;
+    }
+    state.propsRawMode = false;
     $('note-path').textContent = rel;
+    $('btn-back-todo').classList.toggle('hidden', !isTodoPath(rel));
     setDirty(false);
-    showNotesView(false);
-    updatePreview();
+    setWorkspaceMode(false);
     renderSidebar();
   } catch (e) {
     showToast('Open failed: ' + e.message);
@@ -625,11 +1359,12 @@ async function openNote(rel) {
 }
 
 async function saveActiveNote(silent = false) {
-  if (!state.activePath) return;
+  if (!state.activePath || state.inTodoView) return;
   try {
+    const content = getCurrentFullDocument();
     await api('/api/note', {
       method: 'PUT',
-      body: JSON.stringify({ rel_path: state.activePath, content: $('editor').value }),
+      body: JSON.stringify({ rel_path: state.activePath, content }),
     });
     setDirty(false);
     if (!silent) showToast('Saved ' + state.activePath);
@@ -638,29 +1373,490 @@ async function saveActiveNote(silent = false) {
   }
 }
 
+// ================= DESKTOP-PARITY .todo.md WORKSPACE =================
+function formatRelativeSpan(startMs, nowMs) {
+  const mins = Math.floor((nowMs - startMs) / 60000);
+  if (mins >= 0) {
+    const d = Math.floor(mins / 1440);
+    const h = Math.floor((mins % 1440) / 60);
+    if (d > 0) return h > 0 ? `+${d}d ${h}h` : `+${d}d`;
+    if (h > 0) return `+${h}h`;
+    return `+${Math.max(0, mins)}m`;
+  }
+  const ahead = -mins;
+  const d = Math.floor(ahead / 1440);
+  const h = Math.floor((ahead % 1440) / 60);
+  if (d > 0) return `in ${d}d`;
+  if (h > 0) return `in ${h}h`;
+  return `in ${ahead}m`;
+}
+
+function formatShortDate(ms) {
+  const d = new Date(ms);
+  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${months[d.getMonth()]} ${String(d.getDate()).padStart(2, '0')} ${hh}:${mm}`;
+}
+
+function urgencyRank(item) {
+  let r = 0;
+  for (const t of (item.tags || [])) {
+    const l = t.toLowerCase();
+    if (l === 'emergency' || l === 'urgent') r = Math.max(r, 4);
+    else if (l === 'important') r = Math.max(r, 3);
+    else if (l === 'hard') r = Math.max(r, 2);
+    else if (l === 'easy') r = Math.max(r, 1);
+  }
+  return r;
+}
+function difficultyRank(item) {
+  let r = 1;
+  for (const t of (item.tags || [])) {
+    const l = t.toLowerCase();
+    if (l === 'hard') r = 3;
+    else if (l === 'easy') r = 0;
+  }
+  return r;
+}
+
+function getFilteredSortedTodos() {
+  const sortId = TODO_SORTS[state.todoSortIdx].id;
+  return state.todos
+    .filter((it) => state.todoShowDone || !it.done)
+    .filter((it) => !state.todoCatFilter || (it.category || '').toLowerCase() === state.todoCatFilter.toLowerCase())
+    .filter((it) => !state.todoTagFilter || (it.tags || []).some((t) => t.toLowerCase() === state.todoTagFilter.toLowerCase()))
+    .slice()
+    .sort((a, b) => {
+      if (a.done !== b.done) return a.done ? 1 : -1;
+      const am = a.start_ms || Date.now();
+      const bm = b.start_ms || Date.now();
+      if (sortId === 'start_asc') return am - bm;
+      if (sortId === 'start_desc') return bm - am;
+      if (sortId === 'priority') return (urgencyRank(b) - urgencyRank(a)) || (am - bm);
+      if (sortId === 'difficulty') return (difficultyRank(b) - difficultyRank(a)) || (urgencyRank(b) - urgencyRank(a));
+      if (sortId === 'category') return (a.category || '').localeCompare(b.category || '') || (am - bm);
+      if (sortId === 'color') return (a.color || '').localeCompare(b.color || '') || (am - bm);
+      return am - bm;
+    });
+}
+
+async function todoAction(payload) {
+  await api('/api/todos', {
+    method: 'POST',
+    body: JSON.stringify({ path: state.activeTodoFile, ...payload }),
+  });
+  await loadTodos(state.activeTodoFile);
+}
+
+async function openTodoFile(rel) {
+  if (state.dirty && state.activePath && !state.inTodoView) {
+    await saveActiveNote(true);
+  }
+  state.activeTodoFile = rel || state.activeTodoFile || 'MiD.todo.md';
+  setWorkspaceMode(true);
+  await loadTodos(state.activeTodoFile);
+  renderSidebar();
+}
+
+async function loadTodos(pathOverride) {
+  const target = pathOverride || state.activeTodoFile || 'MiD.todo.md';
+  const res = await api('/api/todos?path=' + encodeURIComponent(target));
+  state.activeTodoFile = res.file || target;
+  state.todoFiles = res.todo_files || [];
+  state.todos = res.items || [];
+  if (state.inTodoView) renderTodoWorkspace();
+}
+
+function renderAddBarControls() {
+  const sw = $('td-add-swatches');
+  sw.innerHTML = '';
+  for (const c of TODO_COLORS) {
+    const dot = document.createElement('span');
+    dot.className = 'td-swatch' + (state.addColor === c.name ? ' active' : '');
+    dot.style.background = c.hex;
+    dot.title = c.name;
+    dot.onclick = () => { state.addColor = c.name; renderAddBarControls(); };
+    sw.appendChild(dot);
+  }
+  const tg = $('td-add-tags');
+  tg.innerHTML = '';
+  for (const pt of PRESET_TAGS) {
+    const on = state.addTags.has(pt.name);
+    const chip = document.createElement('span');
+    chip.className = 'td-tag-chip';
+    if (on) {
+      chip.style.background = pt.color + '24';
+      chip.style.color = pt.color;
+      chip.style.borderColor = pt.color;
+      chip.style.fontWeight = '600';
+    }
+    chip.textContent = pt.name;
+    chip.onclick = () => {
+      if (state.addTags.has(pt.name)) state.addTags.delete(pt.name);
+      else state.addTags.add(pt.name);
+      renderAddBarControls();
+    };
+    tg.appendChild(chip);
+  }
+}
+
+function renderTodoWorkspace() {
+  const now = Date.now();
+  const activeCount = state.todos.filter((t) => !t.done).length;
+  const doneCount = state.todos.filter((t) => t.done).length;
+  const total = activeCount + doneCount;
+  const pct = total ? Math.round((doneCount / total) * 100) : 0;
+
+  $('td-file-title').textContent = state.activeTodoFile.split('/').pop();
+  $('td-stat-pill').textContent = `${activeCount} active · ${doneCount} done`;
+  $('td-prog-wrap').classList.toggle('hidden', total === 0);
+  $('td-prog-fill').style.width = `${pct}%`;
+  $('td-prog-pct').textContent = `${pct}%`;
+  $('btn-td-sort').textContent = `Sort: ${TODO_SORTS[state.todoSortIdx].label}`;
+
+  // File switcher pills
+  const pills = $('td-file-pills');
+  pills.innerHTML = '';
+  if (state.todoFiles.length > 1) {
+    for (const rel of state.todoFiles.slice(0, 6)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'td-file-pill' + (rel === state.activeTodoFile ? ' active' : '');
+      btn.textContent = rel.split('/').pop().replace(/\.todo\.md$/i, '');
+      btn.title = rel;
+      btn.onclick = () => openTodoFile(rel);
+      pills.appendChild(btn);
+    }
+  }
+
+  // Layout visibility
+  document.querySelectorAll('#td-layout-seg button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tdlayout === state.todoLayout);
+  });
+  $('td-list-section').classList.toggle('hidden', state.todoLayout === 'timeline');
+  $('td-timeline-section').classList.toggle('hidden', state.todoLayout === 'list');
+
+  // Category & Tag filters
+  const cats = Array.from(new Set(state.todos.map((t) => t.category).filter(Boolean))).sort();
+  const catWrap = $('td-cat-filters');
+  catWrap.innerHTML = '';
+  const mkCat = (lbl, val) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'td-cat-chip' + (state.todoCatFilter === val ? ' active' : '');
+    b.textContent = lbl;
+    b.onclick = () => { state.todoCatFilter = val; renderTodoWorkspace(); };
+    catWrap.appendChild(b);
+  };
+  mkCat('All', null);
+  for (const c of cats) mkCat(c, c);
+
+  const tagWrap = $('td-tag-filters');
+  tagWrap.innerHTML = '';
+  for (const pt of PRESET_TAGS) {
+    const active = state.todoTagFilter && state.todoTagFilter.toLowerCase() === pt.name.toLowerCase();
+    const b = document.createElement('span');
+    b.className = 'td-tag-chip';
+    if (active) {
+      b.style.background = pt.color + '24';
+      b.style.color = pt.color;
+      b.style.borderColor = pt.color;
+      b.style.fontWeight = '600';
+    }
+    b.textContent = `● ${pt.name}`;
+    b.onclick = () => {
+      state.todoTagFilter = active ? null : pt.name;
+      renderTodoWorkspace();
+    };
+    tagWrap.appendChild(b);
+  }
+  $('btn-td-clear-flt').classList.toggle('hidden', !state.todoCatFilter && !state.todoTagFilter);
+  $('btn-td-show-done').textContent = state.todoShowDone ? 'Hide Done' : 'Show Done';
+
+  renderAddBarControls();
+
+  const items = getFilteredSortedTodos();
+
+  // 1. Compact List Section
+  $('td-list-hdr').textContent = `TASKS (${items.length})`;
+  const list = $('todos-list');
+  list.innerHTML = '';
+  if (!items.length) {
+    list.innerHTML = '<div style="padding:14px;border-radius:8px;background:var(--elev);border:1px solid var(--border);font-size:12.5px;color:var(--muted);">No matching todos in this file.</div>';
+  }
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = 'td-row';
+    const startMs = item.start_ms || now;
+    const hex = colorHex(item.color);
+
+    const left = document.createElement('div');
+    left.className = 'td-row-left';
+
+    const chk = document.createElement('span');
+    chk.className = 'td-chk' + (item.done ? ' done' : '');
+    chk.textContent = item.done ? '✓' : '';
+    chk.onclick = (e) => { e.stopPropagation(); todoAction({ action: 'toggle', id: item.id }); };
+
+    const bar = document.createElement('span');
+    bar.className = 'td-cbar';
+    bar.style.background = hex;
+    bar.title = 'Click to cycle color';
+    bar.onclick = (e) => { e.stopPropagation(); todoAction({ action: 'cycle_color', id: item.id }); };
+
+    const title = document.createElement('span');
+    title.className = 'td-item-title' + (item.done ? ' done' : '');
+    title.textContent = item.title;
+    title.title = item.title + ' (double-click or right-click to edit)';
+
+    left.appendChild(chk);
+    left.appendChild(bar);
+    left.appendChild(title);
+
+    if (item.category) {
+      const cat = document.createElement('span');
+      cat.className = 'td-cat-badge';
+      cat.textContent = item.category;
+      left.appendChild(cat);
+    }
+    for (const tg of (item.tags || [])) {
+      const tc = tagColor(tg);
+      const pill = document.createElement('span');
+      pill.className = 'td-tag-pill';
+      pill.style.background = tc + '22';
+      pill.style.color = tc;
+      pill.textContent = tg;
+      left.appendChild(pill);
+    }
+
+    const right = document.createElement('div');
+    right.className = 'td-row-right';
+    const dt = document.createElement('span');
+    dt.className = 'td-date';
+    dt.textContent = formatShortDate(startMs);
+    const sp = document.createElement('span');
+    sp.className = 'td-span-badge';
+    sp.textContent = formatRelativeSpan(startMs, now);
+    const bMinus = document.createElement('button');
+    bMinus.type = 'button'; bMinus.className = 'td-mini-btn'; bMinus.textContent = '-1d';
+    bMinus.onclick = (e) => { e.stopPropagation(); todoAction({ action: 'shift_days', id: item.id, delta: -1 }); };
+    const bPlus = document.createElement('button');
+    bPlus.type = 'button'; bPlus.className = 'td-mini-btn'; bPlus.textContent = '+1d';
+    bPlus.onclick = (e) => { e.stopPropagation(); todoAction({ action: 'shift_days', id: item.id, delta: 1 }); };
+    const bEdit = document.createElement('button');
+    bEdit.type = 'button'; bEdit.className = 'td-mini-btn'; bEdit.textContent = '✎'; bEdit.title = 'Edit';
+    bEdit.onclick = (e) => { e.stopPropagation(); openEditTodoModal(item); };
+    const bDel = document.createElement('button');
+    bDel.type = 'button'; bDel.className = 'td-mini-btn'; bDel.textContent = '×'; bDel.title = 'Delete';
+    bDel.onclick = (e) => { e.stopPropagation(); todoAction({ action: 'delete', id: item.id }); };
+
+    right.appendChild(dt);
+    right.appendChild(sp);
+    right.appendChild(bMinus);
+    right.appendChild(bPlus);
+    right.appendChild(bEdit);
+    right.appendChild(bDel);
+
+    row.appendChild(left);
+    row.appendChild(right);
+    row.ondblclick = () => openEditTodoModal(item);
+    row.oncontextmenu = (e) => { e.preventDefault(); showTodoContextMenu(item, e.clientX, e.clientY); };
+    list.appendChild(row);
+  }
+
+  // 2. Interactive Timeline Section (matches Desktop 3-Day / Week / 3-Week zoom!)
+  renderTodoTimeline(items, now);
+}
+
+function renderTodoTimeline(items, now) {
+  const [pastDays, futureDays] = state.todoZoom === 'day' ? [2, 1] : state.todoZoom === 'month' ? [15, 6] : [5, 2];
+  const totalDays = pastDays + futureDays;
+  const startMs = now - pastDays * 86400000;
+  const endMs = now + futureDays * 86400000;
+  const spanMs = endMs - startMs;
+  const nowFrac = (pastDays / totalDays) * 100;
+
+  $('tl-now-pill').textContent = `▼ NOW (${formatShortDate(now)})`;
+  document.querySelectorAll('#tl-zoom-seg button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.zoom === state.todoZoom);
+  });
+
+  const tickCount = Math.min(7, Math.max(3, totalDays));
+  const ticksEl = $('tl-ticks');
+  ticksEl.innerHTML = '';
+  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  for (let i = 0; i <= tickCount; i++) {
+    const t = new Date(startMs + (spanMs * i) / tickCount);
+    const sp = document.createElement('span');
+    sp.textContent = `${months[t.getMonth()]} ${String(t.getDate()).padStart(2, '0')}`;
+    ticksEl.appendChild(sp);
+  }
+
+  const rowsEl = $('tl-rows');
+  rowsEl.innerHTML = '';
+  for (const item of items) {
+    const itemMs = item.start_ms || now;
+    const isFuture = itemMs > now;
+    const clamp01 = (x) => Math.max(0, Math.min(1, x));
+    const itemFrac = clamp01((itemMs - startMs) / spanMs);
+    const nowF = pastDays / totalDays;
+    const leftF = isFuture ? nowF : itemFrac;
+    const rightF = isFuture ? itemFrac : nowF;
+    const widthPct = Math.max(2.2, (rightF - leftF) * 100);
+    const hex = colorHex(item.color);
+
+    const row = document.createElement('div');
+    row.className = 'tl-row';
+    row.onclick = () => todoAction({ action: 'toggle', id: item.id });
+    row.oncontextmenu = (e) => { e.preventDefault(); showTodoContextMenu(item, e.clientX, e.clientY); };
+
+    const tCol = document.createElement('div');
+    tCol.className = 'tl-col-title';
+    tCol.style.display = 'flex';
+    tCol.style.alignItems = 'center';
+    tCol.style.gap = '6px';
+    tCol.innerHTML = `<span style="width:7px;height:7px;border-radius:50%;background:${hex};flex-shrink:0;"></span><span style="${item.done ? 'text-decoration:line-through;color:var(--muted);' : ''}">${escHtml(item.title)}</span>`;
+
+    const trCol = document.createElement('div');
+    trCol.className = 'tl-col-track tl-track-bg';
+    const nowLine = document.createElement('div');
+    nowLine.className = 'tl-now-line';
+    nowLine.style.left = `${nowFrac}%`;
+    const bar = document.createElement('div');
+    bar.className = 'tl-bar' + (isFuture ? ' future' : '') + (item.done ? ' done' : '');
+    bar.style.left = `${leftF * 100}%`;
+    bar.style.width = `${Math.min(widthPct, 100 - leftF * 100)}%`;
+    bar.style.background = hex;
+    bar.style.color = hex;
+    trCol.appendChild(nowLine);
+    trCol.appendChild(bar);
+
+    const sCol = document.createElement('div');
+    sCol.className = 'tl-col-span';
+    sCol.style.color = isFuture ? 'var(--accent)' : 'var(--muted)';
+    sCol.textContent = formatRelativeSpan(itemMs, now);
+
+    row.appendChild(tCol);
+    row.appendChild(trCol);
+    row.appendChild(sCol);
+    rowsEl.appendChild(row);
+  }
+}
+
+// Right-Click Todo Context Menu & Edit Modal
+function closeCtxMenu() {
+  $('ctx-menu').classList.add('hidden');
+}
+
+function showTodoContextMenu(item, x, y) {
+  const menu = $('ctx-menu');
+  menu.innerHTML = '';
+  const addItem = (label, fn, extraClass = '', rightTxt = '') => {
+    const d = document.createElement('div');
+    d.className = 'ctx-item ' + extraClass;
+    d.innerHTML = `<span>${escHtml(label)}</span>${rightTxt ? `<span style="color:var(--muted);font-size:11px;">${escHtml(rightTxt)}</span>` : ''}`;
+    d.onclick = () => { closeCtxMenu(); fn(); };
+    menu.appendChild(d);
+  };
+  const addSep = () => { const s = document.createElement('div'); s.className = 'ctx-sep'; menu.appendChild(s); };
+  const addLbl = (txt) => { const s = document.createElement('div'); s.className = 'ctx-lbl'; s.textContent = txt; menu.appendChild(s); };
+
+  addItem('✎ Edit Todo…', () => openEditTodoModal(item));
+  addItem(item.done ? '☐ Mark Active' : '☑ Mark Done', () => todoAction({ action: 'toggle', id: item.id }));
+  addItem('🎨 Cycle Color', () => todoAction({ action: 'cycle_color', id: item.id }), '', item.color);
+  addSep();
+  addLbl('Toggle Tags');
+  for (const pt of PRESET_TAGS) {
+    const has = (item.tags || []).some((t) => t.toLowerCase() === pt.name.toLowerCase());
+    addItem(`${has ? '✓' : '  '} ${pt.name}`, () => todoAction({ action: 'toggle_tag', id: item.id, tag: pt.name }));
+  }
+  const cats = Array.from(new Set(['Work', 'Engineering', 'Personal', ...state.todos.map((t) => t.category).filter(Boolean)]));
+  addSep();
+  addLbl('Category');
+  for (const c of cats.slice(0, 6)) {
+    const cur = (item.category || '').toLowerCase() === c.toLowerCase();
+    addItem(`${cur ? '●' : '  '} ${c}`, () => todoAction({ action: 'set_category', id: item.id, category: c }));
+  }
+  addSep();
+  addItem('🗑 Delete Todo', () => todoAction({ action: 'delete', id: item.id }), 'danger');
+
+  menu.classList.remove('hidden');
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = Math.min(x, window.innerWidth - rect.width - 8) + 'px';
+  menu.style.top = Math.min(y, window.innerHeight - rect.height - 8) + 'px';
+}
+
+function renderEditModalControls() {
+  const sw = $('edit-td-swatches');
+  sw.innerHTML = '';
+  for (const c of TODO_COLORS) {
+    const dot = document.createElement('span');
+    dot.className = 'td-swatch' + (state.editColor === c.name ? ' active' : '');
+    dot.style.background = c.hex;
+    dot.title = c.name;
+    dot.onclick = () => { state.editColor = c.name; renderEditModalControls(); };
+    sw.appendChild(dot);
+  }
+  const tg = $('edit-td-preset-tags');
+  tg.innerHTML = '';
+  for (const pt of PRESET_TAGS) {
+    const on = state.editTags.has(pt.name);
+    const chip = document.createElement('span');
+    chip.className = 'td-tag-chip';
+    if (on) {
+      chip.style.background = pt.color + '24';
+      chip.style.color = pt.color;
+      chip.style.borderColor = pt.color;
+      chip.style.fontWeight = '600';
+    }
+    chip.textContent = pt.name;
+    chip.onclick = () => {
+      if (state.editTags.has(pt.name)) state.editTags.delete(pt.name);
+      else state.editTags.add(pt.name);
+      renderEditModalControls();
+    };
+    tg.appendChild(chip);
+  }
+}
+
+function openEditTodoModal(item) {
+  state.editingTodoId = item.id;
+  state.editColor = item.color || 'Blue';
+  const presetNames = new Set(PRESET_TAGS.map((p) => p.name.toLowerCase()));
+  state.editTags = new Set();
+  const extras = [];
+  for (const t of (item.tags || [])) {
+    const match = PRESET_TAGS.find((p) => p.name.toLowerCase() === t.toLowerCase());
+    if (match) state.editTags.add(match.name);
+    else if (t.trim()) extras.push(t.trim());
+  }
+  $('edit-td-title').value = item.title || '';
+  $('edit-td-cat').value = item.category || '';
+  $('edit-td-extra-tags').value = extras.join(', ');
+  renderEditModalControls();
+  $('modal-backdrop').classList.remove('hidden');
+  setTimeout(() => $('edit-td-title').focus(), 30);
+}
+
+// ================= DATA LOADING =================
 async function loadAll() {
   const [filesRes, tabsRes, tagsRes] = await Promise.all([
-    api('/api/files?limit=300'),
+    api('/api/files?limit=20000'),
     api('/api/tabs'),
     api('/api/tags'),
   ]);
   state.files = filesRes.files || [];
   state.tabs = tabsRes.tabs || [];
   state.tags = tagsRes.tags || [];
-  await loadTodos();
-  renderSidebar();
-  if (!state.activePath && state.files.length > 0) {
-    const preferred = tabsRes.active_tab || state.files[0];
-    await openNote(preferred);
+  state.todoFiles = state.files.filter(isTodoPath);
+  if (state.inTodoView) {
+    await loadTodos(state.activeTodoFile);
   }
-}
-
-async function loadTodos() {
-  const res = await api('/api/todos');
-  state.todos = res.items || [];
-  if (state.sb === 'todos') {
-    showNotesView(true);
-    renderTodosPane();
+  renderSidebar();
+  if (!state.activePath && !state.inTodoView && state.files.length > 0) {
+    const preferred = tabsRes.active_tab || state.files[0];
+    await openPathSmart(preferred);
   }
 }
 
@@ -681,7 +1877,21 @@ async function runSearch() {
   }
 }
 
-// Event bindings
+// ================= EVENT BINDINGS =================
+document.addEventListener('click', (e) => {
+  if (!$('ctx-menu').contains(e.target)) closeCtxMenu();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeCtxMenu();
+    $('modal-backdrop').classList.add('hidden');
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    saveActiveNote(false);
+  }
+});
+
 $('login-form').onsubmit = async (e) => {
   e.preventDefault();
   $('login-err').textContent = '';
@@ -710,14 +1920,15 @@ $('btn-logout').onclick = async () => {
 
 $('btn-refresh').onclick = async () => {
   await loadAll();
-  if (state.activePath && !state.dirty) await openNote(state.activePath);
+  if (state.inTodoView) await loadTodos(state.activeTodoFile);
+  else if (state.activePath && !state.dirty) await openNote(state.activePath, state.activeIsTodoRaw);
   showToast('Refreshed');
 };
 
 $('btn-theme').onclick = () => {
-  const cur = document.documentElement.getAttribute('data-theme');
-  const next = cur === 'dark' ? 'light' : 'dark';
+  const next = isDarkTheme() ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', next);
+  syncVditorTheme();
 };
 
 document.querySelectorAll('#mode-seg button').forEach((btn) => {
@@ -729,34 +1940,45 @@ document.querySelectorAll('.sb-tabs button').forEach((btn) => {
     state.sb = btn.dataset.sb;
     document.querySelectorAll('.sb-tabs button').forEach((b) => b.classList.toggle('active', b === btn));
     if (state.sb === 'todos') {
-      loadTodos();
-      showNotesView(true);
+      openTodoFile(state.activeTodoFile || state.todoFiles[0] || 'MiD.todo.md');
     } else {
-      showNotesView(false);
       renderSidebar();
     }
   };
 });
 
+$('search-input').addEventListener('input', () => {
+  if (!$('search-input').value.trim()) state.searchHits = [];
+  renderSidebar();
+});
 $('search-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') runSearch();
   if (e.key === 'Escape') { $('search-input').value = ''; state.searchHits = []; renderSidebar(); }
 });
 
 $('btn-new-note').onclick = async () => {
-  const name = prompt('New note path (e.g. Notes/idea.md or scratch.txt):', 'Untitled.md');
+  const def = state.sb === 'todos' ? 'Tasks.todo.md' : 'Untitled.md';
+  const name = prompt('New note path (e.g. Notes/idea.md, Work.todo.md, scratch.txt):', def);
   if (!name || !name.trim()) return;
   const rel = name.trim();
-  const init = rel.endsWith('.md') ? `# ${rel.split('/').pop().replace(/\.md$/i, '')}\n\n` : '';
+  const stem = rel.split('/').pop().replace(/(\.todo)?\.md$/i, '');
+  const init = isTodoPath(rel)
+    ? `---\ntitle: ${stem}\ntags:\n  - todo\n---\n\n# ${stem}\n\n`
+    : rel.endsWith('.md') ? `# ${stem}\n\n` : '';
   try {
     await api('/api/note', { method: 'PUT', body: JSON.stringify({ rel_path: rel, content: init }) });
     await loadAll();
-    await openNote(rel);
+    await openPathSmart(rel);
     showToast('Created ' + rel);
   } catch (e) { showToast(e.message); }
 };
 
 $('btn-save').onclick = () => saveActiveNote(false);
+$('btn-back-todo').onclick = () => {
+  if (state.activePath && isTodoPath(state.activePath)) {
+    openTodoFile(state.activePath);
+  }
+};
 
 $('btn-delete').onclick = async () => {
   if (!state.activePath) return;
@@ -765,40 +1987,110 @@ $('btn-delete').onclick = async () => {
     await api('/api/note?path=' + encodeURIComponent(state.activePath), { method: 'DELETE' });
     showToast('Deleted ' + state.activePath);
     state.activePath = null;
-    $('editor').value = '';
-    $('preview').innerHTML = '';
+    state.bodyContent = '';
+    state.frontmatterRaw = null;
     setDirty(false);
     await loadAll();
   } catch (e) { showToast(e.message); }
 };
 
-$('editor').addEventListener('input', () => {
-  setDirty(true);
-  if (state.mode !== 'edit') updatePreview();
-  clearTimeout(state.autoSaveTimer);
-  state.autoSaveTimer = setTimeout(() => saveActiveNote(true), 800);
+$('props-toggle').onclick = (e) => {
+  if (e.target === $('props-raw-btn')) {
+    e.stopPropagation();
+    state.propsCollapsed = false;
+    state.propsRawMode = !state.propsRawMode;
+    renderPropsCard();
+    return;
+  }
+  state.propsCollapsed = !state.propsCollapsed;
+  renderPropsCard();
+};
+$('props-raw-ta').addEventListener('input', () => {
+  state.frontmatterRaw = $('props-raw-ta').value;
+  scheduleAutoSave();
 });
 
-window.addEventListener('keydown', (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-    e.preventDefault();
-    saveActiveNote(false);
+$('editor').addEventListener('input', () => {
+  state.bodyContent = $('editor').value;
+  if (!state.activeIsPlainText && !hasVditor()) {
+    $('preview').innerHTML = renderMarkdownFallback(state.bodyContent);
   }
+  scheduleAutoSave();
 });
+
+// Todo Workspace Events
+$('btn-td-new-file').onclick = async () => {
+  const name = prompt('New .todo.md filename:', 'Tasks.todo.md');
+  if (!name || !name.trim()) return;
+  let rel = name.trim();
+  if (!isTodoPath(rel)) rel = rel.replace(/\.md$/i, '') + '.todo.md';
+  const stem = rel.split('/').pop().replace(/\.todo\.md$/i, '');
+  try {
+    await api('/api/note', {
+      method: 'PUT',
+      body: JSON.stringify({ rel_path: rel, content: `---\ntitle: ${stem}\ntags:\n  - todo\n---\n\n# ${stem}\n\n` }),
+    });
+    await loadAll();
+    await openTodoFile(rel);
+    showToast('Created ' + rel);
+  } catch (e) { showToast(e.message); }
+};
+$('btn-td-sort').onclick = () => {
+  state.todoSortIdx = (state.todoSortIdx + 1) % TODO_SORTS.length;
+  renderTodoWorkspace();
+};
+document.querySelectorAll('#td-layout-seg button').forEach((b) => {
+  b.onclick = () => { state.todoLayout = b.dataset.tdlayout; renderTodoWorkspace(); };
+});
+document.querySelectorAll('#tl-zoom-seg button').forEach((b) => {
+  b.onclick = () => { state.todoZoom = b.dataset.zoom; renderTodoWorkspace(); };
+});
+$('btn-td-raw').onclick = () => openNote(state.activeTodoFile, true);
+$('btn-td-clear-flt').onclick = () => { state.todoCatFilter = null; state.todoTagFilter = null; renderTodoWorkspace(); };
+$('btn-td-show-done').onclick = () => { state.todoShowDone = !state.todoShowDone; renderTodoWorkspace(); };
 
 $('todo-add-form').onsubmit = async (e) => {
   e.preventDefault();
   const title = $('todo-new-title').value.trim();
   if (!title) return;
+  const category = $('todo-new-cat').value.trim() || 'General';
+  const offset = parseInt($('todo-new-offset').value || '0', 10) || 0;
   try {
-    await api('/api/todos', { method: 'POST', body: JSON.stringify({ action: 'add', title }) });
+    await todoAction({
+      action: 'add',
+      title,
+      category,
+      color: state.addColor,
+      tags: Array.from(state.addTags),
+      start_offset_days: offset,
+    });
     $('todo-new-title').value = '';
-    await loadTodos();
     showToast('Added todo');
   } catch (err) { showToast(err.message); }
 };
 
-// --- AI Chat Sidebar (uses the exact same HTTP server + .mid/chats/*.jsonl) ---
+$('btn-edit-td-cancel').onclick = () => $('modal-backdrop').classList.add('hidden');
+$('modal-backdrop').onclick = (e) => { if (e.target === $('modal-backdrop')) $('modal-backdrop').classList.add('hidden'); };
+$('todo-edit-form').onsubmit = async (e) => {
+  e.preventDefault();
+  if (!state.editingTodoId) return;
+  const extras = $('edit-td-extra-tags').value.split(',').map((s) => s.trim()).filter(Boolean);
+  const tags = Array.from(new Set([...Array.from(state.editTags), ...extras]));
+  try {
+    await todoAction({
+      action: 'update',
+      id: state.editingTodoId,
+      title: $('edit-td-title').value.trim(),
+      category: $('edit-td-cat').value.trim(),
+      color: state.editColor,
+      tags,
+    });
+    $('modal-backdrop').classList.add('hidden');
+    showToast('Updated todo');
+  } catch (err) { showToast(err.message); }
+};
+
+// ================= AI CHAT SIDEBAR (with Markdown rendering!) =================
 function renderAiModelSelect() {
   const sel = $('ai-model-select');
   const list = Array.from(new Set([state.aiModel, ...state.aiModels].filter(Boolean)));
@@ -806,8 +2098,7 @@ function renderAiModelSelect() {
   sel.innerHTML = '';
   for (const m of list) {
     const opt = document.createElement('option');
-    opt.value = m;
-    opt.textContent = m;
+    opt.value = m; opt.textContent = m;
     if (m === state.aiModel) opt.selected = true;
     sel.appendChild(opt);
   }
@@ -826,8 +2117,7 @@ function renderAiHistory() {
   for (const s of state.aiSessions) {
     const row = document.createElement('div');
     row.className = 'sb-item' + (s.id === state.aiSessionId ? ' active' : '');
-    row.style.padding = '5px 7px';
-    row.style.fontSize = '11.5px';
+    row.style.padding = '5px 7px'; row.style.fontSize = '11.5px';
     row.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(s.title)}</span><span class="sb-sub">${s.message_count}</span>`;
     row.onclick = async () => {
       state.aiHistoryOpen = false;
@@ -858,7 +2148,12 @@ function renderAiMessages() {
       bubble.appendChild(det);
     }
     const body = document.createElement('div');
-    body.textContent = msg.content || '';
+    if (msg.role === 'user') {
+      body.textContent = msg.content || '';
+    } else {
+      body.className = 'ai-md';
+      body.innerHTML = renderMarkdownFallback(msg.content || '');
+    }
     bubble.appendChild(body);
     row.appendChild(bubble);
     box.appendChild(row);
@@ -915,16 +2210,11 @@ $('btn-ai-toggle').onclick = async () => {
     setTimeout(() => $('ai-input').focus(), 40);
   }
 };
-
 $('btn-ai-models').onclick = () => fetchAiModels();
 $('ai-model-select').onchange = (e) => { state.aiModel = e.target.value; };
 $('btn-ai-new').onclick = () => {
-  state.aiSessionId = '';
-  state.aiMessages = [];
-  state.aiHistoryOpen = false;
-  renderAiHistory();
-  renderAiMessages();
-  $('ai-input').focus();
+  state.aiSessionId = ''; state.aiMessages = []; state.aiHistoryOpen = false;
+  renderAiHistory(); renderAiMessages(); $('ai-input').focus();
 };
 $('btn-ai-history').onclick = async () => {
   state.aiHistoryOpen = !state.aiHistoryOpen;
@@ -954,8 +2244,10 @@ $('ai-form').onsubmit = async (e) => {
     state.aiMessages = res.messages || state.aiMessages;
     if (res.modified_files && res.modified_files.length) {
       await loadAll();
-      if (state.activePath && res.modified_files.includes(state.activePath)) {
-        await openNote(state.activePath);
+      if (state.inTodoView && res.modified_files.includes(state.activeTodoFile)) {
+        await loadTodos(state.activeTodoFile);
+      } else if (state.activePath && res.modified_files.includes(state.activePath)) {
+        await openNote(state.activePath, state.activeIsTodoRaw);
       }
       showToast('AI updated ' + res.modified_files.join(', '));
     }
@@ -970,7 +2262,7 @@ $('ai-form').onsubmit = async (e) => {
 
 // Bootstrap
 (async function init() {
-  applyMode();
+  renderAddBarControls();
   try {
     const me = await (await fetch('/api/auth/me', { credentials: 'same-origin' })).json();
     state.authRequired = !!me.auth_required;

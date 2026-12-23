@@ -2,9 +2,9 @@ use crate::config::AiConfig;
 use crate::http_client::{http_agent, read_response_string};
 use crate::parser::{extract_all_tags, split_frontmatter};
 use crate::search::find_ascii_case_insensitive;
-use crate::todo::{TodoColor, TodoItem, TodoStore};
+use crate::todo::{TodoColor, TodoItem, TodoStore, is_todo_md_path};
 use crate::vault::{NoteKind, matches_wildcard, normalize_rel_path};
-use chrono::Local;
+use chrono::{Duration, Local};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -724,6 +724,19 @@ fn tool_list_tags(vault_root: &Path) -> String {
     .to_string()
 }
 
+fn parse_todo_color(name: &str) -> TodoColor {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "red" => TodoColor::Red,
+        "amber" | "orange" | "yellow" => TodoColor::Amber,
+        "blue" => TodoColor::Blue,
+        "green" => TodoColor::Green,
+        "purple" | "violet" => TodoColor::Purple,
+        "pink" => TodoColor::Pink,
+        "slate" | "gray" | "grey" => TodoColor::Slate,
+        _ => TodoColor::Blue,
+    }
+}
+
 fn tool_manage_todos(
     todo_file: &Path,
     args: &Value,
@@ -735,7 +748,37 @@ fn tool_manage_todos(
         .get("action")
         .and_then(|v| v.as_str())
         .unwrap_or("list");
-    let mut store = TodoStore::load_from_file(todo_file.to_path_buf());
+
+    // Allow targeting a specific `xxx.todo.md` file inside `vault_root` (safe path check!)
+    let target_file = if let Some(rel) = args
+        .get("path")
+        .or_else(|| args.get("file"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        match safe_vault_join(vault_root, rel) {
+            Ok((_, abs)) => abs,
+            Err(err) => return json!({ "error": err }).to_string(),
+        }
+    } else {
+        todo_file.to_path_buf()
+    };
+
+    let mark_modified = |target: &Path,
+                         vault_root: &Path,
+                         modified_files: &mut Vec<String>,
+                         todo_modified: &mut bool| {
+        *todo_modified = true;
+        if let Ok(rel) = target.strip_prefix(vault_root) {
+            let rel_str = normalize_rel_path(rel);
+            if !modified_files.contains(&rel_str) {
+                modified_files.push(rel_str);
+            }
+        }
+    };
+
+    let mut store = TodoStore::load_from_file(target_file.clone());
 
     match action {
         "list" => {
@@ -747,12 +790,30 @@ fn tool_manage_todos(
                         "id": t.id,
                         "title": t.title,
                         "done": t.done,
+                        "color": t.color.name(),
                         "category": t.category,
                         "tags": t.tags,
+                        "start_time": t.start_time.to_rfc3339(),
+                        "start_ms": t.start_time.timestamp_millis(),
+                        "notes": t.notes,
                     })
                 })
                 .collect();
-            json!({ "count": items.len(), "items": items }).to_string()
+            let todo_files: Vec<String> = walk_vault_note_files(vault_root)
+                .into_iter()
+                .filter_map(|(rel, _)| if is_todo_md_path(&rel) { Some(rel) } else { None })
+                .collect();
+            let rel_file = target_file
+                .strip_prefix(vault_root)
+                .map(normalize_rel_path)
+                .unwrap_or_else(|_| crate::todo::DEFAULT_TODO_FILENAME.to_string());
+            json!({
+                "file": rel_file,
+                "todo_files": todo_files,
+                "count": items.len(),
+                "items": items,
+            })
+            .to_string()
         }
         "add" => {
             let title = args
@@ -763,22 +824,38 @@ fn tool_manage_todos(
             if title.is_empty() {
                 return json!({ "error": "title is required to add a todo" }).to_string();
             }
-            let item = TodoItem::new(
-                title.to_string(),
-                TodoColor::Blue,
-                "General".to_string(),
-                vec!["Important".to_string()],
-                Local::now(),
-            );
+            let color = args
+                .get("color")
+                .and_then(|v| v.as_str())
+                .map(parse_todo_color)
+                .unwrap_or(TodoColor::Blue);
+            let category = args
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("General")
+                .to_string();
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["Important".to_string()]);
+            let start_offset_days = args
+                .get("start_offset_days")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let start_time = Local::now() + Duration::days(start_offset_days);
+
+            let item = TodoItem::new(title.to_string(), color, category, tags, start_time);
             let id = item.id.clone();
             store.add(item);
-            *todo_modified = true;
-            if let Ok(rel) = todo_file.strip_prefix(vault_root) {
-                let rel_str = normalize_rel_path(rel);
-                if !modified_files.contains(&rel_str) {
-                    modified_files.push(rel_str);
-                }
-            }
+            mark_modified(&target_file, vault_root, modified_files, todo_modified);
             json!({ "ok": true, "id": id, "title": title }).to_string()
         }
         "toggle" => {
@@ -802,16 +879,106 @@ fn tool_manage_todos(
             };
             if let Some(tid) = target_id {
                 store.toggle_done(&tid);
-                *todo_modified = true;
-                if let Ok(rel) = todo_file.strip_prefix(vault_root) {
-                    let rel_str = normalize_rel_path(rel);
-                    if !modified_files.contains(&rel_str) {
-                        modified_files.push(rel_str);
-                    }
-                }
+                mark_modified(&target_file, vault_root, modified_files, todo_modified);
                 json!({ "ok": true, "toggled_id": tid }).to_string()
             } else {
                 json!({ "error": "Matching todo not found" }).to_string()
+            }
+        }
+        "update" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return json!({ "error": "id is required to update a todo" }).to_string();
+            }
+            let existing = match store.get(id) {
+                Some(it) => it.clone(),
+                None => return json!({ "error": "Todo not found" }).to_string(),
+            };
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or(existing.title);
+            let category = args
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or(existing.category);
+            let color = args
+                .get("color")
+                .and_then(|v| v.as_str())
+                .map(parse_todo_color)
+                .unwrap_or(existing.color);
+            let tags = args
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or(existing.tags);
+            if store.update_item(id, title, category, tags, color) {
+                mark_modified(&target_file, vault_root, modified_files, todo_modified);
+                json!({ "ok": true, "id": id }).to_string()
+            } else {
+                json!({ "error": "Todo not found" }).to_string()
+            }
+        }
+        "cycle_color" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if store.get(id).is_some() {
+                store.cycle_color(id);
+                mark_modified(&target_file, vault_root, modified_files, todo_modified);
+                json!({ "ok": true, "id": id }).to_string()
+            } else {
+                json!({ "error": "Todo not found" }).to_string()
+            }
+        }
+        "shift_days" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let delta = args.get("delta").and_then(|v| v.as_i64()).unwrap_or(0);
+            if store.get(id).is_some() {
+                store.shift_start_days(id, delta);
+                mark_modified(&target_file, vault_root, modified_files, todo_modified);
+                json!({ "ok": true, "id": id, "delta": delta }).to_string()
+            } else {
+                json!({ "error": "Todo not found" }).to_string()
+            }
+        }
+        "set_category" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let category = args
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if store.set_category(id, category) {
+                mark_modified(&target_file, vault_root, modified_files, todo_modified);
+                json!({ "ok": true, "id": id }).to_string()
+            } else {
+                json!({ "error": "Todo not found" }).to_string()
+            }
+        }
+        "toggle_tag" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !tag.is_empty() && store.toggle_tag(id, tag) {
+                mark_modified(&target_file, vault_root, modified_files, todo_modified);
+                json!({ "ok": true, "id": id, "tag": tag }).to_string()
+            } else {
+                json!({ "error": "Todo or tag not found" }).to_string()
+            }
+        }
+        "delete" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if store.get(id).is_some() {
+                store.delete(id);
+                mark_modified(&target_file, vault_root, modified_files, todo_modified);
+                json!({ "ok": true, "deleted_id": id }).to_string()
+            } else {
+                json!({ "error": "Todo not found" }).to_string()
             }
         }
         other => json!({ "error": format!("Unsupported todo action: {}", other) }).to_string(),
