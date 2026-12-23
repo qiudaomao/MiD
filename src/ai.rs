@@ -431,7 +431,7 @@ pub fn execute_native_tool(
             })
             .to_string()
         }
-        "list_tags" => tool_list_tags(vault_root),
+        "list_tags" => tool_list_tags(vault_root, args),
         "manage_todos" => tool_manage_todos(todo_file, args, modified_files, vault_root, todo_modified),
         other => json!({ "error": format!("Unknown tool: {}", other) }).to_string(),
     }
@@ -706,20 +706,64 @@ fn tool_write_note(vault_root: &Path, args: &Value, modified_files: &mut Vec<Str
     json!({ "ok": true, "rel_path": clean, "bytes": content.len() }).to_string()
 }
 
-fn tool_list_tags(vault_root: &Path) -> String {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for (_, abs) in walk_vault_note_files(vault_root) {
+fn tool_list_tags(vault_root: &Path, args: &Value) -> String {
+    let include_files = args
+        .get("include_files")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let filter_tag = args
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rel, abs) in walk_vault_note_files(vault_root) {
         if let Ok(content) = fs::read_to_string(&abs) {
             for tag in extract_all_tags(&content) {
-                *counts.entry(tag).or_insert(0) += 1;
+                let entry = map.entry(tag).or_default();
+                if entry.last().map(|s| s.as_str()) != Some(rel.as_str()) {
+                    entry.push(rel.clone());
+                }
             }
         }
     }
-    let mut list: Vec<(String, usize)> = counts.into_iter().collect();
-    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    list.truncate(80);
+
+    if let Some(target) = filter_tag {
+        let mut matched_files: Vec<String> = Vec::new();
+        for (tag, files) in &map {
+            let tl = tag.to_lowercase();
+            if tl == target || tl.starts_with(&format!("{}/", target)) {
+                for f in files {
+                    if !matched_files.contains(f) {
+                        matched_files.push(f.clone());
+                    }
+                }
+            }
+        }
+        matched_files.sort();
+        return json!({
+            "tag": target,
+            "count": matched_files.len(),
+            "files": matched_files,
+        })
+        .to_string();
+    }
+
+    let mut list: Vec<(String, Vec<String>)> = map.into_iter().collect();
+    list.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    list.truncate(if include_files { 300 } else { 80 });
     json!({
-        "tags": list.into_iter().map(|(tag, count)| json!({ "tag": tag, "count": count })).collect::<Vec<_>>()
+        "tags": list
+            .into_iter()
+            .map(|(tag, files)| {
+                if include_files {
+                    json!({ "tag": tag, "count": files.len(), "files": files })
+                } else {
+                    json!({ "tag": tag, "count": files.len() })
+                }
+            })
+            .collect::<Vec<_>>()
     })
     .to_string()
 }

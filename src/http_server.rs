@@ -713,13 +713,24 @@ fn handle_connection(mut stream: TcpStream, state: &HttpServerState) {
             (200, "OK", out)
         }
         ("GET", "/api/tags") => {
+            let include_files = req
+                .query
+                .get("include_files")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let mut args = serde_json::Map::new();
+            if include_files {
+                args.insert("include_files".into(), Value::Bool(true));
+            }
+            if let Some(tag) = req.query.get("tag").filter(|s| !s.trim().is_empty()) {
+                args.insert("tag".into(), Value::String(tag.clone()));
+            }
             let out = execute_native_tool(
                 &vault_root,
                 &todo_file,
                 active_note.as_ref(),
                 &ws_state.open_tabs,
                 "list_tags",
-                &json!({}),
+                &Value::Object(args),
                 &mut modified_files,
                 &mut todo_modified,
             );

@@ -152,6 +152,141 @@ aside {
   background: rgba(16, 185, 129, 0.14); color: var(--ok); font-weight: 600; flex-shrink: 0;
 }
 
+/* Folder Tree Navigation */
+.sb-tree-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 0 2px; font-size: 11px; color: var(--muted); flex-shrink: 0;
+}
+.sb-tree-actions { display: flex; align-items: center; gap: 4px; }
+.sb-mini-link {
+  border: none; background: transparent; color: var(--muted); cursor: pointer;
+  padding: 2px 5px; border-radius: 5px; font-size: 11px;
+}
+.sb-mini-link:hover { background: var(--hover); color: var(--text); }
+.sb-mini-link.active { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+
+.sb-folder {
+  padding: 5px 7px; border-radius: 7px; font-size: 12.5px; cursor: pointer;
+  display: flex; align-items: center; justify-content: space-between; gap: 5px;
+  color: var(--text); user-select: none;
+}
+.sb-folder:hover { background: var(--hover); }
+.sb-folder-left { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; }
+.sb-folder-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.sb-folder-chev { width: 12px; font-size: 10px; color: var(--muted); flex-shrink: 0; text-align: center; }
+.sb-folder-right { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.sb-folder-cnt { font-size: 10.5px; color: var(--muted); }
+.sb-folder-add {
+  opacity: 0; border: none; background: var(--accent-soft); color: var(--accent);
+  width: 18px; height: 18px; border-radius: 5px; font-size: 12px; line-height: 1;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+}
+.sb-folder:hover .sb-folder-add { opacity: 1; }
+.sb-file-row {
+  padding: 5px 8px; border-radius: 7px; font-size: 12.5px; cursor: pointer;
+  display: flex; align-items: center; justify-content: space-between; gap: 5px;
+  color: var(--text);
+}
+.sb-file-row:hover { background: var(--hover); }
+.sb-file-row.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.sb-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.sb-file-dir { font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Tag Filter Panel */
+.tag-filter-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 6px 9px; border-radius: 8px; background: var(--accent-soft); color: var(--accent);
+  font-size: 12px; font-weight: 600; flex-shrink: 0;
+}
+.tag-pills-box {
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; border-radius: 9px;
+  background: var(--surface); border: 1px solid var(--border);
+  max-height: 155px; overflow-y: auto; flex-shrink: 0;
+}
+.tag-pill-btn {
+  border: 1px solid var(--border); background: var(--elev); color: var(--text-sec);
+  padding: 2px 7px; border-radius: 99px; font-size: 11px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.tag-pill-btn:hover { background: var(--hover); color: var(--text); }
+.tag-pill-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+.tag-pill-cnt { opacity: 0.72; font-size: 10px; }
+
+/* Breadcrumb inside Note Header */
+.note-path {
+  font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  display: flex; align-items: center; gap: 3px; min-width: 0;
+}
+.crumb-seg {
+  color: var(--muted); font-weight: 500; cursor: pointer; padding: 1px 4px; border-radius: 4px;
+}
+.crumb-seg:hover { background: var(--hover); color: var(--text); }
+.crumb-sep { color: var(--muted); opacity: 0.55; font-size: 11px; }
+.crumb-file { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+
+/* Goto Anything Modal (Cmd+P / Ctrl+P) */
+#goto-backdrop {
+  position: fixed; inset: 0; z-index: 380; background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(3px); display: flex; align-items: flex-start; justify-content: center;
+  padding: 9vh 16px 20px;
+}
+.goto-card {
+  width: 100%; max-width: 600px; max-height: 72vh; background: var(--surface);
+  border: 1px solid var(--border-strong); border-radius: 13px; box-shadow: var(--shadow-pop);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.goto-input-wrap {
+  display: flex; align-items: center; gap: 9px; padding: 11px 14px;
+  border-bottom: 1px solid var(--border); background: var(--elev);
+}
+#goto-input {
+  flex: 1; border: none; outline: none; background: transparent;
+  font-size: 14.5px; color: var(--text);
+}
+.goto-list {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 6px;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.goto-item {
+  padding: 7px 10px; border-radius: 8px; cursor: pointer;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.goto-item:hover, .goto-item.active { background: var(--accent-soft); }
+.goto-item-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+.goto-item-title {
+  font-size: 13px; font-weight: 500; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.goto-item.active .goto-item-title { color: var(--accent); font-weight: 600; }
+.goto-item-sub {
+  font-size: 11px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.goto-badge {
+  font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 99px;
+  flex-shrink: 0; background: var(--sidebar-chip); color: var(--muted);
+}
+.goto-badge.tab { background: rgba(16, 185, 129, 0.15); color: var(--ok); }
+.goto-badge.todo { background: rgba(245, 166, 35, 0.16); color: #d97706; }
+.goto-badge.folder { background: rgba(94, 156, 255, 0.15); color: var(--accent); }
+.goto-badge.tag { background: rgba(167, 139, 250, 0.18); color: #8b5cf6; }
+.goto-badge.action { background: rgba(244, 114, 182, 0.16); color: #ec4899; }
+.goto-badge.match { background: rgba(16, 185, 129, 0.15); color: var(--ok); }
+.goto-footer {
+  padding: 6px 13px; border-top: 1px solid var(--border); background: var(--elev);
+  font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px;
+}
+.goto-trigger {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+  border-radius: 99px; border: 1px solid var(--border); background: var(--surface);
+  color: var(--muted); font-size: 12px; cursor: pointer;
+}
+.goto-trigger:hover { background: var(--hover); color: var(--text); border-color: var(--border-strong); }
+.goto-kbd {
+  font-size: 10px; padding: 1px 5px; border-radius: 4px;
+  background: var(--elev); border: 1px solid var(--border); font-family: ui-monospace, monospace;
+}
+
 .card {
   flex: 1; min-width: 0; min-height: 0; background: var(--surface);
   border: 1px solid var(--border); border-radius: 12px; display: flex; flex-direction: column;
@@ -511,6 +646,10 @@ aside {
     <div class="header-left">
       <span class="brand-pill">🐌 MiD</span>
       <span class="device-badge" id="device-info">Connected</span>
+      <button class="goto-trigger" id="btn-goto" title="Goto Anything (Cmd+P / Ctrl+P)">
+        <span>🔍 Goto anything…</span>
+        <span class="goto-kbd">⌘P</span>
+      </button>
     </div>
     <div class="header-right">
       <div class="seg" id="mode-seg">
@@ -537,6 +676,14 @@ aside {
       <div class="sb-search-row">
         <input class="field" id="search-input" placeholder="Filter or Enter to search…" style="padding:6px 9px;font-size:12.5px;" />
         <button class="btn btn-primary" id="btn-new-note" title="New Note / .todo.md">+</button>
+      </div>
+      <div class="sb-tree-bar" id="sb-tree-bar">
+        <span id="sb-count-lbl">0 files</span>
+        <div class="sb-tree-actions">
+          <button class="sb-mini-link active" id="btn-sb-tree" title="Folder Tree">Tree</button>
+          <button class="sb-mini-link" id="btn-sb-flat" title="Flat List">Flat</button>
+          <button class="sb-mini-link" id="btn-sb-collapse" title="Collapse All Folders">⊟</button>
+        </div>
       </div>
       <div class="sb-list" id="sb-list"></div>
     </aside>
@@ -677,6 +824,22 @@ aside {
   </main>
 </div>
 
+<!-- Goto Anything Modal (Cmd+P / Ctrl+P) -->
+<div id="goto-backdrop" class="hidden">
+  <div class="goto-card">
+    <div class="goto-input-wrap">
+      <span style="color:var(--accent);font-size:15px;">🔍</span>
+      <input id="goto-input" placeholder="Search notes, folders, #tags, >actions…" autocomplete="off" spellcheck="false" />
+      <span class="goto-kbd">ESC</span>
+    </div>
+    <div class="goto-list" id="goto-list"></div>
+    <div class="goto-footer">
+      <span>Type title · <b>#</b>tag · <b>&gt;</b>action</span>
+      <span id="goto-count">0 results</span>
+    </div>
+  </div>
+</div>
+
 <!-- Right-click Todo Context Menu -->
 <div id="ctx-menu" class="hidden"></div>
 
@@ -733,12 +896,29 @@ const TODO_SORTS = [
   { id: 'color', label: 'Color' },
 ];
 
+function loadExpandedFolders() {
+  try {
+    const raw = localStorage.getItem('mid_expanded_folders');
+    return new Set(raw ? JSON.parse(raw) : []);
+  } catch (_) { return new Set(); }
+}
+function saveExpandedFolders() {
+  try {
+    localStorage.setItem('mid_expanded_folders', JSON.stringify(Array.from(state.expandedFolders)));
+  } catch (_) {}
+}
+
 const state = {
   sb: 'files',
   mode: 'ir', // 'ir' | 'sv' | 'wysiwyg' | 'preview'
   files: [],
+  folders: [],
+  treeMode: true,
+  expandedFolders: loadExpandedFolders(),
   tabs: [],
   tags: [],
+  selectedTag: null,
+  selectedTagFiles: [],
   searchHits: [],
   activePath: null,
   activeIsTodoRaw: false,
@@ -751,6 +931,12 @@ const state = {
   autoSaveTimer: null,
   authRequired: false,
   usernameRequired: false,
+  // Goto Anything (`Cmd+P` / `Ctrl+P`)
+  gotoOpen: false,
+  gotoItems: [],
+  gotoIdx: 0,
+  gotoContentHits: [],
+  gotoSearchTimer: null,
   // Vditor instance
   vditor: null,
   vditorMode: null,
@@ -941,10 +1127,16 @@ function renderPropsCard() {
       const v = document.createElement('div');
       v.className = 'props-val';
       if (Array.isArray(f.val)) {
+        const isTagKey = f.key.toLowerCase() === 'tags' || f.key.toLowerCase() === 'tag';
         for (const item of f.val) {
           const sp = document.createElement('span');
           sp.className = 'props-chip';
-          sp.textContent = item;
+          sp.textContent = isTagKey ? ('#' + item.replace(/^#/, '')) : item;
+          if (isTagKey) {
+            sp.style.cursor = 'pointer';
+            sp.title = 'Filter files by tag #' + item.replace(/^#/, '');
+            sp.onclick = () => selectTagFilter(item.replace(/^#/, ''));
+          }
           v.appendChild(sp);
         }
       } else {
@@ -1235,11 +1427,230 @@ function applyMode() {
   }
 }
 
+// ================= FUZZY SCORING, FOLDER TREE, TAG FILTER & GOTO ANYTHING =================
+function fuzzyScore(qLower, candidate) {
+  if (!qLower) return 0;
+  const cLower = String(candidate || '').toLowerCase();
+  const scoreSingle = (tok) => {
+    if (!tok) return 0;
+    if (cLower === tok) return 1000;
+    if (cLower.startsWith(tok)) return 760 - cLower.length;
+    const pos = cLower.indexOf(tok);
+    if (pos >= 0) {
+      const bonus = (pos === 0 || '/ -_.'.includes(cLower[pos - 1])) ? 150 : 0;
+      return 500 + bonus - pos;
+    }
+    let ti = 0, sc = 0, prevMatch = false, prevCh = ' ';
+    for (let ci = 0; ci < cLower.length; ci++) {
+      const ch = cLower[ci];
+      if (ti < tok.length && ch === tok[ti]) {
+        sc += 10 + (prevMatch ? 15 : 0) + ('/ -_.'.includes(prevCh) ? 20 : 0);
+        ti++;
+        prevMatch = true;
+      } else {
+        prevMatch = false;
+      }
+      prevCh = ch;
+    }
+    return ti === tok.length ? sc - Math.floor(cLower.length / 4) : null;
+  };
+  const direct = scoreSingle(qLower);
+  if (direct !== null) return direct;
+  const tokens = qLower.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return null;
+  let total = 0;
+  for (const tok of tokens) {
+    const s = scoreSingle(tok);
+    if (s === null) return null;
+    total += s;
+  }
+  return total;
+}
+
+function buildFolderTree(files) {
+  const root = { name: '', path: '', folders: new Map(), files: [], totalCount: 0 };
+  const folderSet = new Set();
+  for (const rel of files) {
+    const parts = rel.split('/');
+    let node = root;
+    node.totalCount++;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      const fPath = parts.slice(0, i + 1).join('/');
+      folderSet.add(fPath);
+      if (!node.folders.has(seg)) {
+        node.folders.set(seg, { name: seg, path: fPath, folders: new Map(), files: [], totalCount: 0 });
+      }
+      node = node.folders.get(seg);
+      node.totalCount++;
+    }
+    node.files.push({ rel, name: parts[parts.length - 1] });
+  }
+  state.folders = Array.from(folderSet).sort((a, b) => a.localeCompare(b));
+  return root;
+}
+
+function expandParentsOf(rel) {
+  if (!rel || !rel.includes('/')) return;
+  const parts = rel.split('/');
+  let changed = false;
+  for (let i = 1; i < parts.length; i++) {
+    const dir = parts.slice(0, i).join('/');
+    if (!state.expandedFolders.has(dir)) {
+      state.expandedFolders.add(dir);
+      changed = true;
+    }
+  }
+  if (changed) saveExpandedFolders();
+}
+
+function switchSidebarTab(tab) {
+  state.sb = tab;
+  document.querySelectorAll('.sb-tabs button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.sb === tab);
+  });
+}
+
+function focusFolderInSidebar(folderPath) {
+  switchSidebarTab('files');
+  state.treeMode = true;
+  $('search-input').value = '';
+  state.searchHits = [];
+  const parts = folderPath.split('/');
+  for (let i = 1; i <= parts.length; i++) {
+    state.expandedFolders.add(parts.slice(0, i).join('/'));
+  }
+  saveExpandedFolders();
+  renderSidebar();
+  const target = $('sb-list').querySelector(`[data-folder="${CSS.escape(folderPath)}"]`);
+  if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
+function renderNoteBreadcrumb(rel) {
+  const box = $('note-path');
+  box.innerHTML = '';
+  if (!rel) { box.textContent = 'Select a note'; return; }
+  const parts = rel.split('/');
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) {
+      const sep = document.createElement('span');
+      sep.className = 'crumb-sep';
+      sep.textContent = '›';
+      box.appendChild(sep);
+    }
+    if (i < parts.length - 1) {
+      const dir = parts.slice(0, i + 1).join('/');
+      const seg = document.createElement('span');
+      seg.className = 'crumb-seg';
+      seg.textContent = parts[i];
+      seg.title = 'Open folder: ' + dir;
+      seg.onclick = () => focusFolderInSidebar(dir);
+      box.appendChild(seg);
+    } else {
+      const fn = document.createElement('span');
+      fn.className = 'crumb-file';
+      fn.textContent = parts[i];
+      box.appendChild(fn);
+    }
+  }
+}
+
+async function createNoteInFolder(folderPath) {
+  const prefix = folderPath ? folderPath + '/' : '';
+  const name = prompt(`New note inside ${folderPath || 'vault root'}:`, prefix + 'Untitled.md');
+  if (!name || !name.trim()) return;
+  const rel = name.trim();
+  const stem = rel.split('/').pop().replace(/(\.todo)?\.md$/i, '');
+  const init = isTodoPath(rel)
+    ? `---\ntitle: ${stem}\ntags:\n  - todo\n---\n\n# ${stem}\n\n`
+    : rel.endsWith('.md') ? `# ${stem}\n\n` : '';
+  try {
+    await api('/api/note', { method: 'PUT', body: JSON.stringify({ rel_path: rel, content: init }) });
+    expandParentsOf(rel);
+    await loadAll();
+    await openPathSmart(rel);
+    showToast('Created ' + rel);
+  } catch (e) { showToast(e.message); }
+}
+
+async function selectTagFilter(tagName) {
+  switchSidebarTab('tags');
+  $('search-input').value = '';
+  state.searchHits = [];
+  if (!tagName) {
+    state.selectedTag = null;
+    state.selectedTagFiles = [];
+    renderSidebar();
+    return;
+  }
+  const clean = String(tagName).trim().replace(/^#/, '');
+  state.selectedTag = clean;
+  const matchTag = state.tags.find((t) => t.tag.toLowerCase() === clean.toLowerCase());
+  if (matchTag && Array.isArray(matchTag.files)) {
+    state.selectedTagFiles = matchTag.files;
+    renderSidebar();
+    return;
+  }
+  // Fallback query to server for nested/unlisted tags or older server
+  try {
+    const res = await api('/api/tags?tag=' + encodeURIComponent(clean));
+    if (Array.isArray(res.files)) {
+      state.selectedTagFiles = res.files;
+    } else {
+      const sr = await api('/api/search?q=' + encodeURIComponent('#' + clean));
+      state.selectedTagFiles = (sr.hits || []).map((h) => h.rel_path);
+    }
+  } catch (_) {
+    state.selectedTagFiles = [];
+  }
+  renderSidebar();
+}
+
+function makeFileRowEl(rel, displayName, subDir, depth = 0) {
+  const div = document.createElement('div');
+  const isActive = state.inTodoView ? (rel === state.activeTodoFile) : (rel === state.activePath);
+  div.className = 'sb-file-row' + (isActive ? ' active' : '');
+  div.style.paddingLeft = (8 + depth * 14) + 'px';
+  div.title = rel;
+
+  const left = document.createElement('div');
+  left.style.cssText = 'display:flex;flex-direction:column;min-width:0;flex:1;';
+  const nm = document.createElement('div');
+  nm.className = 'sb-file-name';
+  nm.textContent = (isTodoPath(rel) ? '☑ ' : '📄 ') + displayName;
+  left.appendChild(nm);
+  if (subDir) {
+    const dr = document.createElement('div');
+    dr.className = 'sb-file-dir';
+    dr.textContent = subDir;
+    left.appendChild(dr);
+  }
+  div.appendChild(left);
+  if (isTodoPath(rel)) {
+    const badge = document.createElement('span');
+    badge.className = 'sb-todo-badge';
+    badge.textContent = 'Todo';
+    div.appendChild(badge);
+  }
+  div.onclick = () => openPathSmart(rel);
+  return div;
+}
+
 // ================= SIDEBAR =================
 function renderSidebar() {
   const list = $('sb-list');
   list.innerHTML = '';
   const q = $('search-input').value.trim();
+
+  // Tree toolbar visible on Files tab when not showing full-text search hits
+  const showTreeBar = state.sb === 'files' && !(state.searchHits.length > 0 && q);
+  $('sb-tree-bar').classList.toggle('hidden', !showTreeBar);
+  if (showTreeBar) {
+    $('sb-count-lbl').textContent = `${state.files.length} files`;
+    $('btn-sb-tree').classList.toggle('active', state.treeMode);
+    $('btn-sb-flat').classList.toggle('active', !state.treeMode);
+    $('btn-sb-collapse').classList.toggle('hidden', !state.treeMode || !!q);
+  }
 
   if (state.searchHits.length > 0 && q) {
     for (const h of state.searchHits) {
@@ -1254,25 +1665,78 @@ function renderSidebar() {
   }
 
   if (state.sb === 'files') {
-    const qLower = q.toLowerCase();
-    const filtered = qLower
-      ? state.files.filter((f) => f.toLowerCase().includes(qLower))
-      : state.files;
-    for (const rel of filtered.slice(0, 500)) {
-      const div = document.createElement('div');
-      const isActive = state.inTodoView ? (rel === state.activeTodoFile) : (rel === state.activePath);
-      div.className = 'sb-item' + (isActive ? ' active' : '');
-      const nameSpan = document.createElement('span');
-      nameSpan.textContent = rel;
-      div.appendChild(nameSpan);
-      if (isTodoPath(rel)) {
-        const badge = document.createElement('span');
-        badge.className = 'sb-todo-badge';
-        badge.textContent = '☑';
-        div.appendChild(badge);
+    if (q || !state.treeMode) {
+      const qLower = q.toLowerCase();
+      let matched = state.files;
+      if (qLower) {
+        matched = state.files
+          .map((rel) => {
+            const name = rel.split('/').pop();
+            const sn = fuzzyScore(qLower, name);
+            const sp = fuzzyScore(qLower, rel);
+            const sc = sn !== null && sp !== null ? Math.max(sn + 60, sp) : (sn !== null ? sn + 60 : sp);
+            return sc !== null ? { rel, sc } : null;
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.sc - a.sc || a.rel.localeCompare(b.rel))
+          .map((x) => x.rel);
       }
-      div.onclick = () => openPathSmart(rel);
-      list.appendChild(div);
+      if (!matched.length) {
+        list.innerHTML = '<div class="sb-sub" style="padding:10px;">No matching files. Press Enter for full-text search.</div>';
+        return;
+      }
+      for (const rel of matched.slice(0, 400)) {
+        const idx = rel.lastIndexOf('/');
+        const name = idx >= 0 ? rel.slice(idx + 1) : rel;
+        const dir = idx >= 0 ? rel.slice(0, idx) : '';
+        list.appendChild(makeFileRowEl(rel, name, dir, 0));
+      }
+    } else {
+      const tree = buildFolderTree(state.files);
+      const renderNode = (node, depth) => {
+        const sortedFolders = Array.from(node.folders.values()).sort((a, b) => a.name.localeCompare(b.name));
+        for (const f of sortedFolders) {
+          const open = state.expandedFolders.has(f.path);
+          const fRow = document.createElement('div');
+          fRow.className = 'sb-folder';
+          fRow.dataset.folder = f.path;
+          fRow.style.paddingLeft = (6 + depth * 14) + 'px';
+
+          const left = document.createElement('div');
+          left.className = 'sb-folder-left';
+          left.innerHTML = `<span class="sb-folder-chev">${open ? '▾' : '▸'}</span><span>${open ? '📂' : '📁'}</span><span class="sb-folder-name">${escHtml(f.name)}</span>`;
+
+          const right = document.createElement('div');
+          right.className = 'sb-folder-right';
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'sb-folder-add';
+          addBtn.textContent = '+';
+          addBtn.title = `New note in ${f.path}/`;
+          addBtn.onclick = (e) => { e.stopPropagation(); createNoteInFolder(f.path); };
+          const cnt = document.createElement('span');
+          cnt.className = 'sb-folder-cnt';
+          cnt.textContent = String(f.totalCount);
+          right.appendChild(addBtn);
+          right.appendChild(cnt);
+
+          fRow.appendChild(left);
+          fRow.appendChild(right);
+          fRow.onclick = () => {
+            if (state.expandedFolders.has(f.path)) state.expandedFolders.delete(f.path);
+            else state.expandedFolders.add(f.path);
+            saveExpandedFolders();
+            renderSidebar();
+          };
+          list.appendChild(fRow);
+          if (open) renderNode(f, depth + 1);
+        }
+        const sortedFiles = node.files.slice().sort((a, b) => a.name.localeCompare(b.name));
+        for (const file of sortedFiles) {
+          list.appendChild(makeFileRowEl(file.rel, file.name, '', depth));
+        }
+      };
+      renderNode(tree, 0);
     }
   } else if (state.sb === 'tabs') {
     if (!state.tabs.length) {
@@ -1286,15 +1750,64 @@ function renderSidebar() {
       list.appendChild(div);
     }
   } else if (state.sb === 'tags') {
-    for (const t of state.tags) {
-      const div = document.createElement('div');
-      div.className = 'sb-item';
-      div.innerHTML = `<span>#${escHtml(t.tag)}</span><span class="sb-sub">${t.count}</span>`;
-      div.onclick = () => {
-        $('search-input').value = '#' + t.tag;
-        runSearch();
-      };
-      list.appendChild(div);
+    const qLower = q.replace(/^#/, '').toLowerCase();
+    const visibleTags = qLower
+      ? state.tags.filter((t) => t.tag.toLowerCase().includes(qLower))
+      : state.tags;
+
+    // 1. Compact clickable Tag Pills panel
+    const pillsBox = document.createElement('div');
+    pillsBox.className = 'tag-pills-box';
+    if (!visibleTags.length) {
+      pillsBox.innerHTML = '<span class="sb-sub" style="padding:3px;">No tags found.</span>';
+    } else {
+      for (const t of visibleTags) {
+        const isSel = state.selectedTag && state.selectedTag.toLowerCase() === t.tag.toLowerCase();
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tag-pill-btn' + (isSel ? ' active' : '');
+        btn.innerHTML = `<span>#${escHtml(t.tag)}</span><span class="tag-pill-cnt">${t.count}</span>`;
+        btn.onclick = () => selectTagFilter(isSel ? null : t.tag);
+        pillsBox.appendChild(btn);
+      }
+    }
+    list.appendChild(pillsBox);
+
+    // 2. Filtered File List for the Selected Tag!
+    if (state.selectedTag) {
+      const banner = document.createElement('div');
+      banner.className = 'tag-filter-banner';
+      banner.style.marginTop = '6px';
+      banner.innerHTML = `<span>#${escHtml(state.selectedTag)} · ${state.selectedTagFiles.length} file(s)</span>`;
+      const clr = document.createElement('button');
+      clr.type = 'button';
+      clr.className = 'sb-mini-link';
+      clr.style.color = 'inherit';
+      clr.textContent = '✕ Clear';
+      clr.onclick = () => selectTagFilter(null);
+      banner.appendChild(clr);
+      list.appendChild(banner);
+
+      if (!state.selectedTagFiles.length) {
+        const empty = document.createElement('div');
+        empty.className = 'sb-sub';
+        empty.style.padding = '8px 6px';
+        empty.textContent = 'No files matched this tag.';
+        list.appendChild(empty);
+      } else {
+        for (const rel of state.selectedTagFiles) {
+          const idx = rel.lastIndexOf('/');
+          const name = idx >= 0 ? rel.slice(idx + 1) : rel;
+          const dir = idx >= 0 ? rel.slice(0, idx) : '';
+          list.appendChild(makeFileRowEl(rel, name, dir, 0));
+        }
+      }
+    } else {
+      const hint = document.createElement('div');
+      hint.className = 'sb-sub';
+      hint.style.padding = '8px 6px';
+      hint.textContent = 'Click any #tag above to filter matching notes.';
+      list.appendChild(hint);
     }
   } else if (state.sb === 'todos') {
     const files = state.todoFiles.length ? state.todoFiles : [state.activeTodoFile];
@@ -1304,6 +1817,215 @@ function renderSidebar() {
       div.innerHTML = `<span>☑ ${escHtml(rel)}</span>`;
       div.onclick = () => openTodoFile(rel);
       list.appendChild(div);
+    }
+  }
+}
+
+// ================= GOTO ANYTHING MODAL (`Cmd+P` / `Ctrl+P`) =================
+function openGotoModal(prefill = '') {
+  state.gotoOpen = true;
+  state.gotoContentHits = [];
+  $('goto-backdrop').classList.remove('hidden');
+  $('goto-input').value = prefill;
+  rebuildGotoItems();
+  setTimeout(() => {
+    $('goto-input').focus();
+    $('goto-input').setSelectionRange(prefill.length, prefill.length);
+  }, 15);
+}
+
+function closeGotoModal() {
+  state.gotoOpen = false;
+  clearTimeout(state.gotoSearchTimer);
+  $('goto-backdrop').classList.add('hidden');
+}
+
+function rebuildGotoItems(allowRemoteFallback = true) {
+  const raw = $('goto-input').value.trim();
+  let kind = 'all', qStr = raw;
+  if (raw.startsWith('>')) { kind = 'action'; qStr = raw.slice(1).trim(); }
+  else if (raw.startsWith('#')) { kind = 'tag'; qStr = raw.slice(1).trim(); }
+  const qLower = qStr.toLowerCase();
+
+  const items = [];
+  const seenFiles = new Set();
+
+  const actions = [
+    { id: 'mode_ir', title: 'Mode: Live Preview (Vditor IR)', sub: 'Switch Markdown editor to Live mode' },
+    { id: 'mode_sv', title: 'Mode: Split View (Editor + Preview)', sub: 'Dual-column editing with synced preview' },
+    { id: 'mode_wysiwyg', title: 'Mode: WYSIWYG Rich Text', sub: 'Rich text Markdown editing' },
+    { id: 'mode_preview', title: 'Mode: Read-only Preview', sub: 'Clean rendered Markdown view' },
+    { id: 'new_note', title: 'New Note…', sub: 'Create a new Markdown or .txt note' },
+    { id: 'new_todo', title: 'New .todo.md File…', sub: 'Create a new Todo + Timeline file' },
+    { id: 'open_todos', title: 'Open Todos & Timeline', sub: 'Switch to active .todo.md workspace' },
+    { id: 'toggle_ai', title: 'Toggle AI Assistant Sidebar', sub: 'Open or close AI Chat panel' },
+    { id: 'toggle_theme', title: 'Toggle Light / Dark Theme', sub: 'Switch WebUI & Vditor theme' },
+    { id: 'collapse_folders', title: 'Collapse All Folders', sub: 'Collapse folder tree in sidebar' },
+    { id: 'refresh', title: 'Refresh Vault', sub: 'Reload files, tabs, tags, and todos' },
+  ];
+
+  if (kind === 'action' || (kind === 'all' && qLower)) {
+    for (const a of actions) {
+      const sc = qLower ? fuzzyScore(qLower, a.title) : 200;
+      if (sc !== null) {
+        items.push({ title: a.title, sub: a.sub, badge: 'Action', badgeCls: 'action', kind: 'action', value: a.id, score: kind === 'action' ? sc + 500 : sc - 20 });
+      }
+    }
+  }
+
+  if (kind === 'tag' || (kind === 'all' && qLower)) {
+    for (const t of state.tags) {
+      const sc = qLower ? fuzzyScore(qLower, t.tag) : 250 + Math.min(t.count, 50);
+      if (sc !== null) {
+        items.push({
+          title: '#' + t.tag,
+          sub: `${t.count} note(s) with this tag`,
+          badge: 'Tag', badgeCls: 'tag', kind: 'tag', value: t.tag,
+          score: kind === 'tag' ? sc + 450 : sc - 15,
+        });
+      }
+    }
+  }
+
+  let fileHits = 0;
+  if (kind === 'all') {
+    for (const t of state.tabs) {
+      const rel = t.rel_path;
+      const name = rel.split('/').pop();
+      const sc = qLower
+        ? (() => {
+            const sn = fuzzyScore(qLower, name);
+            const sp = fuzzyScore(qLower, rel);
+            return sn !== null && sp !== null ? Math.max(sn + 80, sp) : (sn !== null ? sn + 80 : sp);
+          })()
+        : 320;
+      if (sc !== null) {
+        seenFiles.add(rel);
+        fileHits++;
+        items.push({ title: name, sub: rel, badge: 'Tab', badgeCls: 'tab', kind: 'file', value: rel, score: sc + 45 });
+      }
+    }
+
+    for (const rel of state.files) {
+      if (seenFiles.has(rel)) continue;
+      const name = rel.split('/').pop();
+      const sc = qLower
+        ? (() => {
+            const sn = fuzzyScore(qLower, name);
+            const sp = fuzzyScore(qLower, rel);
+            return sn !== null && sp !== null ? Math.max(sn + 65, sp) : (sn !== null ? sn + 65 : sp);
+          })()
+        : 160;
+      if (sc !== null) {
+        seenFiles.add(rel);
+        fileHits++;
+        const isTd = isTodoPath(rel);
+        items.push({
+          title: name,
+          sub: rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : 'Vault Root',
+          badge: isTd ? 'Todo' : (isPlainTextPath(rel) ? 'Text' : 'Note'),
+          badgeCls: isTd ? 'todo' : '',
+          kind: 'file', value: rel, score: sc,
+        });
+      }
+    }
+
+    if (qLower) {
+      for (const dir of state.folders) {
+        const name = dir.split('/').pop();
+        const sn = fuzzyScore(qLower, name);
+        const sp = fuzzyScore(qLower, dir);
+        const sc = sn !== null && sp !== null ? Math.max(sn + 40, sp) : (sn !== null ? sn + 40 : sp);
+        if (sc !== null) {
+          items.push({ title: '📁 ' + name, sub: dir + '/', badge: 'Folder', badgeCls: 'folder', kind: 'folder', value: dir, score: sc - 10 });
+        }
+      }
+    }
+
+    // Merge debounced full-text / YAML title fallback hits when filename hits == 0
+    for (const h of state.gotoContentHits) {
+      if (seenFiles.has(h.rel_path)) continue;
+      seenFiles.add(h.rel_path);
+      const snippet = (h.matches && h.matches[0]) ? `L${h.matches[0].line}: ${h.matches[0].text}` : h.rel_path;
+      items.push({
+        title: h.rel_path.split('/').pop(),
+        sub: `${h.rel_path} · ${snippet}`,
+        badge: 'Match', badgeCls: 'match', kind: 'file', value: h.rel_path, score: 240,
+      });
+    }
+  }
+
+  items.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
+  state.gotoItems = items.slice(0, 60);
+  state.gotoIdx = 0;
+  renderGotoList();
+
+  // Trigger debounced server content search when filename matches are empty
+  if (allowRemoteFallback && kind === 'all' && qStr.length >= 1 && fileHits === 0) {
+    clearTimeout(state.gotoSearchTimer);
+    const capturedQ = qStr;
+    state.gotoSearchTimer = setTimeout(async () => {
+      if (!state.gotoOpen || $('goto-input').value.trim() !== capturedQ) return;
+      try {
+        const res = await api('/api/search?q=' + encodeURIComponent(capturedQ) + '&limit=25');
+        if (!state.gotoOpen || $('goto-input').value.trim() !== capturedQ) return;
+        state.gotoContentHits = res.hits || [];
+        rebuildGotoItems(false);
+      } catch (_) {}
+    }, 180);
+  } else if (allowRemoteFallback) {
+    clearTimeout(state.gotoSearchTimer);
+    if (state.gotoContentHits.length) state.gotoContentHits = [];
+  }
+}
+
+function renderGotoList() {
+  const list = $('goto-list');
+  list.innerHTML = '';
+  $('goto-count').textContent = `${state.gotoItems.length} result(s)`;
+  if (!state.gotoItems.length) {
+    list.innerHTML = '<div style="padding:18px;text-align:center;color:var(--muted);font-size:13px;">No matching notes, folders, tags, or actions.</div>';
+    return;
+  }
+  state.gotoItems.forEach((it, idx) => {
+    const row = document.createElement('div');
+    row.className = 'goto-item' + (idx === state.gotoIdx ? ' active' : '');
+    row.innerHTML = `<div class="goto-item-main"><div class="goto-item-title">${escHtml(it.title)}</div><div class="goto-item-sub">${escHtml(it.sub)}</div></div><span class="goto-badge ${it.badgeCls}">${escHtml(it.badge)}</span>`;
+    row.onmouseenter = () => {
+      state.gotoIdx = idx;
+      list.querySelectorAll('.goto-item').forEach((el, i) => el.classList.toggle('active', i === idx));
+    };
+    row.onclick = () => executeGotoItem(it);
+    list.appendChild(row);
+  });
+  const activeEl = list.children[state.gotoIdx];
+  if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
+}
+
+async function executeGotoItem(it) {
+  if (!it) return;
+  closeGotoModal();
+  if (it.kind === 'file') {
+    expandParentsOf(it.value);
+    await openPathSmart(it.value);
+  } else if (it.kind === 'folder') {
+    focusFolderInSidebar(it.value);
+  } else if (it.kind === 'tag') {
+    await selectTagFilter(it.value);
+  } else if (it.kind === 'action') {
+    switch (it.value) {
+      case 'mode_ir': state.mode = 'ir'; setWorkspaceMode(false); break;
+      case 'mode_sv': state.mode = 'sv'; setWorkspaceMode(false); break;
+      case 'mode_wysiwyg': state.mode = 'wysiwyg'; setWorkspaceMode(false); break;
+      case 'mode_preview': state.mode = 'preview'; setWorkspaceMode(false); break;
+      case 'new_note': $('btn-new-note').click(); break;
+      case 'new_todo': $('btn-td-new-file').click(); break;
+      case 'open_todos': openTodoFile(state.activeTodoFile || state.todoFiles[0] || 'MiD.todo.md'); break;
+      case 'toggle_ai': $('btn-ai-toggle').click(); break;
+      case 'toggle_theme': $('btn-theme').click(); break;
+      case 'collapse_folders':
+        state.expandedFolders.clear(); saveExpandedFolders(); renderSidebar(); break;
+      case 'refresh': $('btn-refresh').click(); break;
     }
   }
 }
@@ -1348,7 +2070,8 @@ async function openNote(rel, fromTodoRaw = false) {
       state.bodyContent = body;
     }
     state.propsRawMode = false;
-    $('note-path').textContent = rel;
+    expandParentsOf(rel);
+    renderNoteBreadcrumb(rel);
     $('btn-back-todo').classList.toggle('hidden', !isTodoPath(rel));
     setDirty(false);
     setWorkspaceMode(false);
@@ -1844,11 +2567,16 @@ async function loadAll() {
   const [filesRes, tabsRes, tagsRes] = await Promise.all([
     api('/api/files?limit=20000'),
     api('/api/tabs'),
-    api('/api/tags'),
+    api('/api/tags?include_files=1'),
   ]);
   state.files = filesRes.files || [];
+  buildFolderTree(state.files);
   state.tabs = tabsRes.tabs || [];
   state.tags = tagsRes.tags || [];
+  if (state.selectedTag) {
+    const m = state.tags.find((t) => t.tag.toLowerCase() === state.selectedTag.toLowerCase());
+    if (m && Array.isArray(m.files)) state.selectedTagFiles = m.files;
+  }
   state.todoFiles = state.files.filter(isTodoPath);
   if (state.inTodoView) {
     await loadTodos(state.activeTodoFile);
@@ -1881,16 +2609,59 @@ async function runSearch() {
 document.addEventListener('click', (e) => {
   if (!$('ctx-menu').contains(e.target)) closeCtxMenu();
 });
-document.addEventListener('keydown', (e) => {
+// Capture-phase shortcuts so Cmd+P / Ctrl+P / Cmd+K work even when cursor is inside Vditor!
+window.addEventListener('keydown', (e) => {
+  const mod = e.metaKey || e.ctrlKey;
+  const k = e.key.toLowerCase();
+  if (mod && (k === 'p' || k === 'k')) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (state.gotoOpen) closeGotoModal();
+    else openGotoModal('');
+    return;
+  }
   if (e.key === 'Escape') {
+    if (state.gotoOpen) { closeGotoModal(); return; }
     closeCtxMenu();
     $('modal-backdrop').classList.add('hidden');
   }
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+  if (mod && k === 's') {
     e.preventDefault();
     saveActiveNote(false);
   }
+}, true);
+
+$('btn-goto').onclick = () => openGotoModal('');
+$('goto-backdrop').onclick = (e) => { if (e.target === $('goto-backdrop')) closeGotoModal(); };
+$('goto-input').addEventListener('input', () => {
+  state.gotoContentHits = [];
+  rebuildGotoItems(true);
 });
+$('goto-input').addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown' || (e.ctrlKey && e.key.toLowerCase() === 'j')) {
+    e.preventDefault();
+    if (state.gotoItems.length) {
+      state.gotoIdx = (state.gotoIdx + 1) % state.gotoItems.length;
+      renderGotoList();
+    }
+  } else if (e.key === 'ArrowUp' || (e.ctrlKey && e.key.toLowerCase() === 'k')) {
+    e.preventDefault();
+    if (state.gotoItems.length) {
+      state.gotoIdx = (state.gotoIdx - 1 + state.gotoItems.length) % state.gotoItems.length;
+      renderGotoList();
+    }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (state.gotoItems[state.gotoIdx]) executeGotoItem(state.gotoItems[state.gotoIdx]);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeGotoModal();
+  }
+});
+
+$('btn-sb-tree').onclick = () => { state.treeMode = true; renderSidebar(); };
+$('btn-sb-flat').onclick = () => { state.treeMode = false; renderSidebar(); };
+$('btn-sb-collapse').onclick = () => { state.expandedFolders.clear(); saveExpandedFolders(); renderSidebar(); };
 
 $('login-form').onsubmit = async (e) => {
   e.preventDefault();
