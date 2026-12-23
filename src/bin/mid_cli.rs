@@ -14,6 +14,10 @@ use mid_core::config::AppConfig;
 use mid_core::http_client::{http_agent, read_response_string};
 use mid_core::http_server::run_http_server_blocking;
 use mid_core::mcp::run_stdio_server;
+use mid_core::parser::{
+    MdBlock, MdInline, YamlDisplayValue, extract_nested_markdown_blocks_if_table,
+    parse_markdown_blocks, pretty_math_text, split_frontmatter,
+};
 use mid_core::search::fuzzy_score_lower;
 use mid_core::todo::DEFAULT_TODO_FILENAME;
 use mid_core::updater::{
@@ -1146,6 +1150,31 @@ enum FocusPane {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentViewMode {
+    Dual,
+    Preview,
+    Edit,
+}
+
+impl ContentViewMode {
+    fn cycle(self) -> Self {
+        match self {
+            Self::Dual => Self::Preview,
+            Self::Preview => Self::Edit,
+            Self::Edit => Self::Dual,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dual => "DUAL",
+            Self::Preview => "PREVIEW",
+            Self::Edit => "EDIT",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum InputMode {
     Browse,
     Edit,
@@ -1183,6 +1212,7 @@ struct TuiApp {
     connection_title: String,
     sidebar_mode: SidebarMode,
     focus_pane: FocusPane,
+    view_mode: ContentViewMode,
     input_mode: InputMode,
     files: Vec<String>,
     open_tabs: Vec<String>,
@@ -1192,6 +1222,7 @@ struct TuiApp {
     active_note: Option<String>,
     vim: VimBuffer,
     scroll_y: u16,
+    preview_scroll_y: u16,
     // Quick Open (`Ctrl+P`) goto anything overlay
     quick_query: String,
     quick_items: Vec<QuickOpenItem>,
@@ -1199,6 +1230,8 @@ struct TuiApp {
     // Rendered pane rects for mouse hit-testing (click to focus/open/position cursor + wheel scroll)
     sidebar_area: Rect,
     content_area: Rect,
+    editor_area: Rect,
+    preview_area: Rect,
     quick_area: Option<Rect>,
     // Interactive AI Chat panel (`c` to toggle!)
     ai_open: bool,
@@ -1237,6 +1270,7 @@ impl TuiApp {
             connection_title,
             sidebar_mode: SidebarMode::Files,
             focus_pane: FocusPane::Sidebar,
+            view_mode: ContentViewMode::Dual,
             input_mode: InputMode::Browse,
             files,
             open_tabs: Vec::new(),
@@ -1246,11 +1280,14 @@ impl TuiApp {
             active_note: None,
             vim: VimBuffer::from_text("", true),
             scroll_y: 0,
+            preview_scroll_y: 0,
             quick_query: String::new(),
             quick_items: Vec::new(),
             quick_state: ListState::default(),
             sidebar_area: Rect::default(),
             content_area: Rect::default(),
+            editor_area: Rect::default(),
+            preview_area: Rect::default(),
             quick_area: None,
             ai_open: false,
             ai_session_id: String::new(),
@@ -1362,6 +1399,9 @@ impl TuiApp {
         let mut results: Vec<QuickOpenItem> = Vec::new();
 
         let actions: &[(&'static str, &'static str)] = &[
+            ("view_dual", "View: Dual Column (Editor + Preview)"),
+            ("view_preview", "View: Markdown Preview Only"),
+            ("view_edit", "View: Editor Only"),
             ("new_note", "New Note…"),
             ("new_todo", "New Todo…"),
             ("search", "Full-text Content Search (/)"),
@@ -1504,6 +1544,21 @@ impl TuiApp {
                 }
             }
             QuickOpenKind::Action(act) => match act {
+                "view_dual" => {
+                    self.view_mode = ContentViewMode::Dual;
+                    self.ai_open = false;
+                    self.status_msg = "View mode: Dual (Editor + Markdown Preview)".to_string();
+                }
+                "view_preview" => {
+                    self.view_mode = ContentViewMode::Preview;
+                    self.ai_open = false;
+                    self.status_msg = "View mode: Markdown Preview".to_string();
+                }
+                "view_edit" => {
+                    self.view_mode = ContentViewMode::Edit;
+                    self.ai_open = false;
+                    self.status_msg = "View mode: Editor".to_string();
+                }
                 "new_note" => {
                     self.input_mode = InputMode::NewNoteInput;
                     self.prompt_buf.clear();
@@ -1580,10 +1635,17 @@ impl TuiApp {
         if self.ai_open {
             let next = (self.ai_scroll_y as isize + delta).max(0) as u16;
             self.ai_scroll_y = next;
+        } else if self.view_mode == ContentViewMode::Preview {
+            let next = (self.preview_scroll_y as isize + delta).max(0) as u16;
+            self.preview_scroll_y = next;
         } else {
             let max_y = self.vim.lines.len().saturating_sub(1) as isize;
             let next = (self.scroll_y as isize + delta).clamp(0, max_y) as u16;
             self.scroll_y = next;
+            if self.view_mode == ContentViewMode::Dual {
+                let pnext = (self.preview_scroll_y as isize + delta).max(0) as u16;
+                self.preview_scroll_y = pnext;
+            }
         }
     }
 
@@ -1593,6 +1655,7 @@ impl TuiApp {
                 self.active_note = Some(rel_path.to_string());
                 self.vim = VimBuffer::from_text(&content, true);
                 self.scroll_y = 0;
+                self.preview_scroll_y = 0;
                 self.status_msg = format!("Opened {}", rel_path);
             }
             Err(err) => {
@@ -1665,6 +1728,9 @@ impl TuiApp {
             return;
         }
         self.ai_open = false;
+        if self.view_mode == ContentViewMode::Preview {
+            self.view_mode = ContentViewMode::Dual;
+        }
         self.focus_pane = FocusPane::Content;
         self.input_mode = InputMode::Edit;
         self.vim.mode = if start_insert {
@@ -1750,7 +1816,16 @@ impl TuiApp {
                 self.clamp_selection();
             }
             VimCommandResult::Message(msg) => self.status_msg = msg,
-            VimCommandResult::SwitchMode(_) | VimCommandResult::None => {
+            VimCommandResult::SwitchMode(m) => {
+                self.view_mode = match m {
+                    "view" => ContentViewMode::Preview,
+                    "dual" => ContentViewMode::Dual,
+                    "edit" => ContentViewMode::Edit,
+                    _ => self.view_mode.cycle(),
+                };
+                self.status_msg = format!("View mode: {}", self.view_mode.label());
+            }
+            VimCommandResult::None => {
                 if !self.vim.status_hint.is_empty() {
                     self.status_msg = self.vim.status_hint.clone();
                 }
@@ -1789,6 +1864,10 @@ impl TuiApp {
                     }
                 } else if in_rect(self.sidebar_area) {
                     self.move_selection(-3);
+                } else if !self.ai_open && in_rect(self.preview_area) {
+                    self.preview_scroll_y = self.preview_scroll_y.saturating_sub(3);
+                } else if !self.ai_open && in_rect(self.editor_area) {
+                    self.scroll_y = self.scroll_y.saturating_sub(3);
                 } else if in_rect(self.content_area) {
                     self.scroll_content(-3);
                 }
@@ -1802,6 +1881,11 @@ impl TuiApp {
                     }
                 } else if in_rect(self.sidebar_area) {
                     self.move_selection(3);
+                } else if !self.ai_open && in_rect(self.preview_area) {
+                    self.preview_scroll_y = self.preview_scroll_y.saturating_add(3);
+                } else if !self.ai_open && in_rect(self.editor_area) {
+                    let max_y = self.vim.lines.len().saturating_sub(1) as u16;
+                    self.scroll_y = self.scroll_y.saturating_add(3).min(max_y);
                 } else if in_rect(self.content_area) {
                     self.scroll_content(3);
                 }
@@ -1846,9 +1930,9 @@ impl TuiApp {
                     }
                 } else if in_rect(self.content_area) {
                     self.focus_pane = FocusPane::Content;
-                    if !self.ai_open && self.active_note.is_some() {
-                        let inner_top = self.content_area.y.saturating_add(1);
-                        let inner_left = self.content_area.x.saturating_add(1);
+                    if !self.ai_open && self.active_note.is_some() && in_rect(self.editor_area) {
+                        let inner_top = self.editor_area.y.saturating_add(1);
+                        let inner_left = self.editor_area.x.saturating_add(1);
                         let target_row = self.scroll_y as usize
                             + row.saturating_sub(inner_top) as usize;
                         // 5-char line number gutter `"  12 "`
@@ -1860,10 +1944,17 @@ impl TuiApp {
                         self.vim.set_cursor(clamped_row, target_col);
                         if self.input_mode != InputMode::Edit {
                             self.status_msg = format!(
-                                "Content focused (Ln {}) — j/k scroll, e/i Vim edit, Ctrl+P goto, Tab sidebar",
+                                "Editor focused (Ln {}) — j/k scroll, e/i Vim edit, v switch Dual/Preview/Edit",
                                 clamped_row + 1
                             );
                         }
+                    } else if !self.ai_open && in_rect(self.preview_area) {
+                        if self.input_mode == InputMode::Edit {
+                            self.input_mode = InputMode::Browse;
+                        }
+                        self.status_msg =
+                            "Preview focused — wheel or j/k scroll, v switch Dual/Preview/Edit, e/i Vim edit"
+                                .to_string();
                     } else if self.ai_open {
                         self.status_msg =
                             "AI Chat focused — j/k/wheel scroll, i ask, c close".to_string();
@@ -2177,12 +2268,22 @@ fn run_tui_loop(
                             app.ai_scroll_y = 0;
                         } else {
                             app.scroll_y = 0;
+                            app.preview_scroll_y = 0;
                         }
                     }
                     KeyCode::Char('G') if app.focus_pane == FocusPane::Content => {
                         if !app.ai_open {
                             app.scroll_y = app.vim.lines.len().saturating_sub(10) as u16;
+                            app.preview_scroll_y = app.vim.lines.len().saturating_sub(10) as u16;
                         }
+                    }
+                    KeyCode::Char('v') => {
+                        app.ai_open = false;
+                        app.view_mode = app.view_mode.cycle();
+                        app.status_msg = format!(
+                            "View mode: {} (v cycles Dual / Preview / Edit)",
+                            app.view_mode.label()
+                        );
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => match app.focus_pane {
                         FocusPane::Sidebar => {
@@ -2331,6 +2432,13 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         ),
         Span::raw(" "),
         Span::styled(
+            format!(" {} [v] ", app.view_mode.label()),
+            Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
             &app.connection_title,
             Style::default()
                 .fg(Color::Reset)
@@ -2458,8 +2566,10 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         .highlight_symbol("▸ ");
     f.render_stateful_widget(sidebar, body[0], &mut app.list_state);
 
-    // Right pane: either AI Chat panel (`c`) or Note Viewer / Vim Editor
+    // Right pane: AI Chat (`c`) OR Dual / Preview / Edit Markdown workspace!
     if app.ai_open {
+        app.editor_area = Rect::default();
+        app.preview_area = Rect::default();
         let model_disp = if app.ai_model.is_empty() {
             "default"
         } else {
@@ -2471,6 +2581,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
             model_disp,
             app.ai_sessions.len()
         );
+        let max_w = body[1].width.saturating_sub(4) as usize;
         let mut chat_lines: Vec<Line> = Vec::new();
         if app.ai_messages.is_empty() {
             chat_lines.push(Line::from(Span::styled(
@@ -2521,12 +2632,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                             )));
                         }
                     }
-                    for l in msg.content.lines() {
-                        chat_lines.push(Line::from(Span::styled(
-                            format!("  {}", l),
-                            Style::default().fg(Color::Reset),
-                        )));
-                    }
+                    chat_lines.extend(render_markdown_to_tui_lines(&msg.content, max_w));
                 }
                 chat_lines.push(Line::from(""));
             }
@@ -2548,112 +2654,165 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
             .wrap(Wrap { trim: false });
         f.render_widget(chat_widget, body[1]);
     } else {
-        let note_title = app
-            .active_note
-            .as_deref()
-            .map(|p| {
-                format!(
-                    " {}{}{} [Ln {}, Col {}] ",
-                    if content_focused { "● " } else { "" },
-                    p,
-                    if app.vim.dirty { " •" } else { "" },
-                    app.vim.row + 1,
-                    app.vim.col + 1
-                )
-            })
-            .unwrap_or_else(|| " MiD Viewer ".to_string());
-
         let is_editing = app.input_mode == InputMode::Edit;
-        let styled_lines: Vec<Line> = app
-            .vim
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(idx, line)| {
-                let is_cur = (is_editing || content_focused) && idx == app.vim.row;
-                let is_vis = is_editing && app.vim.is_line_visually_selected(idx);
-                let num = Span::styled(
-                    format!("{:>4} ", idx + 1),
-                    if is_cur {
+        let (ed_rect, pv_rect) = match app.view_mode {
+            ContentViewMode::Edit => (body[1], Rect::default()),
+            ContentViewMode::Preview => (Rect::default(), body[1]),
+            ContentViewMode::Dual => {
+                let split = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .split(body[1]);
+                (split[0], split[1])
+            }
+        };
+        app.editor_area = ed_rect;
+        app.preview_area = pv_rect;
+
+        if ed_rect.width > 0 {
+            let note_title = app
+                .active_note
+                .as_deref()
+                .map(|p| {
+                    format!(
+                        " {}{}{} [Ln {}, Col {}] ",
+                        if content_focused { "● " } else { "" },
+                        p,
+                        if app.vim.dirty { " •" } else { "" },
+                        app.vim.row + 1,
+                        app.vim.col + 1
+                    )
+                })
+                .unwrap_or_else(|| " MiD Editor ".to_string());
+
+            let styled_lines: Vec<Line> = app
+                .vim
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(idx, line)| {
+                    let is_cur = (is_editing || content_focused) && idx == app.vim.row;
+                    let is_vis = is_editing && app.vim.is_line_visually_selected(idx);
+                    let num = Span::styled(
+                        format!("{:>4} ", idx + 1),
+                        if is_cur {
+                            Style::default()
+                                .fg(Color::Blue)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().add_modifier(Modifier::DIM)
+                        },
+                    );
+                    let trimmed = line.trim_start();
+                    let mut text_style = if trimmed.starts_with('#') {
                         Style::default()
                             .fg(Color::Blue)
                             .add_modifier(Modifier::BOLD)
+                    } else if trimmed.starts_with('>') {
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::ITALIC)
+                    } else if trimmed.starts_with("```") || trimmed.starts_with("$$") {
+                        Style::default().fg(Color::Magenta)
+                    } else if trimmed.starts_with("- [x]") || trimmed.starts_with("- [X]") {
+                        Style::default().add_modifier(Modifier::DIM | Modifier::CROSSED_OUT)
                     } else {
-                        Style::default().add_modifier(Modifier::DIM)
-                    },
-                );
-                let trimmed = line.trim_start();
-                let mut text_style = if trimmed.starts_with('#') {
-                    Style::default()
-                        .fg(Color::Blue)
-                        .add_modifier(Modifier::BOLD)
-                } else if trimmed.starts_with('>') {
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::ITALIC)
-                } else if trimmed.starts_with("```") || trimmed.starts_with("$$") {
-                    Style::default().fg(Color::Magenta)
-                } else if trimmed.starts_with("- [x]") || trimmed.starts_with("- [X]") {
-                    Style::default().add_modifier(Modifier::DIM | Modifier::CROSSED_OUT)
-                } else {
-                    // Use terminal's native default foreground (crisp black on light, crisp white on dark!)
-                    Style::default().fg(Color::Reset)
-                };
-                if is_vis {
-                    text_style = Style::default().bg(Color::Blue).fg(Color::White);
-                }
-
-                if is_editing && idx == app.vim.row {
-                    let b = char_to_byte_idx(line, app.vim.col);
-                    let before = &line[..b];
-                    let mut chars = line[b..].chars();
-                    let ch = chars
-                        .next()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| " ".to_string());
-                    let after = chars.as_str();
-                    let cursor_style = match app.vim.mode {
-                        VimMode::Insert => Style::default().fg(Color::Black).bg(Color::Green),
-                        _ => Style::default().add_modifier(Modifier::REVERSED),
+                        Style::default().fg(Color::Reset)
                     };
-                    Line::from(vec![
-                        num,
-                        Span::styled(before.to_string(), text_style),
-                        Span::styled(ch, cursor_style),
-                        Span::styled(after.to_string(), text_style),
-                    ])
-                } else {
-                    Line::from(vec![num, Span::styled(line.clone(), text_style)])
+                    if is_vis {
+                        text_style = Style::default().bg(Color::Blue).fg(Color::White);
+                    }
+
+                    if is_editing && idx == app.vim.row {
+                        let b = char_to_byte_idx(line, app.vim.col);
+                        let before = &line[..b];
+                        let mut chars = line[b..].chars();
+                        let ch = chars
+                            .next()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| " ".to_string());
+                        let after = chars.as_str();
+                        let cursor_style = match app.vim.mode {
+                            VimMode::Insert => Style::default().fg(Color::Black).bg(Color::Green),
+                            _ => Style::default().add_modifier(Modifier::REVERSED),
+                        };
+                        Line::from(vec![
+                            num,
+                            Span::styled(before.to_string(), text_style),
+                            Span::styled(ch, cursor_style),
+                            Span::styled(after.to_string(), text_style),
+                        ])
+                    } else {
+                        Line::from(vec![num, Span::styled(line.clone(), text_style)])
+                    }
+                })
+                .collect();
+
+            let editor_border = if is_editing {
+                match app.vim.mode {
+                    VimMode::Insert => Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                    VimMode::Visual => Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                    _ => active_border,
                 }
-            })
-            .collect();
+            } else if content_focused {
+                active_border
+            } else {
+                inactive_border
+            };
 
-        let editor_border = if is_editing {
-            match app.vim.mode {
-                VimMode::Insert => Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-                VimMode::Visual => Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-                _ => active_border,
-            }
-        } else if content_focused {
-            active_border
-        } else {
-            inactive_border
-        };
+            let editor = Paragraph::new(styled_lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(note_title)
+                        .border_style(editor_border),
+                )
+                .scroll((app.scroll_y, 0))
+                .wrap(Wrap { trim: false });
+            f.render_widget(editor, ed_rect);
+        }
 
-        let editor = Paragraph::new(styled_lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(note_title)
-                    .border_style(editor_border),
-            )
-            .scroll((app.scroll_y, 0))
-            .wrap(Wrap { trim: false });
-        f.render_widget(editor, body[1]);
+        if pv_rect.width > 0 {
+            let preview_title = match app.view_mode {
+                ContentViewMode::Preview => app
+                    .active_note
+                    .as_deref()
+                    .map(|p| {
+                        format!(
+                            " {}Preview: {}{} [v:Dual/Edit] ",
+                            if content_focused { "● " } else { "" },
+                            p,
+                            if app.vim.dirty { " •" } else { "" }
+                        )
+                    })
+                    .unwrap_or_else(|| " Markdown Preview ".to_string()),
+                _ => " Preview [v:Mode] ".to_string(),
+            };
+            let raw_doc = app.vim.to_text();
+            let pv_lines = render_markdown_to_tui_lines(
+                &raw_doc,
+                pv_rect.width.saturating_sub(3) as usize,
+            );
+            let pv_border = if content_focused && app.view_mode == ContentViewMode::Preview {
+                active_border
+            } else {
+                inactive_border
+            };
+            let preview = Paragraph::new(pv_lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(preview_title)
+                        .border_style(pv_border),
+                )
+                .scroll((app.preview_scroll_y, 0))
+                .wrap(Wrap { trim: false });
+            f.render_widget(preview, pv_rect);
+        }
     }
 
     // 3. Bottom status / prompt / Vim command bar
@@ -2726,7 +2885,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " | ^P:Goto  Tab:Pane  e/i:Vim  /:Search  c:AI  f:Files  t:Tabs  T:Todos  q:Quit",
+                " | ^P:Goto  v:Dual/Prev/Edit  Tab:Pane  e/i:Vim  /:Search  c:AI  q:Quit",
                 Style::default().add_modifier(Modifier::DIM),
             ),
         ]),
@@ -2833,6 +2992,351 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(vert[1])[1]
 }
 
+/// Render Markdown (with YAML frontmatter, rich inline typography, Unicode box-drawing tables,
+/// framed code blocks, math, and nested fenced tables) into adaptive light/dark Ratatui `Line`s.
+fn render_markdown_to_tui_lines(raw: &str, max_width: usize) -> Vec<Line<'static>> {
+    let rule_w = max_width.clamp(16, 72);
+    let mut out: Vec<Line<'static>> = Vec::new();
+
+    let (fm_opt, body) = split_frontmatter(raw);
+    if let Some(fm) = fm_opt {
+        if !fm.fields.is_empty() {
+            out.push(Line::from(Span::styled(
+                format!("╭─ Properties {}", "─".repeat(rule_w.saturating_sub(14))),
+                Style::default().add_modifier(Modifier::DIM),
+            )));
+            for f in &fm.fields {
+                let val_str = match &f.value {
+                    YamlDisplayValue::Scalar(s) => s.clone(),
+                    YamlDisplayValue::List(vs) => vs.join(", "),
+                };
+                out.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().add_modifier(Modifier::DIM)),
+                    Span::styled(
+                        format!("{}: ", f.key),
+                        Style::default()
+                            .fg(Color::Blue)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(val_str, Style::default().fg(Color::Reset)),
+                ]));
+            }
+            out.push(Line::from(Span::styled(
+                format!("╰{}", "─".repeat(rule_w.saturating_sub(1))),
+                Style::default().add_modifier(Modifier::DIM),
+            )));
+            out.push(Line::from(""));
+        }
+    }
+
+    let blocks = parse_markdown_blocks(body);
+    append_tui_md_blocks(&mut out, &blocks, rule_w, true);
+    if out.is_empty() {
+        out.push(Line::from(Span::styled(
+            "(empty note)",
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+    out
+}
+
+fn append_tui_md_blocks(
+    out: &mut Vec<Line<'static>>,
+    blocks: &[MdBlock],
+    rule_w: usize,
+    allow_nested_fenced_table: bool,
+) {
+    for block in blocks {
+        match block {
+            MdBlock::Heading { level, text } => {
+                let prefix = match level {
+                    1 => "",
+                    2 => "",
+                    3 => "▪ ",
+                    _ => "· ",
+                };
+                let color = if *level <= 2 { Color::Blue } else { Color::Magenta };
+                out.push(Line::from(Span::styled(
+                    format!("{}{}", prefix, text),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                )));
+                if *level == 1 {
+                    let uw = tui_display_width(text).clamp(6, rule_w);
+                    out.push(Line::from(Span::styled(
+                        "═".repeat(uw),
+                        Style::default().fg(Color::Blue).add_modifier(Modifier::DIM),
+                    )));
+                } else if *level == 2 {
+                    let uw = tui_display_width(text).clamp(6, rule_w);
+                    out.push(Line::from(Span::styled(
+                        "─".repeat(uw),
+                        Style::default().add_modifier(Modifier::DIM),
+                    )));
+                }
+                out.push(Line::from(""));
+            }
+            MdBlock::Paragraph(inlines) => {
+                out.push(Line::from(render_tui_inlines(inlines, false)));
+                out.push(Line::from(""));
+            }
+            MdBlock::ListItem {
+                depth,
+                ordered,
+                checked,
+                inlines,
+                ..
+            } => {
+                let indent = "  ".repeat(*depth);
+                let (bullet, bullet_style, strike) = if let Some(done) = checked {
+                    if *done {
+                        (
+                            "☑ ".to_string(),
+                            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                            true,
+                        )
+                    } else {
+                        ("☐ ".to_string(), Style::default().fg(Color::Blue), false)
+                    }
+                } else if let Some(n) = ordered {
+                    (
+                        format!("{}. ", n),
+                        Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD),
+                        false,
+                    )
+                } else {
+                    ("• ".to_string(), Style::default().fg(Color::Blue), false)
+                };
+                let mut spans = vec![Span::raw(indent), Span::styled(bullet, bullet_style)];
+                spans.extend(render_tui_inlines(inlines, strike));
+                out.push(Line::from(spans));
+            }
+            MdBlock::BlockQuote(text) => {
+                for l in text.lines() {
+                    out.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            l.to_string(),
+                            Style::default().fg(Color::Green).add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+                out.push(Line::from(""));
+            }
+            MdBlock::CodeBlock { language, code } => {
+                if allow_nested_fenced_table {
+                    if let Some(nested) = extract_nested_markdown_blocks_if_table(language, code) {
+                        append_tui_md_blocks(out, &nested, rule_w, false);
+                        continue;
+                    }
+                }
+                let lang = if language.trim().is_empty() {
+                    "code"
+                } else {
+                    language.trim()
+                };
+                let hdr_fill = rule_w.saturating_sub(lang.len() + 5).max(4);
+                out.push(Line::from(Span::styled(
+                    format!("╭─ {} {}", lang, "─".repeat(hdr_fill)),
+                    Style::default().fg(Color::Magenta).add_modifier(Modifier::DIM),
+                )));
+                for l in code.lines() {
+                    out.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(Color::Magenta).add_modifier(Modifier::DIM)),
+                        Span::styled(l.to_string(), Style::default().fg(Color::Reset)),
+                    ]));
+                }
+                out.push(Line::from(Span::styled(
+                    format!("╰{}", "─".repeat(rule_w.saturating_sub(1).max(6))),
+                    Style::default().fg(Color::Magenta).add_modifier(Modifier::DIM),
+                )));
+                out.push(Line::from(""));
+            }
+            MdBlock::MathBlock(tex) => {
+                out.push(Line::from(Span::styled(
+                    format!("╭─ math {}", "─".repeat(rule_w.saturating_sub(8).max(4))),
+                    Style::default().fg(Color::Blue).add_modifier(Modifier::DIM),
+                )));
+                for l in pretty_math_text(tex).lines() {
+                    out.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(Color::Blue).add_modifier(Modifier::DIM)),
+                        Span::styled(
+                            l.to_string(),
+                            Style::default().fg(Color::Blue).add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+                out.push(Line::from(Span::styled(
+                    format!("╰{}", "─".repeat(rule_w.saturating_sub(1).max(6))),
+                    Style::default().fg(Color::Blue).add_modifier(Modifier::DIM),
+                )));
+                out.push(Line::from(""));
+            }
+            MdBlock::Table { headers, rows } => {
+                render_tui_table(out, headers, rows);
+                out.push(Line::from(""));
+            }
+            MdBlock::ThematicBreak => {
+                out.push(Line::from(Span::styled(
+                    "─".repeat(rule_w),
+                    Style::default().add_modifier(Modifier::DIM),
+                )));
+                out.push(Line::from(""));
+            }
+            MdBlock::Image { alt, path } => {
+                let lbl = if alt.is_empty() {
+                    format!("🖼 [Image] ({})", path)
+                } else {
+                    format!("🖼 [{}] ({})", alt, path)
+                };
+                out.push(Line::from(Span::styled(
+                    lbl,
+                    Style::default().fg(Color::Magenta).add_modifier(Modifier::ITALIC),
+                )));
+                out.push(Line::from(""));
+            }
+        }
+    }
+}
+
+fn render_tui_inlines(inlines: &[MdInline], strike_all: bool) -> Vec<Span<'static>> {
+    let mut spans = Vec::with_capacity(inlines.len());
+    let base = if strike_all {
+        Style::default().add_modifier(Modifier::DIM | Modifier::CROSSED_OUT)
+    } else {
+        Style::default().fg(Color::Reset)
+    };
+    for inline in inlines {
+        match inline {
+            MdInline::Text(s) => spans.push(Span::styled(s.clone(), base)),
+            MdInline::Strong(s) => {
+                spans.push(Span::styled(s.clone(), base.add_modifier(Modifier::BOLD)))
+            }
+            MdInline::Emphasis(s) => {
+                spans.push(Span::styled(s.clone(), base.add_modifier(Modifier::ITALIC)))
+            }
+            MdInline::Strikethrough(s) => spans.push(Span::styled(
+                s.clone(),
+                Style::default().add_modifier(Modifier::DIM | Modifier::CROSSED_OUT),
+            )),
+            MdInline::Code(s) => spans.push(Span::styled(
+                format!(" {} ", s),
+                Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            )),
+            MdInline::Math(tex) => spans.push(Span::styled(
+                pretty_math_text(tex),
+                Style::default().fg(Color::Blue).add_modifier(Modifier::ITALIC),
+            )),
+            MdInline::Link { text, .. } => spans.push(Span::styled(
+                text.clone(),
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::UNDERLINED),
+            )),
+            MdInline::WikiLink { target, alias } => spans.push(Span::styled(
+                if alias.is_empty() {
+                    format!("[[{}]]", target)
+                } else {
+                    alias.clone()
+                },
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            MdInline::Tag(tag) => spans.push(Span::styled(
+                tag.clone(),
+                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            )),
+        }
+    }
+    spans
+}
+
+fn tui_display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| {
+            let cp = c as u32;
+            // CJK Unified Ideographs, Hiragana/Katakana, Hangul, Fullwidth punctuation
+            if (0x1100..=0x115F).contains(&cp)
+                || (0x2E80..=0xA4CF).contains(&cp)
+                || (0xAC00..=0xD7A3).contains(&cp)
+                || (0xF900..=0xFAFF).contains(&cp)
+                || (0xFE10..=0xFE6F).contains(&cp)
+                || (0xFF00..=0xFF60).contains(&cp)
+                || (0x20000..=0x2FFFD).contains(&cp)
+            {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+fn pad_cell(s: &str, width: usize) -> String {
+    let w = tui_display_width(s);
+    if w >= width {
+        s.to_string()
+    } else {
+        format!("{}{}", s, " ".repeat(width - w))
+    }
+}
+
+fn render_tui_table(out: &mut Vec<Line<'static>>, headers: &[String], rows: &[Vec<String>]) {
+    let cols = headers
+        .len()
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+    if cols == 0 {
+        return;
+    }
+    let mut widths = vec![3usize; cols];
+    for (ci, h) in headers.iter().enumerate() {
+        widths[ci] = widths[ci].max(tui_display_width(h));
+    }
+    for row in rows {
+        for (ci, cell) in row.iter().enumerate() {
+            if ci < cols {
+                widths[ci] = widths[ci].max(tui_display_width(cell));
+            }
+        }
+    }
+
+    let border_style = Style::default().add_modifier(Modifier::DIM);
+    let make_rule = |l: &str, m: &str, r: &str| {
+        let segs: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+        Line::from(Span::styled(format!("{}{}{}", l, segs.join(m), r), border_style))
+    };
+
+    out.push(make_rule("┌", "┬", "┐"));
+    if !headers.is_empty() {
+        let mut spans = vec![Span::styled("│", border_style)];
+        for ci in 0..cols {
+            let h = headers.get(ci).map(|s| s.as_str()).unwrap_or("");
+            spans.push(Span::styled(
+                format!(" {} ", pad_cell(h, widths[ci])),
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled("│", border_style));
+        }
+        out.push(Line::from(spans));
+        out.push(make_rule("├", "┼", "┤"));
+    }
+    for row in rows {
+        let mut spans = vec![Span::styled("│", border_style)];
+        for ci in 0..cols {
+            let c = row.get(ci).map(|s| s.as_str()).unwrap_or("");
+            spans.push(Span::styled(
+                format!(" {} ", pad_cell(c, widths[ci])),
+                Style::default().fg(Color::Reset),
+            ));
+            spans.push(Span::styled("│", border_style));
+        }
+        out.push(Line::from(spans));
+    }
+    out.push(make_rule("└", "┴", "┘"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2885,5 +3389,20 @@ mod tests {
         assert!(fuzzy_score_lower("adb", "Android/adb environment.md").is_some());
         assert!(fuzzy_score_lower("dump", "Android/Android C 获取进程名与dump stack.md").is_some());
         assert!(fuzzy_score_lower("进程", "Android/Android C 获取进程名与dump stack.md").is_some());
+    }
+
+    #[test]
+    fn renders_markdown_with_tables_and_frontmatter_for_tui() {
+        let md = "---\ntitle: 测试\ntags: [rust]\n---\n# 标题\n\n**加粗** 与 `code`\n\n| 名称 | 状态 |\n| --- | --- |\n| 同步 | 完成 |\n";
+        let lines = render_markdown_to_tui_lines(md, 60);
+        let joined: String = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Properties"));
+        assert!(joined.contains("标题"));
+        assert!(joined.contains("┌"));
+        assert!(joined.contains("同步"));
     }
 }
