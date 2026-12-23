@@ -308,7 +308,7 @@ impl PreviewSelection {
     }
 }
 
-pub const RICH_EDITOR_MAX_LINES: usize = 800;
+pub const RICH_EDITOR_MAX_LINES: usize = 2000;
 
 pub struct OpenTab {
     pub rel_path: String,
@@ -5285,6 +5285,13 @@ impl MiDWorkspace {
                 } else if self.tabs[idx].buffer.row != prev_row {
                     self.close_slash_menu();
                     self.tabs[idx].scroll_cursor_into_view();
+                }
+                if self.tabs[idx].buffer.status_hint.starts_with("Yanked")
+                    && !self.tabs[idx].buffer.register.is_empty()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.tabs[idx].buffer.register.clone(),
+                    ));
                 }
                 match res {
                     VimCommandResult::None => {}

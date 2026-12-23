@@ -449,12 +449,12 @@ impl MiDWorkspace {
         let tab = &self.tabs[tab_idx];
         let total_lines = tab.buffer.lines.len();
         let is_md = tab.kind == NoteKind::Markdown;
-        let use_rich_merged = is_md && total_lines <= RICH_EDITOR_MAX_LINES;
+        let use_wrapping_editor = total_lines <= RICH_EDITOR_MAX_LINES;
         let scroll_handle = tab.scroll_handle.clone();
         let rich_scroll_handle = tab.editor_scroll_handle.clone();
         let is_dual = has_right_border;
 
-        let editor_body: AnyElement = if use_rich_merged {
+        let editor_body: AnyElement = if use_wrapping_editor {
             let is_focused = self.input_focus == InputFocus::Editor;
             let buf = &tab.buffer;
             let cursor_color = match buf.mode {
@@ -464,18 +464,23 @@ impl MiDWorkspace {
                 VimMode::Command => t.vim_command,
             };
 
-            // Detect GFM tables for visual interactive editing (no raw pipe wrestling!)
-            let tables = find_table_blocks(&buf.lines);
+            // Detect GFM tables for visual interactive editing (Markdown only)
+            let tables = if is_md {
+                find_table_blocks(&buf.lines)
+            } else {
+                Vec::new()
+            };
             let mut row_items: Vec<AnyElement> = Vec::with_capacity(total_lines);
             let mut r = 0usize;
             while r < total_lines {
-                // Hide raw YAML frontmatter lines while Property Editor card is open
+                // Hide raw YAML frontmatter lines while Property Editor card is open (Markdown only)
                 let syn = tab
                     .cached_line_syntax
                     .get(r)
                     .copied()
                     .unwrap_or(LineSyntaxKind::Normal);
-                if !self.yaml_collapsed
+                if is_md
+                    && !self.yaml_collapsed
                     && matches!(
                         syn,
                         LineSyntaxKind::FrontmatterFence | LineSyntaxKind::FrontmatterKey
@@ -487,21 +492,25 @@ impl MiDWorkspace {
                 }
 
                 // Render Markdown tables using our visual interactive Table Editor
-                if let Some(tbl) = tables.iter().find(|tb| tb.start_row == r) {
-                    let editing_this_table = self
-                        .table_edit_cell
-                        .is_some_and(|(s, _, _)| s == tbl.start_row);
-                    let cursor_inside_raw =
-                        !is_merged && !editing_this_table && buf.row >= tbl.start_row && buf.row <= tbl.end_row;
-                    if !cursor_inside_raw {
-                        row_items.push(self.render_visual_table_editor(tab_idx, tbl, cx));
-                        r = tbl.end_row + 1;
-                        continue;
+                if is_md {
+                    if let Some(tbl) = tables.iter().find(|tb| tb.start_row == r) {
+                        let editing_this_table = self
+                            .table_edit_cell
+                            .is_some_and(|(s, _, _)| s == tbl.start_row);
+                        let cursor_inside_raw = !is_merged
+                            && !editing_this_table
+                            && buf.row >= tbl.start_row
+                            && buf.row <= tbl.end_row;
+                        if !cursor_inside_raw {
+                            row_items.push(self.render_visual_table_editor(tab_idx, tbl, cx));
+                            r = tbl.end_row + 1;
+                            continue;
+                        }
                     }
                 }
 
                 // In Merged Live mode, group multi-line `$$ ... $$` math blocks when cursor is outside
-                if is_merged && buf.lines[r].trim() == "$$" {
+                if is_md && is_merged && buf.lines[r].trim() == "$$" {
                     if let Some(close_r) = ((r + 1)..total_lines)
                         .find(|&j| buf.lines[j].trim() == "$$")
                     {
@@ -550,8 +559,9 @@ impl MiDWorkspace {
                 row_items.push(self.render_rich_editor_line(
                     tab_idx,
                     r,
+                    is_md,
                     is_focused,
-                    is_merged,
+                    is_merged && is_md,
                     cursor_color,
                     cx,
                 ));
@@ -575,7 +585,7 @@ impl MiDWorkspace {
                         cx.notify();
                     }
                 }))
-                .px(px(if is_dual { 18.0 } else { 36.0 }))
+                .px(px(if is_dual || !is_md { 18.0 } else { 36.0 }))
                 .py(px(16.0))
                 .child(
                     div()
@@ -583,8 +593,8 @@ impl MiDWorkspace {
                         .flex_col()
                         .w_full()
                         .min_w_0()
-                        .when(!is_dual, |el| el.max_w(px(820.0)).mx_auto())
-                        .gap(px(if is_merged { 4.0 } else { 2.0 }))
+                        .when(!is_dual && is_md, |el| el.max_w(px(820.0)).mx_auto())
+                        .gap(px(if is_merged && is_md { 4.0 } else { 2.0 }))
                         .children(row_items),
                 )
                 .into_any_element()
@@ -653,6 +663,7 @@ impl MiDWorkspace {
                                 t,
                                 px(16.0),
                                 anchor,
+                                None,
                             )
                         } else {
                             let hl = build_editor_inline_highlights(line, syntax, is_md, t);
@@ -1186,6 +1197,7 @@ impl MiDWorkspace {
         &self,
         tab_idx: usize,
         row_idx: usize,
+        is_md: bool,
         is_focused: bool,
         is_merged: bool,
         cursor_color: Rgba,
@@ -1199,44 +1211,57 @@ impl MiDWorkspace {
             .get(row_idx)
             .map(|s| s.as_str())
             .unwrap_or("");
-        let syntax = tab
-            .cached_line_syntax
-            .get(row_idx)
-            .copied()
-            .unwrap_or(LineSyntaxKind::Normal);
+        let syntax = if is_md {
+            tab.cached_line_syntax
+                .get(row_idx)
+                .copied()
+                .unwrap_or(LineSyntaxKind::Normal)
+        } else {
+            LineSyntaxKind::Normal
+        };
         let is_cur = row_idx == buf.row;
         let is_vis = buf.is_line_visually_selected(row_idx);
 
-        let is_code = matches!(syntax, LineSyntaxKind::CodeFence | LineSyntaxKind::CodeBody);
-        let is_math = syntax == LineSyntaxKind::MathBlock;
-        let is_fm = matches!(
-            syntax,
-            LineSyntaxKind::FrontmatterFence | LineSyntaxKind::FrontmatterKey
-        );
-        let is_quote = syntax == LineSyntaxKind::BlockQuote;
-        let is_rule = syntax == LineSyntaxKind::Rule;
+        let is_code =
+            is_md && matches!(syntax, LineSyntaxKind::CodeFence | LineSyntaxKind::CodeBody);
+        let is_math = is_md && syntax == LineSyntaxKind::MathBlock;
+        let is_fm = is_md
+            && matches!(
+                syntax,
+                LineSyntaxKind::FrontmatterFence | LineSyntaxKind::FrontmatterKey
+            );
+        let is_quote = is_md && syntax == LineSyntaxKind::BlockQuote;
+        let is_rule = is_md && syntax == LineSyntaxKind::Rule;
 
-        let caret_height = match syntax {
-            LineSyntaxKind::Heading(1) => px(24.0),
-            LineSyntaxKind::Heading(2) => px(20.0),
-            LineSyntaxKind::Heading(3) => px(18.0),
-            _ => px(16.0),
+        let caret_height = if is_md {
+            match syntax {
+                LineSyntaxKind::Heading(1) => px(24.0),
+                LineSyntaxKind::Heading(2) => px(20.0),
+                LineSyntaxKind::Heading(3) => px(18.0),
+                _ => px(16.0),
+            }
+        } else {
+            px(16.0)
         };
 
-        let base_color = match syntax {
-            LineSyntaxKind::Heading(_) => t.text_primary,
-            LineSyntaxKind::CodeFence | LineSyntaxKind::CodeBody => t.syntax_code,
-            LineSyntaxKind::MathBlock => t.accent_primary,
-            LineSyntaxKind::FrontmatterFence => t.text_muted,
-            LineSyntaxKind::FrontmatterKey => t.syntax_meta,
-            LineSyntaxKind::BlockQuote => t.syntax_quote,
-            LineSyntaxKind::CheckboxDone => t.text_muted,
-            LineSyntaxKind::Rule => t.text_muted,
-            _ => t.text_primary,
+        let base_color = if !is_md {
+            t.text_primary
+        } else {
+            match syntax {
+                LineSyntaxKind::Heading(_) => t.text_primary,
+                LineSyntaxKind::CodeFence | LineSyntaxKind::CodeBody => t.syntax_code,
+                LineSyntaxKind::MathBlock => t.accent_primary,
+                LineSyntaxKind::FrontmatterFence => t.text_muted,
+                LineSyntaxKind::FrontmatterKey => t.syntax_meta,
+                LineSyntaxKind::BlockQuote => t.syntax_quote,
+                LineSyntaxKind::CheckboxDone => t.text_muted,
+                LineSyntaxKind::Rule => t.text_muted,
+                _ => t.text_primary,
+            }
         };
 
         // Check for inline image preview on image embed lines
-        let inline_img_path = if syntax == LineSyntaxKind::ImageEmbed {
+        let inline_img_path = if is_md && syntax == LineSyntaxKind::ImageEmbed {
             extract_line_image_ref(line).and_then(|ref_str| {
                 tab.cached_image_paths
                     .get(&ref_str)
@@ -1248,21 +1273,22 @@ impl MiDWorkspace {
             None
         };
 
-        // Render text content:
-        // 1) Active cursor line with caret/IME
+        // Render text content (all soft-wrapping!):
+        // 1) Active cursor line with caret/Vim block cursor/IME & click-to-place cursor
         // 2) Horizontal rule
-        // 3) In Merged Live mode: clean rendered preview line (stripped markers, pretty math, clickable checkboxes!)
-        // 4) In Edit/Dual mode: rich StyledText with inline Markdown syntax highlights
+        // 3) In Merged Live mode: clean rendered preview line
+        // 4) In Edit/Dual/Plaintext mode: soft-wrapping StyledText with exact click-to-cursor placement
         let line_el: AnyElement = if is_cur && is_focused {
             render_active_line_with_inline_styles(
                 line,
                 syntax,
-                true,
+                is_md,
                 buf,
                 cursor_color,
                 t,
                 caret_height,
                 self.ime_anchor_bounds.clone(),
+                Some((tab_idx, row_idx, cx)),
             )
         } else if is_rule && !is_cur {
             div()
@@ -1275,7 +1301,7 @@ impl MiDWorkspace {
         } else if is_merged && !is_cur && !is_code && !is_fm {
             self.render_merged_preview_line(tab_idx, row_idx, line, syntax, cx)
         } else {
-            let hl = build_editor_inline_highlights(line, syntax, true, t);
+            let hl = build_editor_inline_highlights(line, syntax, is_md, t);
             let display = if line.is_empty() {
                 " ".to_string()
             } else {
@@ -1290,6 +1316,7 @@ impl MiDWorkspace {
 
             div()
                 .flex_1()
+                .w_full()
                 .min_w_0()
                 .cursor_text()
                 .on_mouse_down(
@@ -1318,6 +1345,35 @@ impl MiDWorkspace {
                 )
                 .child(styled)
                 .into_any_element()
+        };
+
+        let line_body: AnyElement = if !is_md {
+            // Plaintext `.txt` mode: clean line-number gutter + full soft-wrapping monospace text
+            div()
+                .flex()
+                .items_start()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .w(px(40.0))
+                        .flex_shrink_0()
+                        .pr(px(10.0))
+                        .text_right()
+                        .font_family("monospace")
+                        .text_xs()
+                        .pt(px(2.0))
+                        .text_color(if is_cur {
+                            t.text_secondary
+                        } else {
+                            t.text_muted
+                        })
+                        .child(format!("{}", row_idx + 1)),
+                )
+                .child(line_el)
+                .into_any_element()
+        } else {
+            line_el
         };
 
         let mut row_div = div()
@@ -1350,10 +1406,11 @@ impl MiDWorkspace {
             .when(!is_cur && !is_vis && is_math, |el| {
                 el.bg(t.bg_elevated).rounded(px(5.0)).font_family("monospace")
             })
-            .when(is_code || is_fm, |el| {
+            .when(!is_md, |el| el.font_family("monospace").text_sm())
+            .when(is_md && (is_code || is_fm), |el| {
                 el.font_family("monospace").text_xs()
             })
-            .when(!is_code && !is_fm, |el| match syntax {
+            .when(is_md && !is_code && !is_fm, |el| match syntax {
                 LineSyntaxKind::Heading(1) => el
                     .text_2xl()
                     .font_weight(FontWeight::BOLD)
@@ -1381,7 +1438,9 @@ impl MiDWorkspace {
                     .pl(px(12.0))
                     .italic()
             })
-            .when(syntax == LineSyntaxKind::CheckboxDone, |el| el.line_through())
+            .when(is_md && syntax == LineSyntaxKind::CheckboxDone, |el| {
+                el.line_through()
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -1400,7 +1459,7 @@ impl MiDWorkspace {
                     cx.notify();
                 }),
             )
-            .child(line_el);
+            .child(line_body);
 
         if let Some(img_path) = inline_img_path {
             row_div = row_div.child(
@@ -3061,7 +3120,72 @@ fn build_merged_clean_text(line: &str, t: Theme) -> (String, Vec<(Range<usize>, 
     (out, hl)
 }
 
+/// Overlay an arbitrary `HighlightStyle` range (e.g. Vim block cursor or CJK IME underline)
+/// onto sorted, non-overlapping `base` highlights for a single soft-wrapping `StyledText`.
+fn merge_overlay_highlight(
+    base: Vec<(Range<usize>, HighlightStyle)>,
+    overlay: Range<usize>,
+    overlay_style: HighlightStyle,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if overlay.start >= overlay.end {
+        return base;
+    }
+    let apply_overlay = |mut dst: HighlightStyle| -> HighlightStyle {
+        if overlay_style.color.is_some() {
+            dst.color = overlay_style.color;
+        }
+        if overlay_style.background_color.is_some() {
+            dst.background_color = overlay_style.background_color;
+        }
+        if overlay_style.font_weight.is_some() {
+            dst.font_weight = overlay_style.font_weight;
+        }
+        if overlay_style.underline.is_some() {
+            dst.underline = overlay_style.underline;
+        }
+        dst
+    };
+
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(base.len() + 3);
+    let mut cursor = overlay.start;
+
+    for (r, style) in base {
+        if r.start >= r.end {
+            continue;
+        }
+        if r.end <= overlay.start {
+            out.push((r, style));
+            continue;
+        }
+        if r.start >= overlay.end {
+            if cursor < overlay.end {
+                out.push((cursor..overlay.end, overlay_style));
+                cursor = overlay.end;
+            }
+            out.push((r, style));
+            continue;
+        }
+        let ov_start = r.start.max(overlay.start);
+        let ov_end = r.end.min(overlay.end);
+        if r.start < overlay.start {
+            out.push((r.start..overlay.start, style));
+        } else if cursor < ov_start {
+            out.push((cursor..ov_start, overlay_style));
+        }
+        out.push((ov_start..ov_end, apply_overlay(style)));
+        cursor = ov_end;
+        if r.end > overlay.end {
+            out.push((overlay.end..r.end, style));
+        }
+    }
+    if cursor < overlay.end {
+        out.push((cursor..overlay.end, overlay_style));
+    }
+    out
+}
+
 /// Split strictly sorted, non-overlapping highlight ranges around a UTF-8 byte boundary `split`.
+#[cfg(test)]
 fn split_highlights_at(
     highlights: &[(Range<usize>, HighlightStyle)],
     split: usize,
@@ -3088,8 +3212,9 @@ fn split_highlights_at(
     (left, right)
 }
 
-/// Render the active cursor line with full live inline Markdown styles, caret/Vim block cursor,
-/// and underlined CJK IME composing text!
+/// Render the active cursor line as ONE SINGLE soft-wrapping `StyledText` with live inline
+/// Markdown styles, Vim block cursor OR pixel-accurate wrapped Insert/Standard vertical caret,
+/// underlined CJK IME composing text, and click-to-place cursor on any wrapped visual line!
 #[allow(clippy::too_many_arguments)]
 fn render_active_line_with_inline_styles(
     line: &str,
@@ -3100,52 +3225,9 @@ fn render_active_line_with_inline_styles(
     t: Theme,
     caret_height: Pixels,
     anchor: Rc<RefCell<Bounds<Pixels>>>,
+    click_ctx: Option<(usize, usize, &mut Context<MiDWorkspace>)>,
 ) -> AnyElement {
     let base_hl = build_editor_inline_highlights(line, syntax, is_md, t);
-
-    // 1. Active CJK IME marked/composing range
-    if let Some(ref marked) = buf.marked_range {
-        let s = clamp_char_boundary(line, marked.start);
-        let e = clamp_char_boundary(line, marked.end).max(s);
-        let before = line[..s].to_string();
-        let composing = line[s..e].to_string();
-        let after = line[e..].to_string();
-        let (left_hl, rest_hl) = split_highlights_at(&base_hl, s);
-        let (_, right_hl) = split_highlights_at(&rest_hl, e - s);
-
-        let before_el = if left_hl.is_empty() {
-            StyledText::new(before)
-        } else {
-            StyledText::new(before).with_highlights(left_hl)
-        };
-        let after_el = if right_hl.is_empty() {
-            StyledText::new(after)
-        } else {
-            StyledText::new(after).with_highlights(right_hl)
-        };
-
-        return div()
-            .relative()
-            .flex()
-            .items_center()
-            .flex_1()
-            .min_w_0()
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .child(track_ime_bounds(anchor))
-            .child(before_el)
-            .child(
-                div()
-                    .underline()
-                    .bg(t.accent_soft)
-                    .text_color(t.text_primary)
-                    .child(composing),
-            )
-            .child(div().w(px(2.0)).h(caret_height).flex_shrink_0().bg(cursor_color))
-            .child(after_el)
-            .into_any_element();
-    }
-
     let char_count = line.chars().count();
     let col = buf.col.min(char_count);
     let byte_col = line
@@ -3154,86 +3236,120 @@ fn render_active_line_with_inline_styles(
         .map(|(b, _)| b)
         .unwrap_or(line.len());
 
-    // 2. Vim Normal / Visual block cursor
-    if buf.vim_enabled && buf.mode != VimMode::Insert {
-        let under_char = line[byte_col..].chars().next();
-        let next_byte = under_char
-            .map(|c| byte_col + c.len_utf8())
-            .unwrap_or(line.len());
-        let under_str = under_char.map(|c| c.to_string()).unwrap_or_else(|| " ".to_string());
-        let before = line[..byte_col].to_string();
-        let after = line[next_byte..].to_string();
-        let (left_hl, rest_hl) = split_highlights_at(&base_hl, byte_col);
-        let (_, right_hl) = split_highlights_at(&rest_hl, next_byte - byte_col);
+    // Append a trailing sentinel space so empty lines keep line height, EOL Vim block cursor
+    // has a cell to highlight, and `position_for_index(line.len())` always lands cleanly!
+    let display_text = format!("{} ", line);
 
-        let before_el = if left_hl.is_empty() {
-            StyledText::new(before)
+    let is_vim_block =
+        buf.marked_range.is_none() && buf.vim_enabled && buf.mode != VimMode::Insert;
+
+    let (highlights, caret_byte): (Vec<(Range<usize>, HighlightStyle)>, Option<usize>) =
+        if let Some(ref marked) = buf.marked_range {
+            let s = clamp_char_boundary(line, marked.start);
+            let e = clamp_char_boundary(line, marked.end).max(s);
+            let hl = merge_overlay_highlight(
+                base_hl,
+                s..e,
+                HighlightStyle {
+                    color: Some(t.text_primary.into()),
+                    background_color: Some(t.accent_soft.into()),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(cursor_color.into()),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                },
+            );
+            (hl, Some(e))
+        } else if is_vim_block {
+            let next_byte = line[byte_col..]
+                .chars()
+                .next()
+                .map(|c| byte_col + c.len_utf8())
+                .unwrap_or(line.len() + 1);
+            let hl = merge_overlay_highlight(
+                base_hl,
+                byte_col..next_byte,
+                HighlightStyle {
+                    color: Some(rgb(0x0d1016).into()),
+                    background_color: Some(cursor_color.into()),
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+            );
+            (hl, None)
         } else {
-            StyledText::new(before).with_highlights(left_hl)
-        };
-        let after_el = if right_hl.is_empty() {
-            StyledText::new(after)
-        } else {
-            StyledText::new(after).with_highlights(right_hl)
+            (base_hl, Some(byte_col))
         };
 
-        return div()
-            .relative()
-            .flex()
-            .items_center()
-            .flex_1()
-            .min_w_0()
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .child(track_ime_bounds(anchor))
-            .child(before_el)
-            .child(
-                div()
-                    .bg(cursor_color)
-                    .text_color(rgb(0x0d1016))
-                    .font_weight(FontWeight::BOLD)
-                    .child(under_str),
+    let styled = if highlights.is_empty() {
+        StyledText::new(display_text)
+    } else {
+        StyledText::new(display_text).with_highlights(highlights)
+    };
+    let layout_for_caret = styled.layout().clone();
+    let layout_for_click = styled.layout().clone();
+    let anchor_for_canvas = anchor.clone();
+    let anchor_byte = caret_byte.unwrap_or(byte_col);
+
+    let mut container = div()
+        .relative()
+        .flex_1()
+        .w_full()
+        .min_w_0()
+        .cursor_text()
+        .child(track_ime_bounds(anchor))
+        .child(styled)
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |_, _, window, _| {
+                    if let Some(pt) = layout_for_caret.position_for_index(anchor_byte) {
+                        let lh = layout_for_caret.line_height();
+                        let ch = caret_height.min(lh);
+                        let y_off = ((lh - ch) * 0.5).max(px(0.0));
+                        let caret_bounds =
+                            Bounds::new(point(pt.x, pt.y + y_off), size(px(2.0), ch));
+                        *anchor_for_canvas.borrow_mut() = caret_bounds;
+                        if caret_byte.is_some() {
+                            window.paint_quad(fill(caret_bounds, cursor_color));
+                        }
+                    }
+                },
             )
-            .child(after_el)
-            .into_any_element();
+            .absolute()
+            .inset_0(),
+        );
+
+    if let Some((tab_idx, row_idx, cx)) = click_ctx {
+        container = container.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.focus_handle.focus(window);
+                this.input_focus = InputFocus::Editor;
+                if let Some(tab) = this.tabs.get_mut(tab_idx) {
+                    tab.preview_selection = None;
+                    if let Some(raw) = tab.buffer.lines.get(row_idx) {
+                        let col = if raw.is_empty() {
+                            0
+                        } else {
+                            let byte_ix =
+                                match layout_for_click.index_for_position(event.position) {
+                                    Ok(ix) | Err(ix) => clamp_char_boundary(raw, ix),
+                                };
+                            raw[..byte_ix].chars().count()
+                        };
+                        tab.buffer.set_cursor(row_idx, col);
+                    }
+                }
+                cx.notify();
+            }),
+        );
     }
 
-    // 3. Insert / Standard vertical caret with live inline highlights on both sides
-    let before = line[..byte_col].to_string();
-    let after = line[byte_col..].to_string();
-    let (left_hl, right_hl) = split_highlights_at(&base_hl, byte_col);
-
-    let before_el = if left_hl.is_empty() {
-        StyledText::new(before)
-    } else {
-        StyledText::new(before).with_highlights(left_hl)
-    };
-    let after_el = if right_hl.is_empty() {
-        StyledText::new(after)
-    } else {
-        StyledText::new(after).with_highlights(right_hl)
-    };
-
-    div()
-        .relative()
-        .flex()
-        .items_center()
-        .flex_1()
-        .min_w_0()
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .child(track_ime_bounds(anchor))
-        .child(before_el)
-        .child(
-            div()
-                .w(px(2.0))
-                .h(caret_height)
-                .flex_shrink_0()
-                .rounded(px(1.0))
-                .bg(cursor_color),
-        )
-        .child(after_el)
-        .into_any_element()
+    container.into_any_element()
 }
 
 #[cfg(test)]

@@ -44,6 +44,27 @@ struct UndoSnapshot {
     col: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingOp {
+    Operator(char),
+    OperatorG(char),
+    TextObj(char, char),
+    Goto,
+    Replace,
+}
+
+impl std::fmt::Display for PendingOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Operator(op) => write!(f, "{}", op),
+            Self::OperatorG(op) => write!(f, "{}g", op),
+            Self::TextObj(op, scope) => write!(f, "{}{}", op, scope),
+            Self::Goto => write!(f, "g"),
+            Self::Replace => write!(f, "r"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VimBuffer {
     pub lines: Vec<String>,
@@ -55,7 +76,7 @@ pub struct VimBuffer {
     pub command_line: String,
     pub marked_range: Option<Range<usize>>,
     pub command_marked_range: Option<Range<usize>>,
-    pub pending_op: Option<char>,
+    pub pending_op: Option<PendingOp>,
     pub register: String,
     pub register_linewise: bool,
     pub dirty: bool,
@@ -682,24 +703,281 @@ impl VimBuffer {
         }
     }
 
+    fn resolve_vim_char(key: &str, key_char: Option<&str>, shift: bool) -> Option<char> {
+        if let Some(ch) = key_char.and_then(|s| s.chars().next()) {
+            return Some(ch);
+        }
+        let mut chars = key.chars();
+        let first = chars.next()?;
+        if chars.next().is_none() {
+            if shift && first.is_ascii_alphabetic() {
+                return Some(first.to_ascii_uppercase());
+            }
+            return Some(first);
+        }
+        None
+    }
+
+    fn char_word_class(c: char) -> u8 {
+        if c.is_whitespace() {
+            0
+        } else if c.is_alphanumeric() || c == '_' {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn next_word_start_in_line(chars: &[char], col: usize) -> usize {
+        let len = chars.len();
+        if col >= len {
+            return len;
+        }
+        let mut i = col;
+        let cls = Self::char_word_class(chars[i]);
+        if cls != 0 {
+            while i < len && Self::char_word_class(chars[i]) == cls {
+                i += 1;
+            }
+        }
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    fn word_end_in_line(chars: &[char], col: usize) -> usize {
+        let len = chars.len();
+        if len == 0 {
+            return 0;
+        }
+        let mut i = col.min(len - 1);
+        if i + 1 < len {
+            i += 1;
+        }
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return len - 1;
+        }
+        let cls = Self::char_word_class(chars[i]);
+        while i + 1 < len && Self::char_word_class(chars[i + 1]) == cls {
+            i += 1;
+        }
+        i
+    }
+
+    fn prev_word_start_in_line(chars: &[char], col: usize) -> usize {
+        if col == 0 || chars.is_empty() {
+            return 0;
+        }
+        let mut i = col.min(chars.len()).saturating_sub(1);
+        while i > 0 && chars[i].is_whitespace() {
+            i -= 1;
+        }
+        let cls = Self::char_word_class(chars[i]);
+        while i > 0 && Self::char_word_class(chars[i - 1]) == cls {
+            i -= 1;
+        }
+        i
+    }
+
+    fn apply_charwise_operator(&mut self, op: char, start_col: usize, end_col: usize) {
+        let len = self.line_char_len(self.row);
+        let s_col = start_col.min(len);
+        let e_col = end_col.min(len);
+        if s_col >= e_col {
+            if op == 'c' {
+                self.mode = VimMode::Insert;
+            }
+            return;
+        }
+        let s_byte = Self::char_to_byte_idx(&self.lines[self.row], s_col);
+        let e_byte = Self::char_to_byte_idx(&self.lines[self.row], e_col);
+        let text = self.lines[self.row][s_byte..e_byte].to_string();
+        self.register = text;
+        self.register_linewise = false;
+
+        match op {
+            'y' => {
+                self.status_hint = "Yanked".to_string();
+            }
+            'd' => {
+                self.push_undo();
+                self.lines[self.row].replace_range(s_byte..e_byte, "");
+                self.col = s_col;
+                self.mark_mutated();
+                self.clamp_cursor();
+            }
+            'c' => {
+                self.push_undo();
+                self.lines[self.row].replace_range(s_byte..e_byte, "");
+                self.col = s_col;
+                self.mode = VimMode::Insert;
+                self.mark_mutated();
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_linewise_operator(&mut self, op: char, row_a: usize, row_b: usize) {
+        let max_row = self.lines.len().saturating_sub(1);
+        let start = row_a.min(row_b).min(max_row);
+        let end = row_a.max(row_b).min(max_row);
+        let count = end - start + 1;
+        self.register = self.lines[start..=end].join("\n");
+        self.register_linewise = true;
+
+        match op {
+            'y' => {
+                self.status_hint = format!("Yanked {} line(s)", count);
+            }
+            'd' => {
+                self.push_undo();
+                self.lines.drain(start..=end);
+                if self.lines.is_empty() {
+                    self.lines.push(String::new());
+                }
+                self.row = start.min(self.lines.len() - 1);
+                self.col = 0;
+                self.mark_mutated();
+                self.clamp_cursor();
+            }
+            'c' => {
+                self.push_undo();
+                self.lines.drain(start..=end);
+                self.lines.insert(start, String::new());
+                self.row = start;
+                self.col = 0;
+                self.mode = VimMode::Insert;
+                self.mark_mutated();
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_text_object(&mut self, op: char, scope: char, target: char) {
+        let chars: Vec<char> = self.lines[self.row].chars().collect();
+        let len = chars.len();
+        if len == 0 {
+            return;
+        }
+        let col = self.col.min(len - 1);
+
+        if target == 'w' {
+            let cls = Self::char_word_class(chars[col]);
+            let mut s = col;
+            while s > 0 && Self::char_word_class(chars[s - 1]) == cls {
+                s -= 1;
+            }
+            let mut e = col + 1;
+            while e < len && Self::char_word_class(chars[e]) == cls {
+                e += 1;
+            }
+            if scope == 'a' {
+                let mut e2 = e;
+                while e2 < len && chars[e2].is_whitespace() {
+                    e2 += 1;
+                }
+                if e2 > e {
+                    e = e2;
+                } else {
+                    while s > 0 && chars[s - 1].is_whitespace() {
+                        s -= 1;
+                    }
+                }
+            }
+            self.apply_charwise_operator(op, s, e);
+            return;
+        }
+
+        let pair = match target {
+            '"' => Some(('"', '"')),
+            '\'' => Some(('\'', '\'')),
+            '`' => Some(('`', '`')),
+            '(' | ')' | 'b' => Some(('(', ')')),
+            '[' | ']' => Some(('[', ']')),
+            '{' | '}' | 'B' => Some(('{', '}')),
+            '<' | '>' => Some(('<', '>')),
+            _ => None,
+        };
+        let Some((open_ch, close_ch)) = pair else {
+            return;
+        };
+
+        let found = if open_ch == close_ch {
+            let positions: Vec<usize> = chars
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &c)| if c == open_ch { Some(i) } else { None })
+                .collect();
+            positions
+                .chunks_exact(2)
+                .find(|p| p[0] <= col && col <= p[1])
+                .or_else(|| positions.chunks_exact(2).find(|p| p[0] >= col))
+                .map(|p| (p[0], p[1]))
+        } else {
+            let mut open_idx = None;
+            let mut depth = 0usize;
+            for i in (0..=col).rev() {
+                if chars[i] == close_ch && i != col {
+                    depth += 1;
+                } else if chars[i] == open_ch {
+                    if depth == 0 {
+                        open_idx = Some(i);
+                        break;
+                    } else {
+                        depth -= 1;
+                    }
+                }
+            }
+            open_idx.and_then(|oi| {
+                let mut d = 0usize;
+                for j in (oi + 1)..len {
+                    if chars[j] == open_ch {
+                        d += 1;
+                    } else if chars[j] == close_ch {
+                        if d == 0 {
+                            return Some((oi, j));
+                        }
+                        d -= 1;
+                    }
+                }
+                None
+            })
+        };
+
+        if let Some((oi, ci)) = found {
+            if scope == 'a' {
+                self.apply_charwise_operator(op, oi, ci + 1);
+            } else {
+                self.apply_charwise_operator(op, oi + 1, ci);
+            }
+        }
+    }
+
     fn handle_normal_key(
         &mut self,
         key: &str,
         key_char: Option<&str>,
         ctrl: bool,
-        _shift: bool,
+        shift: bool,
     ) -> VimCommandResult {
         if ctrl {
             match key {
                 "d" => {
+                    self.pending_op = None;
                     self.row = (self.row + 12).min(self.lines.len().saturating_sub(1));
                     self.clamp_cursor();
                 }
                 "u" => {
+                    self.pending_op = None;
                     self.row = self.row.saturating_sub(12);
                     self.clamp_cursor();
                 }
                 "r" => {
+                    self.pending_op = None;
                     self.redo();
                 }
                 "c" | "[" => {
@@ -713,20 +991,24 @@ impl VimBuffer {
         // Arrow keys work in normal mode too
         match key {
             "left" => {
+                self.pending_op = None;
                 self.col = self.col.saturating_sub(1);
                 return VimCommandResult::None;
             }
             "right" => {
+                self.pending_op = None;
                 self.col += 1;
                 self.clamp_cursor();
                 return VimCommandResult::None;
             }
             "up" => {
+                self.pending_op = None;
                 self.row = self.row.saturating_sub(1);
                 self.clamp_cursor();
                 return VimCommandResult::None;
             }
             "down" => {
+                self.pending_op = None;
                 if self.row + 1 < self.lines.len() {
                     self.row += 1;
                 }
@@ -740,55 +1022,142 @@ impl VimBuffer {
             _ => {}
         }
 
-        let Some(ch_str) = key_char else {
-            return VimCommandResult::None;
-        };
-        let Some(ch) = ch_str.chars().next() else {
+        let Some(ch) = Self::resolve_vim_char(key, key_char, shift) else {
             return VimCommandResult::None;
         };
 
-        // Handle two-key Vim commands (dd, yy, gg, cc)
-        if let Some(op) = self.pending_op.take() {
-            match (op, ch) {
-                ('d', 'd') => {
-                    self.delete_current_line();
+        // Handle multi-key Vim commands: operators (d/c/y + motion/textobj), gg, r<ch>
+        if let Some(pending) = self.pending_op.take() {
+            match pending {
+                PendingOp::Goto => {
+                    if ch == 'g' {
+                        self.row = 0;
+                        self.col = 0;
+                        self.clamp_cursor();
+                    }
                     return VimCommandResult::None;
                 }
-                ('y', 'y') => {
-                    self.register = self.lines[self.row].clone();
-                    self.register_linewise = true;
-                    self.status_hint = "Yanked line".to_string();
-                    return VimCommandResult::None;
-                }
-                ('g', 'g') => {
-                    self.row = 0;
-                    self.col = 0;
-                    self.clamp_cursor();
-                    return VimCommandResult::None;
-                }
-                ('c', 'c') => {
-                    self.push_undo();
-                    self.register = self.lines[self.row].clone();
-                    self.register_linewise = true;
-                    self.lines[self.row].clear();
-                    self.col = 0;
-                    self.mode = VimMode::Insert;
-                    self.mark_mutated();
-                    return VimCommandResult::None;
-                }
-                ('r', rep) => {
+                PendingOp::Replace => {
                     let len = self.line_char_len(self.row);
                     if self.col < len {
                         self.push_undo();
                         let line = &mut self.lines[self.row];
                         let s = Self::char_to_byte_idx(line, self.col);
                         let e = Self::char_to_byte_idx(line, self.col + 1);
-                        line.replace_range(s..e, &rep.to_string());
+                        line.replace_range(s..e, &ch.to_string());
                         self.mark_mutated();
                     }
                     return VimCommandResult::None;
                 }
-                _ => return VimCommandResult::None,
+                PendingOp::OperatorG(op) => {
+                    if ch == 'g' {
+                        self.apply_linewise_operator(op, self.row, 0);
+                    }
+                    return VimCommandResult::None;
+                }
+                PendingOp::TextObj(op, scope) => {
+                    self.apply_text_object(op, scope, ch);
+                    return VimCommandResult::None;
+                }
+                PendingOp::Operator(op) => {
+                    if ch == op {
+                        // dd, cc, yy
+                        self.apply_linewise_operator(op, self.row, self.row);
+                        return VimCommandResult::None;
+                    }
+                    match ch {
+                        'g' => {
+                            self.pending_op = Some(PendingOp::OperatorG(op));
+                            return VimCommandResult::None;
+                        }
+                        'i' | 'a' => {
+                            self.pending_op = Some(PendingOp::TextObj(op, ch));
+                            return VimCommandResult::None;
+                        }
+                        'w' => {
+                            let chars: Vec<char> = self.lines[self.row].chars().collect();
+                            let end = if op == 'c' && !chars.is_empty() && self.col < chars.len() {
+                                // Standard Vim: `cw` acts like `ce` when on a non-whitespace word
+                                let cls = Self::char_word_class(chars[self.col]);
+                                if cls == 0 {
+                                    Self::next_word_start_in_line(&chars, self.col)
+                                } else {
+                                    let mut e = self.col;
+                                    while e < chars.len() && Self::char_word_class(chars[e]) == cls {
+                                        e += 1;
+                                    }
+                                    e
+                                }
+                            } else {
+                                Self::next_word_start_in_line(&chars, self.col)
+                            };
+                            self.apply_charwise_operator(op, self.col, end);
+                            return VimCommandResult::None;
+                        }
+                        'e' => {
+                            let chars: Vec<char> = self.lines[self.row].chars().collect();
+                            if !chars.is_empty() {
+                                let end = Self::word_end_in_line(&chars, self.col) + 1;
+                                self.apply_charwise_operator(op, self.col, end);
+                            }
+                            return VimCommandResult::None;
+                        }
+                        'b' => {
+                            let chars: Vec<char> = self.lines[self.row].chars().collect();
+                            let start = Self::prev_word_start_in_line(&chars, self.col);
+                            self.apply_charwise_operator(op, start, self.col);
+                            return VimCommandResult::None;
+                        }
+                        '$' => {
+                            let len = self.line_char_len(self.row);
+                            self.apply_charwise_operator(op, self.col, len);
+                            return VimCommandResult::None;
+                        }
+                        '0' => {
+                            self.apply_charwise_operator(op, 0, self.col);
+                            return VimCommandResult::None;
+                        }
+                        '^' => {
+                            let first = self.lines[self.row]
+                                .chars()
+                                .position(|c| !c.is_whitespace())
+                                .unwrap_or(0);
+                            let (s, e) = if first <= self.col {
+                                (first, self.col)
+                            } else {
+                                (self.col, first)
+                            };
+                            self.apply_charwise_operator(op, s, e);
+                            return VimCommandResult::None;
+                        }
+                        'l' => {
+                            let end = (self.col + 1).min(self.line_char_len(self.row));
+                            self.apply_charwise_operator(op, self.col, end);
+                            return VimCommandResult::None;
+                        }
+                        'h' => {
+                            let start = self.col.saturating_sub(1);
+                            self.apply_charwise_operator(op, start, self.col);
+                            return VimCommandResult::None;
+                        }
+                        'j' => {
+                            let next = (self.row + 1).min(self.lines.len().saturating_sub(1));
+                            self.apply_linewise_operator(op, self.row, next);
+                            return VimCommandResult::None;
+                        }
+                        'k' => {
+                            let prev = self.row.saturating_sub(1);
+                            self.apply_linewise_operator(op, prev, self.row);
+                            return VimCommandResult::None;
+                        }
+                        'G' => {
+                            let last = self.lines.len().saturating_sub(1);
+                            self.apply_linewise_operator(op, self.row, last);
+                            return VimCommandResult::None;
+                        }
+                        _ => return VimCommandResult::None,
+                    }
+                }
             }
         }
 
@@ -827,8 +1196,14 @@ impl VimBuffer {
                 self.row = self.lines.len().saturating_sub(1);
                 self.clamp_cursor();
             }
-            'g' | 'd' | 'y' | 'c' | 'r' => {
-                self.pending_op = Some(ch);
+            'g' => {
+                self.pending_op = Some(PendingOp::Goto);
+            }
+            'd' | 'y' | 'c' => {
+                self.pending_op = Some(PendingOp::Operator(ch));
+            }
+            'r' => {
+                self.pending_op = Some(PendingOp::Replace);
             }
             'i' => {
                 self.mode = VimMode::Insert;
@@ -916,8 +1291,13 @@ impl VimBuffer {
                 if !self.register.is_empty() {
                     self.push_undo();
                     if self.register_linewise {
-                        self.row += 1;
-                        self.lines.insert(self.row, self.register.clone());
+                        let reg_lines: Vec<String> =
+                            self.register.split('\n').map(|s| s.to_string()).collect();
+                        let insert_at = self.row + 1;
+                        for (i, rl) in reg_lines.into_iter().enumerate() {
+                            self.lines.insert(insert_at + i, rl);
+                        }
+                        self.row = insert_at;
                         self.col = 0;
                     } else {
                         let len = self.line_char_len(self.row);
@@ -935,7 +1315,13 @@ impl VimBuffer {
                 if !self.register.is_empty() {
                     self.push_undo();
                     if self.register_linewise {
-                        self.lines.insert(self.row, self.register.clone());
+                        let reg_lines: Vec<String> =
+                            self.register.split('\n').map(|s| s.to_string()).collect();
+                        let insert_at = self.row;
+                        for (i, rl) in reg_lines.into_iter().enumerate() {
+                            self.lines.insert(insert_at + i, rl);
+                        }
+                        self.row = insert_at;
                         self.col = 0;
                     } else {
                         let line = &mut self.lines[self.row];
@@ -948,10 +1334,12 @@ impl VimBuffer {
             }
             'u' => self.undo(),
             'v' | 'V' => {
+                self.pending_op = None;
                 self.mode = VimMode::Visual;
                 self.visual_anchor = Some((self.row, self.col));
             }
             ':' => {
+                self.pending_op = None;
                 self.mode = VimMode::Command;
                 self.command_line.clear();
             }
@@ -966,16 +1354,95 @@ impl VimBuffer {
         key: &str,
         key_char: Option<&str>,
         ctrl: bool,
-        _shift: bool,
+        shift: bool,
     ) -> VimCommandResult {
         if key == "escape" || (ctrl && (key == "[" || key == "c")) {
+            self.pending_op = None;
             self.mode = VimMode::Normal;
             self.visual_anchor = None;
+            self.clamp_cursor();
             return VimCommandResult::None;
         }
-        let Some(ch) = key_char.and_then(|s| s.chars().next()) else {
+        if ctrl {
+            self.pending_op = None;
+            match key {
+                "d" => {
+                    self.row = (self.row + 12).min(self.lines.len().saturating_sub(1));
+                    self.clamp_cursor();
+                }
+                "u" => {
+                    self.row = self.row.saturating_sub(12);
+                    self.clamp_cursor();
+                }
+                _ => {}
+            }
+            return VimCommandResult::None;
+        }
+        match key {
+            "left" => {
+                self.pending_op = None;
+                self.col = self.col.saturating_sub(1);
+                return VimCommandResult::None;
+            }
+            "right" => {
+                self.pending_op = None;
+                self.col += 1;
+                self.clamp_cursor();
+                return VimCommandResult::None;
+            }
+            "up" => {
+                self.pending_op = None;
+                self.row = self.row.saturating_sub(1);
+                self.clamp_cursor();
+                return VimCommandResult::None;
+            }
+            "down" => {
+                self.pending_op = None;
+                if self.row + 1 < self.lines.len() {
+                    self.row += 1;
+                }
+                self.clamp_cursor();
+                return VimCommandResult::None;
+            }
+            "home" => {
+                self.pending_op = None;
+                self.col = 0;
+                return VimCommandResult::None;
+            }
+            "end" => {
+                self.pending_op = None;
+                self.col = self.line_char_len(self.row).saturating_sub(1);
+                return VimCommandResult::None;
+            }
+            "pageup" => {
+                self.pending_op = None;
+                self.row = self.row.saturating_sub(15);
+                self.clamp_cursor();
+                return VimCommandResult::None;
+            }
+            "pagedown" => {
+                self.pending_op = None;
+                self.row = (self.row + 15).min(self.lines.len().saturating_sub(1));
+                self.clamp_cursor();
+                return VimCommandResult::None;
+            }
+            _ => {}
+        }
+
+        let Some(ch) = Self::resolve_vim_char(key, key_char, shift) else {
             return VimCommandResult::None;
         };
+
+        // Handle two-key Visual motion `gg` (jump to top while extending selection!)
+        if let Some(PendingOp::Goto) = self.pending_op.take() {
+            if ch == 'g' {
+                self.row = 0;
+                self.col = 0;
+                self.clamp_cursor();
+            }
+            return VimCommandResult::None;
+        }
+
         match ch {
             'h' => self.col = self.col.saturating_sub(1),
             'l' => {
@@ -992,36 +1459,92 @@ impl VimBuffer {
                 }
                 self.clamp_cursor();
             }
+            '0' => self.col = 0,
+            '^' => {
+                self.col = self.lines[self.row]
+                    .chars()
+                    .position(|c| !c.is_whitespace())
+                    .unwrap_or(0);
+            }
+            '$' => {
+                self.col = self.line_char_len(self.row).saturating_sub(1);
+            }
+            'w' => self.move_word_forward(),
+            'b' => self.move_word_backward(),
+            'e' => self.move_word_end(),
+            'G' => {
+                self.row = self.lines.len().saturating_sub(1);
+                self.clamp_cursor();
+            }
+            'g' => {
+                self.pending_op = Some(PendingOp::Goto);
+            }
+            'o' => {
+                if let Some((ar, ac)) = self.visual_anchor {
+                    self.visual_anchor = Some((self.row, self.col));
+                    self.row = ar;
+                    self.col = ac;
+                    self.clamp_cursor();
+                }
+            }
+            'v' | 'V' => {
+                self.mode = VimMode::Normal;
+                self.visual_anchor = None;
+                self.clamp_cursor();
+            }
             'y' => {
                 if let Some((ar, _)) = self.visual_anchor {
-                    let (start, end) = if ar <= self.row {
-                        (ar, self.row)
-                    } else {
-                        (self.row, ar)
-                    };
-                    self.register = self.lines[start..=end].join("\n");
-                    self.register_linewise = true;
-                    self.status_hint = format!("Yanked {} line(s)", end - start + 1);
+                    self.apply_linewise_operator('y', ar, self.row);
                 }
                 self.mode = VimMode::Normal;
                 self.visual_anchor = None;
             }
             'd' | 'x' => {
                 if let Some((ar, _)) = self.visual_anchor {
-                    self.push_undo();
+                    self.apply_linewise_operator('d', ar, self.row);
+                }
+                self.mode = VimMode::Normal;
+                self.visual_anchor = None;
+                self.clamp_cursor();
+            }
+            'c' => {
+                if let Some((ar, _)) = self.visual_anchor {
+                    self.apply_linewise_operator('c', ar, self.row);
+                }
+                self.visual_anchor = None;
+            }
+            '>' => {
+                if let Some((ar, _)) = self.visual_anchor {
                     let (start, end) = if ar <= self.row {
                         (ar, self.row)
                     } else {
                         (self.row, ar)
                     };
-                    self.register = self.lines[start..=end].join("\n");
-                    self.register_linewise = true;
-                    self.lines.drain(start..=end);
-                    if self.lines.is_empty() {
-                        self.lines.push(String::new());
+                    self.push_undo();
+                    for r in start..=end.min(self.lines.len().saturating_sub(1)) {
+                        self.lines[r].insert_str(0, "  ");
                     }
-                    self.row = start.min(self.lines.len() - 1);
-                    self.col = 0;
+                    self.mark_mutated();
+                }
+                self.mode = VimMode::Normal;
+                self.visual_anchor = None;
+                self.clamp_cursor();
+            }
+            '<' => {
+                if let Some((ar, _)) = self.visual_anchor {
+                    let (start, end) = if ar <= self.row {
+                        (ar, self.row)
+                    } else {
+                        (self.row, ar)
+                    };
+                    self.push_undo();
+                    for r in start..=end.min(self.lines.len().saturating_sub(1)) {
+                        if self.lines[r].starts_with("  ") {
+                            self.lines[r].drain(..2);
+                        } else if self.lines[r].starts_with(' ') || self.lines[r].starts_with('\t') {
+                            self.lines[r].remove(0);
+                        }
+                    }
                     self.mark_mutated();
                 }
                 self.mode = VimMode::Normal;
@@ -1086,33 +1609,17 @@ impl VimBuffer {
         }
     }
 
-    fn delete_current_line(&mut self) {
-        self.push_undo();
-        self.register = self.lines.remove(self.row);
-        self.register_linewise = true;
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
-        self.row = self.row.min(self.lines.len() - 1);
-        self.col = 0;
-        self.mark_mutated();
-        self.clamp_cursor();
-    }
-
     fn move_word_forward(&mut self) {
         let chars: Vec<char> = self.lines[self.row].chars().collect();
-        let mut i = self.col;
-        while i < chars.len() && !chars[i].is_whitespace() {
-            i += 1;
-        }
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i < chars.len() {
-            self.col = i;
+        let next = Self::next_word_start_in_line(&chars, self.col);
+        if next < chars.len() {
+            self.col = next;
         } else if self.row + 1 < self.lines.len() {
             self.row += 1;
-            self.col = 0;
+            self.col = self.lines[self.row]
+                .chars()
+                .position(|c| !c.is_whitespace())
+                .unwrap_or(0);
         }
         self.clamp_cursor();
     }
@@ -1126,27 +1633,13 @@ impl VimBuffer {
             }
             return;
         }
-        let mut i = self.col.saturating_sub(1);
-        while i > 0 && chars.get(i).is_some_and(|c| c.is_whitespace()) {
-            i -= 1;
-        }
-        while i > 0 && chars.get(i - 1).is_some_and(|c| !c.is_whitespace()) {
-            i -= 1;
-        }
-        self.col = i;
+        self.col = Self::prev_word_start_in_line(&chars, self.col);
     }
 
     fn move_word_end(&mut self) {
         let chars: Vec<char> = self.lines[self.row].chars().collect();
-        let mut i = self.col + 1;
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        while i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
-            i += 1;
-        }
-        if i < chars.len() {
-            self.col = i;
+        if !chars.is_empty() {
+            self.col = Self::word_end_in_line(&chars, self.col);
         }
         self.clamp_cursor();
     }
@@ -1272,5 +1765,64 @@ mod tests {
         assert_eq!(buf.mode, VimMode::Command);
         buf.handle_key("c", Some("c"), true, false);
         assert_eq!(buf.mode, VimMode::Normal);
+    }
+
+    #[test]
+    fn vim_operators_dw_cw_diw_quotes_and_visual_gg_g_select() {
+        // 1. dw deletes word + trailing space; cw changes word preserving space
+        let mut buf = VimBuffer::from_text("alpha beta gamma", true);
+        buf.handle_key("d", Some("d"), false, false);
+        buf.handle_key("w", Some("w"), false, false);
+        assert_eq!(buf.lines[0], "beta gamma");
+
+        buf.handle_key("c", Some("c"), false, false);
+        buf.handle_key("w", Some("w"), false, false);
+        assert_eq!(buf.mode, VimMode::Insert);
+        assert_eq!(buf.lines[0], " gamma");
+        buf.handle_key("escape", None, false, false);
+
+        // 2. diw and ci"
+        let mut buf2 = VimBuffer::from_text("say \"hello world\" now", true);
+        buf2.set_cursor(0, 8);
+        buf2.handle_key("d", Some("d"), false, false);
+        buf2.handle_key("i", Some("i"), false, false);
+        buf2.handle_key("\"", Some("\""), false, true);
+        assert_eq!(buf2.lines[0], "say \"\" now");
+
+        // 3. Visual mode G selects to bottom, gg selects to top, d/y/p work multi-line!
+        let mut buf3 = VimBuffer::from_text("L1\nL2\nL3\nL4", true);
+        buf3.set_cursor(1, 0);
+        buf3.handle_key("v", Some("v"), false, false);
+        assert_eq!(buf3.mode, VimMode::Visual);
+        buf3.handle_key("g", Some("G"), false, true);
+        assert_eq!(buf3.row, 3);
+        assert!(!buf3.is_line_visually_selected(0));
+        assert!(buf3.is_line_visually_selected(1));
+        assert!(buf3.is_line_visually_selected(2));
+        assert!(buf3.is_line_visually_selected(3));
+
+        // Visual gg selects from anchor(1) up to top(0)
+        buf3.handle_key("g", Some("g"), false, false);
+        buf3.handle_key("g", Some("g"), false, false);
+        assert_eq!(buf3.row, 0);
+        assert!(buf3.is_line_visually_selected(0));
+        assert!(buf3.is_line_visually_selected(1));
+        assert!(!buf3.is_line_visually_selected(2));
+
+        // Visual G again, then yank & paste multi-line cleanly
+        buf3.handle_key("g", Some("G"), false, true);
+        buf3.handle_key("y", Some("y"), false, false);
+        assert_eq!(buf3.mode, VimMode::Normal);
+        assert_eq!(buf3.register, "L2\nL3\nL4");
+
+        // dG deletes from row 1 to bottom
+        buf3.set_cursor(1, 0);
+        buf3.handle_key("d", Some("d"), false, false);
+        buf3.handle_key("g", Some("G"), false, true);
+        assert_eq!(buf3.lines, vec!["L1"]);
+
+        // p pastes all 3 lines cleanly as separate lines!
+        buf3.handle_key("p", Some("p"), false, false);
+        assert_eq!(buf3.lines, vec!["L1", "L2", "L3", "L4"]);
     }
 }
