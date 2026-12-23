@@ -171,10 +171,12 @@ impl MiDWorkspace {
             )
             // 2. Collapsible auto-fetched Model Picker dropdown
             .when(self.ai_model_picker_open, |el| {
+                let list_h = ((self.ai_models.len() as f32) * 26.0 + 10.0).clamp(38.0, 200.0);
                 el.child(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_shrink_0()
                         .rounded(px(9.0))
                         .bg(t.bg_canvas)
                         .border_1()
@@ -228,8 +230,13 @@ impl MiDWorkspace {
                                 .id("ai-model-list-scroll")
                                 .flex()
                                 .flex_col()
-                                .max_h(px(176.0))
+                                .w_full()
+                                .h(px(list_h))
                                 .overflow_y_scroll()
+                                .track_scroll(&self.ai_model_scroll_handle)
+                                .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                                    cx.stop_propagation();
+                                }))
                                 .p(px(4.0))
                                 .gap(px(2.0))
                                 .when(
@@ -237,6 +244,7 @@ impl MiDWorkspace {
                                     |d| {
                                         d.child(
                                             div()
+                                                .flex_shrink_0()
                                                 .px(px(7.0))
                                                 .py(px(5.0))
                                                 .text_size(px(11.0))
@@ -253,8 +261,9 @@ impl MiDWorkspace {
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .flex_shrink_0()
+                                        .h(px(24.0))
                                         .px(px(7.0))
-                                        .py(px(4.5))
                                         .rounded(px(5.0))
                                         .cursor_pointer()
                                         .text_size(px(11.0))
@@ -273,7 +282,14 @@ impl MiDWorkspace {
                                             this.ai_model_picker_open = false;
                                             cx.notify();
                                         }))
-                                        .child(div().flex_1().min_w_0().truncate().child(m.clone()))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .whitespace_nowrap()
+                                                .child(m.clone()),
+                                        )
                                         .when(active, |d| d.child("✓"))
                                 })),
                         ),

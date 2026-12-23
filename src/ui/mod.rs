@@ -693,6 +693,9 @@ pub struct MiDWorkspace {
     pub ai_models: Vec<String>,
     pub ai_models_loading: bool,
     pub ai_model_picker_open: bool,
+    pub ai_model_scroll_handle: ScrollHandle,
+    pub settings_model_dropdown_open: bool,
+    pub settings_model_scroll_handle: ScrollHandle,
     pub ai_input: TextInputState,
     pub ai_loading: bool,
     pub ai_selection: Option<(usize, PreviewSelection)>,
@@ -906,6 +909,9 @@ impl MiDWorkspace {
             ai_models: Vec::new(),
             ai_models_loading: false,
             ai_model_picker_open: false,
+            ai_model_scroll_handle: ScrollHandle::new(),
+            settings_model_dropdown_open: false,
+            settings_model_scroll_handle: ScrollHandle::new(),
             ai_input: TextInputState::new_multiline(""),
             ai_loading: false,
             ai_selection: None,
@@ -1710,6 +1716,7 @@ impl MiDWorkspace {
     pub fn toggle_settings(&mut self) {
         if self.settings_open {
             self.settings_open = false;
+            self.settings_model_dropdown_open = false;
         } else {
             self.palette_open = false;
             self.search_open = false;
@@ -6546,6 +6553,57 @@ impl MiDWorkspace {
                                                 ),
                                             ))
                                             .child(
+                                                // Dropdown toggle button for selecting from fetched models
+                                                div()
+                                                    .id("settings-model-dropdown-btn")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(8.0))
+                                                    .py(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .rounded(px(7.0))
+                                                    .border_1()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .when(self.settings_model_dropdown_open, |d| {
+                                                        d.bg(t.accent_soft)
+                                                            .border_color(t.accent_primary)
+                                                            .text_color(t.accent_primary)
+                                                    })
+                                                    .when(!self.settings_model_dropdown_open, |d| {
+                                                        d.bg(t.bg_sidebar)
+                                                            .border_color(t.border_subtle)
+                                                            .hover(|s| s.bg(t.bg_hover))
+                                                            .text_color(t.text_secondary)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.settings_model_dropdown_open =
+                                                            !this.settings_model_dropdown_open;
+                                                        if this.settings_model_dropdown_open
+                                                            && this.ai_models.is_empty()
+                                                            && !this.ai_models_loading
+                                                        {
+                                                            this.commit_settings_inputs();
+                                                            this.fetch_ai_models(cx);
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .when(!self.ai_models.is_empty(), |d| {
+                                                        d.child(format!("{}", self.ai_models.len()))
+                                                    })
+                                                    .child(icon(
+                                                        Icon::ChevronDown,
+                                                        px(11.0),
+                                                        if self.settings_model_dropdown_open {
+                                                            t.accent_primary
+                                                        } else {
+                                                            t.text_muted
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
                                                 div()
                                                     .id("settings-fetch-models-btn")
                                                     .flex()
@@ -6554,6 +6612,7 @@ impl MiDWorkspace {
                                                     .px(px(9.0))
                                                     .py(px(6.0))
                                                     .flex_shrink_0()
+                                                    .whitespace_nowrap()
                                                     .rounded(px(7.0))
                                                     .bg(t.accent_soft)
                                                     .hover(|s| s.bg(t.bg_selected))
@@ -6578,64 +6637,123 @@ impl MiDWorkspace {
                                                     }),
                                             ),
                                     )
-                                    .when(!self.ai_models.is_empty(), |el| {
+                                    .when(self.settings_model_dropdown_open, |el| {
+                                        let list_h = ((self.ai_models.len() as f32) * 26.0 + 10.0)
+                                            .clamp(38.0, 210.0);
                                         el.child(
                                             div()
                                                 .flex()
-                                                .flex_wrap()
-                                                .gap(px(5.0))
-                                                .max_h(px(96.0))
+                                                .flex_col()
+                                                .rounded(px(8.0))
+                                                .bg(t.bg_canvas)
+                                                .border_1()
+                                                .border_color(t.border_strong)
+                                                .shadow_sm()
                                                 .overflow_hidden()
-                                                .children(
-                                                    self.ai_models.iter().take(24).enumerate().map(
-                                                        |(mi, m)| {
-                                                            let active = m == &self.config.ai.model;
-                                                            let chosen = m.clone();
-                                                            div()
-                                                                .id(SharedString::from(format!(
-                                                                    "settings-mdl-chip-{}",
-                                                                    mi
-                                                                )))
-                                                                .px(px(8.0))
-                                                                .py(px(3.0))
-                                                                .rounded_full()
-                                                                .cursor_pointer()
-                                                                .text_size(px(10.5))
-                                                                .when(active, |d| {
-                                                                    d.bg(t.accent_primary)
-                                                                        .text_color(rgb(0xffffff))
-                                                                        .font_weight(
-                                                                            FontWeight::SEMIBOLD,
-                                                                        )
-                                                                })
-                                                                .when(!active, |d| {
-                                                                    d.bg(t.bg_sidebar)
-                                                                        .border_1()
-                                                                        .border_color(
-                                                                            t.border_subtle,
-                                                                        )
-                                                                        .text_color(
-                                                                            t.text_secondary,
-                                                                        )
-                                                                        .hover(|s| {
-                                                                            s.bg(t.bg_hover)
+                                                .child(
+                                                    div()
+                                                        .id("settings-model-list-scroll")
+                                                        .flex()
+                                                        .flex_col()
+                                                        .w_full()
+                                                        .h(px(list_h))
+                                                        .overflow_y_scroll()
+                                                        .track_scroll(
+                                                            &self.settings_model_scroll_handle,
+                                                        )
+                                                        .on_scroll_wheel(cx.listener(
+                                                            |_, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                            },
+                                                        ))
+                                                        .p(px(4.0))
+                                                        .gap(px(2.0))
+                                                        .when(
+                                                            self.ai_models.is_empty(),
+                                                            |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(8.0))
+                                                                        .py(px(6.0))
+                                                                        .text_xs()
+                                                                        .text_color(t.text_muted)
+                                                                        .child(
+                                                                            if self.ai_models_loading {
+                                                                                self.tr("settings.fetching_models")
+                                                                            } else {
+                                                                                "No models loaded — click Fetch Models"
+                                                                            },
+                                                                        ),
+                                                                )
+                                                            },
+                                                        )
+                                                        .children(
+                                                            self.ai_models.iter().enumerate().map(
+                                                                |(mi, m)| {
+                                                                    let active =
+                                                                        m == &self.config.ai.model;
+                                                                    let chosen = m.clone();
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "settings-mdl-opt-{}",
+                                                                                mi
+                                                                            ),
+                                                                        ))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .flex_shrink_0()
+                                                                        .h(px(24.0))
+                                                                        .px(px(8.0))
+                                                                        .rounded(px(5.0))
+                                                                        .cursor_pointer()
+                                                                        .text_xs()
+                                                                        .when(active, |d| {
+                                                                            d.bg(t.accent_soft)
                                                                                 .text_color(
-                                                                                    t.text_primary,
+                                                                                    t.accent_primary,
+                                                                                )
+                                                                                .font_weight(
+                                                                                    FontWeight::SEMIBOLD,
                                                                                 )
                                                                         })
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.select_ai_model(
-                                                                            chosen.clone(),
-                                                                            cx,
-                                                                        );
-                                                                        cx.notify();
-                                                                    },
-                                                                ))
-                                                                .child(m.clone())
-                                                        },
-                                                    ),
+                                                                        .when(!active, |d| {
+                                                                            d.text_color(
+                                                                                t.text_secondary,
+                                                                            )
+                                                                            .hover(|s| {
+                                                                                s.bg(t.bg_hover)
+                                                                                    .text_color(
+                                                                                        t.text_primary,
+                                                                                    )
+                                                                            })
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.select_ai_model(
+                                                                                    chosen.clone(),
+                                                                                    cx,
+                                                                                );
+                                                                                this.settings_model_dropdown_open = false;
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .truncate()
+                                                                                .whitespace_nowrap()
+                                                                                .child(m.clone()),
+                                                                        )
+                                                                        .when(active, |d| {
+                                                                            d.child("✓")
+                                                                        })
+                                                                },
+                                                            ),
+                                                        ),
                                                 ),
                                         )
                                     })
