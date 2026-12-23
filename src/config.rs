@@ -28,6 +28,12 @@ pub struct SyncConfig {
     /// Stored strictly on the local machine — never written to `<vault>/.mid/config.json`.
     #[serde(default)]
     pub webdav_password: String,
+    /// Optional end-to-end encryption (content + filename) for WebDAV sync.
+    #[serde(default)]
+    pub webdav_e2ee: bool,
+    /// End-to-end encryption passphrase stored strictly on the local machine (never synced to `.mid/`).
+    #[serde(default)]
+    pub webdav_e2ee_passphrase: String,
     #[serde(default)]
     pub git_remote: String,
 }
@@ -104,6 +110,8 @@ pub struct LocalVaultSecrets {
     #[serde(default)]
     pub webdav_password: String,
     #[serde(default)]
+    pub webdav_e2ee_passphrase: String,
+    #[serde(default)]
     pub ai_api_key: String,
 }
 
@@ -121,6 +129,8 @@ pub struct VaultMidConfig {
     pub webdav_url: String,
     #[serde(default)]
     pub webdav_user: String,
+    #[serde(default)]
+    pub webdav_e2ee: bool,
     #[serde(default)]
     pub git_remote: String,
     #[serde(default = "default_ai_base_url")]
@@ -141,6 +151,7 @@ impl Default for VaultMidConfig {
             sync_mode: SyncMode::Off,
             webdav_url: String::new(),
             webdav_user: String::new(),
+            webdav_e2ee: false,
             git_remote: String::new(),
             ai_base_url: default_ai_base_url(),
             ai_model: default_ai_model(),
@@ -352,6 +363,7 @@ impl AppConfig {
             self.sync.mode = vc.sync_mode;
             self.sync.webdav_url = vc.webdav_url;
             self.sync.webdav_user = vc.webdav_user;
+            self.sync.webdav_e2ee = vc.webdav_e2ee;
             self.sync.git_remote = vc.git_remote;
             self.ai.base_url = vc.ai_base_url;
             self.ai.model = vc.ai_model;
@@ -359,6 +371,9 @@ impl AppConfig {
         if let Some(sec) = self.vault_secrets.get(&key) {
             if !sec.webdav_password.is_empty() {
                 self.sync.webdav_password = sec.webdav_password.clone();
+            }
+            if !sec.webdav_e2ee_passphrase.is_empty() {
+                self.sync.webdav_e2ee_passphrase = sec.webdav_e2ee_passphrase.clone();
             }
             if !sec.ai_api_key.is_empty() {
                 self.ai.api_key = sec.ai_api_key.clone();
@@ -377,6 +392,7 @@ impl AppConfig {
             sync_mode: self.sync.mode,
             webdav_url: self.sync.webdav_url.clone(),
             webdav_user: self.sync.webdav_user.clone(),
+            webdav_e2ee: self.sync.webdav_e2ee,
             git_remote: self.sync.git_remote.clone(),
             ai_base_url: self.ai.base_url.clone(),
             ai_model: self.ai.model.clone(),
@@ -387,6 +403,7 @@ impl AppConfig {
             key,
             LocalVaultSecrets {
                 webdav_password: self.sync.webdav_password.clone(),
+                webdav_e2ee_passphrase: self.sync.webdav_e2ee_passphrase.clone(),
                 ai_api_key: self.ai.api_key.clone(),
             },
         );
@@ -432,6 +449,8 @@ mod tests {
         cfg.sync.webdav_url = "https://dav.example.com/notes".to_string();
         cfg.sync.webdav_user = "alice".to_string();
         cfg.sync.webdav_password = "SUPER_SECRET_DAV_PASS".to_string();
+        cfg.sync.webdav_e2ee = true;
+        cfg.sync.webdav_e2ee_passphrase = "SUPER_SECRET_E2EE_PASS".to_string();
         cfg.ai.base_url = "https://api.openai.com/v1".to_string();
         cfg.ai.api_key = "sk-SUPER_SECRET_API_KEY".to_string();
         cfg.ai.model = "gpt-4o".to_string();
@@ -443,6 +462,7 @@ mod tests {
             sync_mode: cfg.sync.mode,
             webdav_url: cfg.sync.webdav_url.clone(),
             webdav_user: cfg.sync.webdav_user.clone(),
+            webdav_e2ee: cfg.sync.webdav_e2ee,
             git_remote: cfg.sync.git_remote.clone(),
             ai_base_url: cfg.ai.base_url.clone(),
             ai_model: cfg.ai.model.clone(),
@@ -453,6 +473,7 @@ mod tests {
         assert!(raw.contains("https://dav.example.com/notes"));
         assert!(raw.contains("gpt-4o"));
         assert!(!raw.contains("SUPER_SECRET_DAV_PASS"));
+        assert!(!raw.contains("SUPER_SECRET_E2EE_PASS"));
         assert!(!raw.contains("sk-SUPER_SECRET_API_KEY"));
         assert!(tmp.join(".mid/.gitignore").exists());
         assert_eq!(sanitize_device_slug(&cfg.device_name), "my-macbook-pro");

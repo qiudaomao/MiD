@@ -1,4 +1,5 @@
 use crate::config::{SyncConfig, SyncMode, ensure_mid_dir, sanitize_device_slug};
+use crate::crypto::{E2EE_DIR, E2EE_FILES_DIR, E2EE_MANIFEST_PATH, E2eeKeys, E2eeManifest};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,6 +52,9 @@ struct WebDavFileState {
     pub etag: String,
     pub hash: String,
     pub base_text: String,
+    /// Opaque 32-char lowercase base32 ID when synced via `.mid-e2ee/f/<id>.mide` (empty for plaintext).
+    #[serde(default)]
+    pub remote_id: String,
 }
 
 fn fnv1a_hex(data: &[u8]) -> String {
@@ -263,17 +267,15 @@ pub fn resolve_conflict(
     match conflict.source {
         ConflictSource::WebDav => {
             if !cfg.webdav_url.trim().is_empty() {
-                let etag = webdav_put(cfg, &conflict.rel_path, &resolved_text)?;
-                let mut state = load_webdav_state(vault_root, dev);
-                state.files.insert(
-                    conflict.rel_path.clone(),
-                    WebDavFileState {
-                        etag,
-                        hash: fnv1a_hex(resolved_text.as_bytes()),
-                        base_text: resolved_text.clone(),
-                    },
-                );
-                save_webdav_state(vault_root, dev, &state);
+                let backend = CurlWebDavBackend { cfg };
+                resolve_webdav_conflict_with_backend(
+                    vault_root,
+                    cfg,
+                    dev,
+                    &conflict.rel_path,
+                    &resolved_text,
+                    &backend,
+                )?;
             }
         }
         ConflictSource::Git => {
@@ -292,9 +294,271 @@ pub fn resolve_conflict(
     Ok(resolved_text)
 }
 
+/// Safely migrate an encrypted WebDAV remote back to plaintext:
+/// 1. Unlocks & syncs encrypted remote first (aborts if passphrase is wrong or conflicts remain).
+/// 2. Uploads all local syncable files in plaintext to standard WebDAV paths.
+/// 3. Removes `.mid-e2ee/manifest.json` and `.mid-e2ee/f/*.mide`.
+pub fn decrypt_webdav_to_plaintext(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+) -> Result<SyncReport, String> {
+    let dev = if device_name.trim().is_empty() {
+        "MiD-Device"
+    } else {
+        device_name.trim()
+    };
+    let backend = CurlWebDavBackend { cfg };
+    decrypt_webdav_to_plaintext_with_backend(vault_root, cfg, dev, &backend)
+}
+
 // =============================================================================
-// WebDAV Sync Implementation (zero extra deps, uses system `curl`)
+// WebDAV Sync + End-to-End Encryption (zero extra HTTP deps, uses system `curl`)
 // =============================================================================
+
+trait WebDavBackend {
+    /// List remote non-collection files under `sub_dir` (empty string for vault root).
+    /// Returns map of `rel_path_from_vault_root -> etag`.
+    fn propfind(&self, sub_dir: &str, depth: &str) -> Result<BTreeMap<String, String>, String>;
+    /// Download raw bytes of `rel_path`. Returns `Ok(None)` on HTTP 404.
+    fn get_bytes(&self, rel_path: &str) -> Result<Option<Vec<u8>>, String>;
+    /// Upload raw bytes to `rel_path` and return the ETag.
+    fn put_bytes(&self, rel_path: &str, data: &[u8], content_type: &str) -> Result<String, String>;
+    /// Create a remote collection (directory). Ignores "already exists" (405).
+    fn mkcol(&self, dir_path: &str) -> Result<(), String>;
+    /// Delete a remote file or empty collection. Ignores 404.
+    fn delete(&self, rel_path: &str) -> Result<(), String>;
+}
+
+#[cfg(windows)]
+const NULL_DEV: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEV: &str = "/dev/null";
+
+struct CurlWebDavBackend<'a> {
+    cfg: &'a SyncConfig,
+}
+
+impl<'a> CurlWebDavBackend<'a> {
+    fn propfind_once(&self, sub_dir: &str, depth: &str) -> Result<(u16, String), String> {
+        let base = webdav_base_url(self.cfg)?;
+        let url = if sub_dir.trim().is_empty() {
+            format!("{}/", base)
+        } else {
+            format!("{}/{}/", base, encode_url_path(sub_dir.trim_matches('/')))
+        };
+        let body = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>"#;
+        let out_tmp =
+            std::env::temp_dir().join(format!("mid_dav_pf_{}.xml", uuid::Uuid::new_v4()));
+
+        let output = curl_base_cmd(self.cfg)
+            .args([
+                "-X",
+                "PROPFIND",
+                "-H",
+                &format!("Depth: {}", depth),
+                "-H",
+                "Content-Type: application/xml; charset=utf-8",
+                "--data-binary",
+                body,
+                "-o",
+                &out_tmp.display().to_string(),
+                "-w",
+                "%{http_code}",
+                &url,
+            ])
+            .output();
+        let xml_bytes = fs::read(&out_tmp).unwrap_or_default();
+        let _ = fs::remove_file(&out_tmp);
+
+        let output = output.map_err(|e| format!("Failed to invoke curl for WebDAV: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("WebDAV PROPFIND failed: {}", stderr.trim()));
+        }
+        let code: u16 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        Ok((code, String::from_utf8_lossy(&xml_bytes).to_string()))
+    }
+}
+
+impl<'a> WebDavBackend for CurlWebDavBackend<'a> {
+    fn propfind(&self, sub_dir: &str, depth: &str) -> Result<BTreeMap<String, String>, String> {
+        let base = webdav_base_url(self.cfg)?;
+        let (code, xml) = self.propfind_once(sub_dir, depth)?;
+        if code == 404 {
+            return Ok(BTreeMap::new());
+        }
+        // Some WebDAV servers (e.g. Jianguoyun / strict Nextcloud) reject `Depth: infinity` with 403.
+        // Automatically fall back to recursive `Depth: 1` traversal.
+        if code == 403 && depth == "infinity" {
+            let mut all_files = BTreeMap::new();
+            let mut queue = vec![sub_dir.trim_matches('/').to_string()];
+            let mut visited = BTreeSet::new();
+            while let Some(dir) = queue.pop() {
+                if !visited.insert(dir.clone()) {
+                    continue;
+                }
+                let (c, d_xml) = self.propfind_once(&dir, "1")?;
+                if c == 404 {
+                    continue;
+                }
+                if !(200..300).contains(&c) {
+                    return Err(format!("WebDAV PROPFIND {} returned HTTP {}", dir, c));
+                }
+                let (files, subdirs) = parse_propfind_entries(&base, &d_xml);
+                all_files.extend(files);
+                for sd in subdirs {
+                    if sd != dir && !sd.is_empty() && !sd.starts_with(E2EE_DIR) {
+                        queue.push(sd);
+                    }
+                }
+            }
+            return Ok(all_files);
+        }
+        if !(200..300).contains(&code) {
+            return Err(format!("WebDAV PROPFIND returned HTTP {}", code));
+        }
+        let (files, _) = parse_propfind_entries(&base, &xml);
+        Ok(files)
+    }
+
+    fn get_bytes(&self, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
+        let base = webdav_base_url(self.cfg)?;
+        let url = format!("{}/{}", base, encode_url_path(rel_path));
+        let out_tmp =
+            std::env::temp_dir().join(format!("mid_dav_get_{}.bin", uuid::Uuid::new_v4()));
+        let output = curl_base_cmd(self.cfg)
+            .args([
+                "-o",
+                &out_tmp.display().to_string(),
+                "-w",
+                "%{http_code}",
+                &url,
+            ])
+            .output();
+        let data = fs::read(&out_tmp).unwrap_or_default();
+        let _ = fs::remove_file(&out_tmp);
+
+        let output = output.map_err(|e| format!("WebDAV GET error: {}", e))?;
+        if !output.status.success() {
+            return Err(format!(
+                "WebDAV GET {} failed: {}",
+                rel_path,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let code: u16 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if code == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&code) {
+            return Err(format!("WebDAV GET {} returned HTTP {}", rel_path, code));
+        }
+        Ok(Some(data))
+    }
+
+    fn put_bytes(
+        &self,
+        rel_path: &str,
+        data: &[u8],
+        content_type: &str,
+    ) -> Result<String, String> {
+        let base = webdav_base_url(self.cfg)?;
+        let url = format!("{}/{}", base, encode_url_path(rel_path));
+        let tmp = std::env::temp_dir().join(format!("mid_dav_{}.tmp", uuid::Uuid::new_v4()));
+        let hdr_tmp =
+            std::env::temp_dir().join(format!("mid_dav_hdr_{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&tmp, data).map_err(|e| e.to_string())?;
+
+        let output = curl_base_cmd(self.cfg)
+            .args([
+                "-X",
+                "PUT",
+                "-H",
+                &format!("Content-Type: {}", content_type),
+                "--data-binary",
+                &format!("@{}", tmp.display()),
+                "-D",
+                &hdr_tmp.display().to_string(),
+                "-o",
+                NULL_DEV,
+                "-w",
+                "%{http_code}",
+                &url,
+            ])
+            .output();
+        let _ = fs::remove_file(&tmp);
+        let hdrs = fs::read_to_string(&hdr_tmp).unwrap_or_default();
+        let _ = fs::remove_file(&hdr_tmp);
+
+        let output = output.map_err(|e| format!("WebDAV PUT error: {}", e))?;
+        if !output.status.success() {
+            return Err(format!(
+                "WebDAV PUT {} failed: {}",
+                rel_path,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let code: u16 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if !(200..300).contains(&code) {
+            return Err(format!("WebDAV PUT {} returned HTTP {}", rel_path, code));
+        }
+
+        let etag = hdrs
+            .lines()
+            .find_map(|l| {
+                let lower = l.to_ascii_lowercase();
+                if lower.starts_with("etag:") {
+                    Some(l[5..].trim().trim_matches('"').to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| fnv1a_hex(data));
+        Ok(etag)
+    }
+
+    fn mkcol(&self, dir_path: &str) -> Result<(), String> {
+        let base = webdav_base_url(self.cfg)?;
+        let url = format!("{}/{}", base, encode_url_path(dir_path.trim_matches('/')));
+        let _ = curl_base_cmd(self.cfg).args(["-X", "MKCOL", &url]).output();
+        Ok(())
+    }
+
+    fn delete(&self, rel_path: &str) -> Result<(), String> {
+        let base = webdav_base_url(self.cfg)?;
+        let url = format!("{}/{}", base, encode_url_path(rel_path.trim_matches('/')));
+        let output = curl_base_cmd(self.cfg)
+            .args(["-X", "DELETE", "-o", NULL_DEV, "-w", "%{http_code}", &url])
+            .output()
+            .map_err(|e| format!("WebDAV DELETE error: {}", e))?;
+        if !output.status.success() {
+            return Err(format!(
+                "WebDAV DELETE {} failed: {}",
+                rel_path,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let code: u16 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if code == 404 || (200..300).contains(&code) {
+            Ok(())
+        } else {
+            Err(format!("WebDAV DELETE {} returned HTTP {}", rel_path, code))
+        }
+    }
+}
 
 fn webdav_state_path(vault_root: &Path, device_name: &str) -> PathBuf {
     let slug = sanitize_device_slug(device_name);
@@ -445,35 +709,6 @@ fn curl_base_cmd(cfg: &SyncConfig) -> Command {
     cmd
 }
 
-/// List remote files & ETags using WebDAV `PROPFIND Depth: infinity` (falling back to Depth: 1).
-fn webdav_propfind(cfg: &SyncConfig) -> Result<BTreeMap<String, String>, String> {
-    let base = webdav_base_url(cfg)?;
-    let body = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>"#;
-
-    let output = curl_base_cmd(cfg)
-        .args([
-            "-X",
-            "PROPFIND",
-            "-H",
-            "Depth: infinity",
-            "-H",
-            "Content-Type: application/xml; charset=utf-8",
-            "--data-binary",
-            body,
-            &format!("{}/", base),
-        ])
-        .output()
-        .map_err(|e| format!("Failed to invoke curl for WebDAV: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("WebDAV PROPFIND failed: {}", stderr.trim()));
-    }
-
-    let xml = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_propfind_xml(&base, &xml))
-}
-
 fn extract_xml_tag<'a>(chunk: &'a str, tag_local: &str) -> Option<&'a str> {
     let lower = chunk.to_ascii_lowercase();
     // Match `<tag`, `<d:tag`, `<lp1:tag`, etc.
@@ -508,8 +743,10 @@ fn extract_xml_tag<'a>(chunk: &'a str, tag_local: &str) -> Option<&'a str> {
     Some(&chunk[open_end..open_end + rel_close])
 }
 
-fn parse_propfind_xml(base_url: &str, xml: &str) -> BTreeMap<String, String> {
+/// Parse all WebDAV PROPFIND responses into `(files: rel_path -> etag, subdirs: Vec<rel_dir>)`.
+fn parse_propfind_entries(base_url: &str, xml: &str) -> (BTreeMap<String, String>, Vec<String>) {
     let mut files = BTreeMap::new();
+    let mut subdirs = Vec::new();
     let base_path = base_url
         .split("://")
         .nth(1)
@@ -529,10 +766,6 @@ fn parse_propfind_xml(base_url: &str, xml: &str) -> BTreeMap<String, String> {
         let chunk = &xml[start..end];
         pos = end.min(xml.len());
 
-        let is_collection = chunk.to_ascii_lowercase().contains("collection");
-        if is_collection {
-            continue;
-        }
         let Some(href_raw) = extract_xml_tag(chunk, "href") else {
             continue;
         };
@@ -550,10 +783,17 @@ fn parse_propfind_xml(base_url: &str, xml: &str) -> BTreeMap<String, String> {
         let rel_path = path_part
             .strip_prefix(base_path)
             .unwrap_or(path_part)
-            .trim_start_matches('/')
+            .trim_matches('/')
             .to_string();
 
-        if rel_path.is_empty() || !is_syncable_note(&rel_path) {
+        let is_collection = chunk.to_ascii_lowercase().contains("collection");
+        if is_collection {
+            if !rel_path.is_empty() {
+                subdirs.push(rel_path);
+            }
+            continue;
+        }
+        if rel_path.is_empty() {
             continue;
         }
         let etag = extract_xml_tag(chunk, "getetag")
@@ -564,31 +804,22 @@ fn parse_propfind_xml(base_url: &str, xml: &str) -> BTreeMap<String, String> {
         files.insert(rel_path, etag);
     }
 
-    files
+    (files, subdirs)
 }
 
-fn webdav_get(cfg: &SyncConfig, rel_path: &str) -> Result<String, String> {
-    let base = webdav_base_url(cfg)?;
-    let url = format!("{}/{}", base, encode_url_path(rel_path));
-    let output = curl_base_cmd(cfg)
-        .args(["-f", &url])
-        .output()
-        .map_err(|e| format!("WebDAV GET error: {}", e))?;
-    if !output.status.success() {
-        return Err(format!(
-            "WebDAV GET {} failed: {}",
-            rel_path,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+#[cfg(test)]
+fn parse_propfind_xml(base_url: &str, xml: &str) -> BTreeMap<String, String> {
+    let (all, _) = parse_propfind_entries(base_url, xml);
+    all.into_iter()
+        .filter(|(rel, _)| is_syncable_note(rel))
+        .collect()
 }
 
-fn webdav_ensure_parents(cfg: &SyncConfig, rel_path: &str, created: &mut BTreeSet<String>) {
-    let base = match webdav_base_url(cfg) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
+fn ensure_remote_parents<B: WebDavBackend>(
+    backend: &B,
+    rel_path: &str,
+    created: &mut BTreeSet<String>,
+) {
     let parts: Vec<&str> = rel_path.split('/').collect();
     if parts.len() <= 1 {
         return;
@@ -600,55 +831,9 @@ fn webdav_ensure_parents(cfg: &SyncConfig, rel_path: &str, created: &mut BTreeSe
         }
         accum.push_str(dir);
         if created.insert(accum.clone()) {
-            let url = format!("{}/{}", base, encode_url_path(&accum));
-            let _ = curl_base_cmd(cfg).args(["-X", "MKCOL", &url]).output();
+            let _ = backend.mkcol(&accum);
         }
     }
-}
-
-fn webdav_put(cfg: &SyncConfig, rel_path: &str, content: &str) -> Result<String, String> {
-    let base = webdav_base_url(cfg)?;
-    let url = format!("{}/{}", base, encode_url_path(rel_path));
-    let tmp = std::env::temp_dir().join(format!("mid_dav_{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&tmp, content).map_err(|e| e.to_string())?;
-
-    let output = curl_base_cmd(cfg)
-        .args([
-            "-f",
-            "-i",
-            "-X",
-            "PUT",
-            "-H",
-            "Content-Type: text/plain; charset=utf-8",
-            "--data-binary",
-            &format!("@{}", tmp.display()),
-            &url,
-        ])
-        .output();
-    let _ = fs::remove_file(&tmp);
-
-    let output = output.map_err(|e| format!("WebDAV PUT error: {}", e))?;
-    if !output.status.success() {
-        return Err(format!(
-            "WebDAV PUT {} failed: {}",
-            rel_path,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-
-    let resp = String::from_utf8_lossy(&output.stdout);
-    let etag = resp
-        .lines()
-        .find_map(|l| {
-            let lower = l.to_ascii_lowercase();
-            if lower.starts_with("etag:") {
-                Some(l[5..].trim().trim_matches('"').to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| fnv1a_hex(content.as_bytes()));
-    Ok(etag)
 }
 
 fn run_webdav_sync(
@@ -656,7 +841,527 @@ fn run_webdav_sync(
     cfg: &SyncConfig,
     device_name: &str,
 ) -> Result<SyncReport, String> {
-    let remote_files = webdav_propfind(cfg)?;
+    let backend = CurlWebDavBackend { cfg };
+    run_webdav_sync_with_backend(vault_root, cfg, device_name, &backend)
+}
+
+fn run_webdav_sync_with_backend<B: WebDavBackend>(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+    backend: &B,
+) -> Result<SyncReport, String> {
+    // 1. Always inspect `.mid-e2ee/manifest.json` FIRST to prevent split-brain / accidental plaintext leaks!
+    let remote_manifest_bytes = backend.get_bytes(E2EE_MANIFEST_PATH)?;
+
+    if !cfg.webdav_e2ee {
+        if let Some(bytes) = remote_manifest_bytes {
+            let created_by = serde_json::from_slice::<E2eeManifest>(&bytes)
+                .ok()
+                .map(|m| m.created_by)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "another device".to_string());
+            return Err(format!(
+                "Remote WebDAV vault is encrypted (enabled by {}). Enable WebDAV E2EE and enter the same passphrase in Settings to continue syncing.",
+                created_by
+            ));
+        }
+        return run_plaintext_webdav_sync(vault_root, device_name, backend);
+    }
+
+    // Encrypted WebDAV sync (`cfg.webdav_e2ee == true`)
+    if cfg.webdav_e2ee_passphrase.is_empty() {
+        return Err("WebDAV E2EE is enabled, but the encryption passphrase is empty".to_string());
+    }
+
+    match remote_manifest_bytes {
+        None => migrate_and_init_e2ee_webdav(vault_root, cfg, device_name, backend),
+        Some(manifest_bytes) => {
+            let manifest: E2eeManifest = serde_json::from_slice(&manifest_bytes)
+                .map_err(|e| format!("Corrupted remote E2EE manifest: {}", e))?;
+            let keys = E2eeKeys::unlock(&cfg.webdav_e2ee_passphrase, &manifest)?;
+            run_encrypted_webdav_sync(vault_root, device_name, backend, &keys)
+        }
+    }
+}
+
+/// Phase 1 (Device A) Safe Migration from Plaintext -> E2EE:
+/// 1. Pull & merge any existing remote plaintext files first (aborts before touching manifest if conflicts occur).
+/// 2. Encrypt and upload all local syncable files under `.mid-e2ee/f/<id>.mide`.
+/// 3. Atomically write `.mid-e2ee/manifest.json` (commit point!).
+/// 4. Clean up legacy plaintext files that were verified uploaded into `.mid-e2ee/f/`.
+fn migrate_and_init_e2ee_webdav<B: WebDavBackend>(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+    backend: &B,
+) -> Result<SyncReport, String> {
+    let all_legacy = backend.propfind("", "infinity")?;
+    let legacy_syncable: BTreeMap<String, String> = all_legacy
+        .iter()
+        .filter(|(rel, _)| !rel.starts_with(E2EE_DIR) && is_syncable_note(rel))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    // 1a. If remote already has plaintext files, sync/merge them first so zero edits from Device B are lost!
+    let mut pre_report = SyncReport::default();
+    if !legacy_syncable.is_empty() {
+        pre_report = run_plaintext_webdav_sync(vault_root, device_name, backend)?;
+        if !pre_report.conflicts.is_empty() {
+            pre_report.summary = format!(
+                "[{}] Resolve {} conflict(s) before enabling E2EE migration",
+                device_name,
+                pre_report.conflicts.len()
+            );
+            return Ok(pre_report);
+        }
+    }
+
+    // 1b. Create new E2EE manifest & keys, create `.mid-e2ee/f/`, upload all encrypted files
+    let (keys, mut manifest) = E2eeKeys::create_new(&cfg.webdav_e2ee_passphrase, device_name)?;
+    let _ = backend.mkcol(E2EE_DIR);
+    let _ = backend.mkcol(E2EE_FILES_DIR);
+
+    let local_files = collect_local_sync_files(vault_root);
+    let mut state = load_webdav_state(vault_root, device_name);
+    let mut uploaded_rels = BTreeSet::new();
+    let mut uploaded_count = 0usize;
+
+    for (rel, local_text) in &local_files {
+        let id = keys.remote_id(rel);
+        let blob = keys.encrypt_file(rel, local_text.as_bytes())?;
+        let remote_path = keys.remote_rel_path(rel);
+        let etag = backend.put_bytes(&remote_path, &blob, "application/octet-stream")?;
+        state.files.insert(
+            rel.clone(),
+            WebDavFileState {
+                etag,
+                hash: fnv1a_hex(local_text.as_bytes()),
+                base_text: local_text.clone(),
+                remote_id: id,
+            },
+        );
+        uploaded_rels.insert(rel.clone());
+        uploaded_count += 1;
+    }
+
+    // 1c. Commit point: upload `.mid-e2ee/manifest.json` AFTER all encrypted files succeeded
+    let manifest_json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    backend.put_bytes(E2EE_MANIFEST_PATH, &manifest_json, "application/json")?;
+
+    // 1d. Clean up legacy plaintext files that are now safely encrypted on the server
+    let mut cleaned = 0usize;
+    let mut all_cleaned = true;
+    for legacy_rel in legacy_syncable.keys() {
+        if uploaded_rels.contains(legacy_rel) {
+            if backend.delete(legacy_rel).is_ok() {
+                cleaned += 1;
+            } else {
+                all_cleaned = false;
+            }
+        }
+    }
+    // Also clean plaintext device heartbeats under `.mid/devices/`
+    for legacy_rel in all_legacy.keys() {
+        if legacy_rel.starts_with(".mid/devices/") {
+            let _ = backend.delete(legacy_rel);
+        }
+    }
+    if all_cleaned {
+        manifest.legacy_plaintext_cleaned = true;
+        if let Ok(updated) = serde_json::to_vec_pretty(&manifest) {
+            let _ = backend.put_bytes(E2EE_MANIFEST_PATH, &updated, "application/json");
+        }
+    }
+
+    save_webdav_state(vault_root, device_name, &state);
+
+    let mut report = SyncReport {
+        uploaded: uploaded_count,
+        downloaded: pre_report.downloaded,
+        auto_merged: pre_report.auto_merged,
+        conflicts: Vec::new(),
+        changed_files: pre_report.changed_files,
+        summary: String::new(),
+    };
+    report.summary = if cleaned > 0 {
+        format!(
+            "[{}] WebDAV 🔒 migrated: ↑{} ↓{} (cleaned {} plaintext)",
+            device_name, report.uploaded, report.downloaded, cleaned
+        )
+    } else {
+        format!(
+            "[{}] WebDAV 🔒 initialized: ↑{} ↓{}",
+            device_name, report.uploaded, report.downloaded
+        )
+    };
+    Ok(report)
+}
+
+/// Normal E2EE sync & Phase 2 (Device B) join/merge against `.mid-e2ee/f/<id>.mide`.
+/// Preserves Device B's pre-migration `base_text` so offline edits during migration 3-way merge cleanly!
+fn run_encrypted_webdav_sync<B: WebDavBackend>(
+    vault_root: &Path,
+    device_name: &str,
+    backend: &B,
+    keys: &E2eeKeys,
+) -> Result<SyncReport, String> {
+    let _ = backend.mkcol(E2EE_DIR);
+    let _ = backend.mkcol(E2EE_FILES_DIR);
+
+    // Single `Depth: 1` PROPFIND on `.mid-e2ee/f/` works on every WebDAV server!
+    let raw_remote = backend.propfind(E2EE_FILES_DIR, "1")?;
+    let mut remote_ids: BTreeMap<String, String> = BTreeMap::new();
+    let prefix = format!("{}/", E2EE_FILES_DIR);
+    for (path, etag) in raw_remote {
+        if let Some(fname) = path.strip_prefix(&prefix) {
+            if let Some(id) = fname.strip_suffix(".mide") {
+                if !id.is_empty() && !id.contains('/') {
+                    remote_ids.insert(id.to_string(), etag);
+                }
+            }
+        }
+    }
+
+    let local_files = collect_local_sync_files(vault_root);
+    let mut state = load_webdav_state(vault_root, device_name);
+    let mut report = SyncReport::default();
+
+    // Map deterministic remote_id -> local rel_path (covers both fresh local files & pre-migration state!)
+    let mut id_to_rel: BTreeMap<String, String> = BTreeMap::new();
+    for rel in state.files.keys() {
+        id_to_rel.insert(keys.remote_id(rel), rel.clone());
+    }
+    for rel in local_files.keys() {
+        id_to_rel.insert(keys.remote_id(rel), rel.clone());
+    }
+
+    let mut all_ids: BTreeSet<String> = BTreeSet::new();
+    all_ids.extend(remote_ids.keys().cloned());
+    all_ids.extend(id_to_rel.keys().cloned());
+
+    for id in all_ids {
+        let rel_opt = id_to_rel.get(&id).cloned();
+        let local_opt = rel_opt.as_ref().and_then(|r| local_files.get(r));
+        let remote_etag_opt = remote_ids.get(&id);
+        let prev_opt = rel_opt.as_ref().and_then(|r| state.files.get(r)).cloned();
+
+        match (local_opt, remote_etag_opt) {
+            // Only exists locally -> encrypt & upload
+            (Some(local_text), None) => {
+                let rel = rel_opt.unwrap();
+                let blob = keys.encrypt_file(&rel, local_text.as_bytes())?;
+                let remote_path = keys.remote_rel_path(&rel);
+                let etag = backend.put_bytes(&remote_path, &blob, "application/octet-stream")?;
+                state.files.insert(
+                    rel,
+                    WebDavFileState {
+                        etag,
+                        hash: fnv1a_hex(local_text.as_bytes()),
+                        base_text: local_text.clone(),
+                        remote_id: id,
+                    },
+                );
+                report.uploaded += 1;
+            }
+            // Only exists remotely -> download & decrypt to discover original rel_path + content
+            (None, Some(remote_etag)) => {
+                let remote_path = format!("{}/{}.mide", E2EE_FILES_DIR, id);
+                let Some(blob) = backend.get_bytes(&remote_path)? else {
+                    continue;
+                };
+                let (rel, plain_bytes) = keys.decrypt_file(&id, &blob)?;
+                if !is_syncable_note(&rel) {
+                    continue;
+                }
+                let remote_text = String::from_utf8(plain_bytes)
+                    .map_err(|_| format!("Non-UTF8 decrypted content for '{}'", rel))?;
+                let abs = vault_root.join(&rel);
+                if let Some(parent) = abs.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::write(&abs, &remote_text).map_err(|e| e.to_string())?;
+                state.files.insert(
+                    rel.clone(),
+                    WebDavFileState {
+                        etag: remote_etag.clone(),
+                        hash: fnv1a_hex(remote_text.as_bytes()),
+                        base_text: remote_text,
+                        remote_id: id,
+                    },
+                );
+                report.downloaded += 1;
+                report.changed_files.push(rel);
+            }
+            // Exists on both sides
+            (Some(local_text), Some(remote_etag)) => {
+                let rel = rel_opt.unwrap();
+                let local_hash = fnv1a_hex(local_text.as_bytes());
+                let local_changed = prev_opt
+                    .as_ref()
+                    .map(|p| p.hash != local_hash)
+                    .unwrap_or(true);
+                let remote_changed = prev_opt
+                    .as_ref()
+                    .map(|p| {
+                        p.remote_id != id
+                            || p.etag.is_empty()
+                            || remote_etag.is_empty()
+                            || p.etag != *remote_etag
+                    })
+                    .unwrap_or(true);
+
+                if !local_changed && !remote_changed {
+                    continue;
+                }
+                if local_changed && !remote_changed {
+                    let blob = keys.encrypt_file(&rel, local_text.as_bytes())?;
+                    let remote_path = keys.remote_rel_path(&rel);
+                    let etag =
+                        backend.put_bytes(&remote_path, &blob, "application/octet-stream")?;
+                    state.files.insert(
+                        rel,
+                        WebDavFileState {
+                            etag,
+                            hash: local_hash,
+                            base_text: local_text.clone(),
+                            remote_id: id,
+                        },
+                    );
+                    report.uploaded += 1;
+                    continue;
+                }
+
+                // Remote changed (or Device B's first encrypted sync after migration): download & decrypt
+                let remote_path = format!("{}/{}.mide", E2EE_FILES_DIR, id);
+                let Some(blob) = backend.get_bytes(&remote_path)? else {
+                    continue;
+                };
+                let (_dec_rel, plain_bytes) = keys.decrypt_file(&id, &blob)?;
+                let remote_text = String::from_utf8(plain_bytes)
+                    .map_err(|_| format!("Non-UTF8 decrypted content for '{}'", rel))?;
+
+                if remote_text == *local_text {
+                    state.files.insert(
+                        rel,
+                        WebDavFileState {
+                            etag: remote_etag.clone(),
+                            hash: local_hash,
+                            base_text: local_text.clone(),
+                            remote_id: id,
+                        },
+                    );
+                    continue;
+                }
+
+                if !local_changed {
+                    let abs = vault_root.join(&rel);
+                    fs::write(&abs, &remote_text).map_err(|e| e.to_string())?;
+                    state.files.insert(
+                        rel.clone(),
+                        WebDavFileState {
+                            etag: remote_etag.clone(),
+                            hash: fnv1a_hex(remote_text.as_bytes()),
+                            base_text: remote_text,
+                            remote_id: id,
+                        },
+                    );
+                    report.downloaded += 1;
+                    report.changed_files.push(rel);
+                    continue;
+                }
+
+                // Both sides changed (or B had offline edit during A's migration): 3-way merge using local `base_text`!
+                let base_text = prev_opt
+                    .as_ref()
+                    .map(|p| p.base_text.as_str())
+                    .unwrap_or("");
+                match try_auto_merge_3way(base_text, local_text, &remote_text) {
+                    Ok(merged) => {
+                        let local_was_unchanged_by_merge = merged == *local_text;
+                        if !local_was_unchanged_by_merge {
+                            let abs = vault_root.join(&rel);
+                            fs::write(&abs, &merged).map_err(|e| e.to_string())?;
+                            report.changed_files.push(rel.clone());
+                        }
+                        let blob = keys.encrypt_file(&rel, merged.as_bytes())?;
+                        let etag =
+                            backend.put_bytes(&remote_path, &blob, "application/octet-stream")?;
+                        state.files.insert(
+                            rel,
+                            WebDavFileState {
+                                etag,
+                                hash: fnv1a_hex(merged.as_bytes()),
+                                base_text: merged,
+                                remote_id: id,
+                            },
+                        );
+                        if local_was_unchanged_by_merge {
+                            report.uploaded += 1;
+                        } else {
+                            report.auto_merged += 1;
+                        }
+                    }
+                    Err(()) => {
+                        report.conflicts.push(SyncConflict {
+                            rel_path: rel,
+                            local_text: local_text.clone(),
+                            remote_text,
+                            base_text: base_text.to_string(),
+                            source: ConflictSource::WebDav,
+                        });
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    save_webdav_state(vault_root, device_name, &state);
+    report.summary = format!(
+        "[{}] WebDAV 🔒: ↑{} ↓{} ⚡{} ⚠{}",
+        device_name,
+        report.uploaded,
+        report.downloaded,
+        report.auto_merged,
+        report.conflicts.len()
+    );
+    Ok(report)
+}
+
+fn resolve_webdav_conflict_with_backend<B: WebDavBackend>(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+    rel_path: &str,
+    resolved_text: &str,
+    backend: &B,
+) -> Result<(), String> {
+    let mut state = load_webdav_state(vault_root, device_name);
+    if cfg.webdav_e2ee {
+        let Some(manifest_bytes) = backend.get_bytes(E2EE_MANIFEST_PATH)? else {
+            return Err("Remote E2EE manifest not found while resolving conflict".to_string());
+        };
+        let manifest: E2eeManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| format!("Corrupted remote E2EE manifest: {}", e))?;
+        let keys = E2eeKeys::unlock(&cfg.webdav_e2ee_passphrase, &manifest)?;
+        let id = keys.remote_id(rel_path);
+        let blob = keys.encrypt_file(rel_path, resolved_text.as_bytes())?;
+        let etag = backend.put_bytes(
+            &keys.remote_rel_path(rel_path),
+            &blob,
+            "application/octet-stream",
+        )?;
+        state.files.insert(
+            rel_path.to_string(),
+            WebDavFileState {
+                etag,
+                hash: fnv1a_hex(resolved_text.as_bytes()),
+                base_text: resolved_text.to_string(),
+                remote_id: id,
+            },
+        );
+    } else {
+        let mut created = BTreeSet::new();
+        ensure_remote_parents(backend, rel_path, &mut created);
+        let etag = backend.put_bytes(
+            rel_path,
+            resolved_text.as_bytes(),
+            "text/plain; charset=utf-8",
+        )?;
+        state.files.insert(
+            rel_path.to_string(),
+            WebDavFileState {
+                etag,
+                hash: fnv1a_hex(resolved_text.as_bytes()),
+                base_text: resolved_text.to_string(),
+                remote_id: String::new(),
+            },
+        );
+    }
+    save_webdav_state(vault_root, device_name, &state);
+    Ok(())
+}
+
+fn decrypt_webdav_to_plaintext_with_backend<B: WebDavBackend>(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+    backend: &B,
+) -> Result<SyncReport, String> {
+    let Some(manifest_bytes) = backend.get_bytes(E2EE_MANIFEST_PATH)? else {
+        return Err("Remote WebDAV vault is already in plaintext mode".to_string());
+    };
+    let manifest: E2eeManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("Corrupted remote E2EE manifest: {}", e))?;
+    let keys = E2eeKeys::unlock(&cfg.webdav_e2ee_passphrase, &manifest)?;
+
+    // 1. Sync latest encrypted changes first so nothing is lost
+    let pre = run_encrypted_webdav_sync(vault_root, device_name, backend, &keys)?;
+    if !pre.conflicts.is_empty() {
+        return Err(format!(
+            "Resolve {} conflict(s) before decrypting remote vault back to plaintext",
+            pre.conflicts.len()
+        ));
+    }
+
+    // 2. Upload all local syncable files in plaintext
+    let local_files = collect_local_sync_files(vault_root);
+    let mut state = WebDavSyncState::default();
+    let mut created_dirs = BTreeSet::new();
+    let mut uploaded = 0usize;
+    for (rel, local_text) in &local_files {
+        ensure_remote_parents(backend, rel, &mut created_dirs);
+        let etag = backend.put_bytes(
+            rel,
+            local_text.as_bytes(),
+            "text/plain; charset=utf-8",
+        )?;
+        state.files.insert(
+            rel.clone(),
+            WebDavFileState {
+                etag,
+                hash: fnv1a_hex(local_text.as_bytes()),
+                base_text: local_text.clone(),
+                remote_id: String::new(),
+            },
+        );
+        uploaded += 1;
+    }
+
+    // 3. Remove encrypted `.mid-e2ee/` manifest and ciphertext blobs
+    let enc_files = backend.propfind(E2EE_FILES_DIR, "1").unwrap_or_default();
+    for enc_path in enc_files.keys() {
+        let _ = backend.delete(enc_path);
+    }
+    backend.delete(E2EE_MANIFEST_PATH)?;
+    let _ = backend.delete(E2EE_FILES_DIR);
+    let _ = backend.delete(E2EE_DIR);
+
+    save_webdav_state(vault_root, device_name, &state);
+    Ok(SyncReport {
+        uploaded,
+        downloaded: pre.downloaded,
+        auto_merged: pre.auto_merged,
+        conflicts: Vec::new(),
+        changed_files: pre.changed_files,
+        summary: format!(
+            "[{}] WebDAV decrypted to plaintext: ↑{} ↓{}",
+            device_name, uploaded, pre.downloaded
+        ),
+    })
+}
+
+fn run_plaintext_webdav_sync<B: WebDavBackend>(
+    vault_root: &Path,
+    device_name: &str,
+    backend: &B,
+) -> Result<SyncReport, String> {
+    let raw_remote = backend.propfind("", "infinity")?;
+    let remote_files: BTreeMap<String, String> = raw_remote
+        .into_iter()
+        .filter(|(rel, _)| !rel.starts_with(E2EE_DIR) && is_syncable_note(rel))
+        .collect();
     let local_files = collect_local_sync_files(vault_root);
     let mut state = load_webdav_state(vault_root, device_name);
     let mut created_dirs = BTreeSet::new();
@@ -674,21 +1379,29 @@ fn run_webdav_sync(
         match (local_opt, remote_etag_opt) {
             // Only exists locally -> upload
             (Some(local_text), None) => {
-                webdav_ensure_parents(cfg, &rel, &mut created_dirs);
-                let etag = webdav_put(cfg, &rel, local_text)?;
+                ensure_remote_parents(backend, &rel, &mut created_dirs);
+                let etag = backend.put_bytes(
+                    &rel,
+                    local_text.as_bytes(),
+                    "text/plain; charset=utf-8",
+                )?;
                 state.files.insert(
                     rel.clone(),
                     WebDavFileState {
                         etag,
                         hash: fnv1a_hex(local_text.as_bytes()),
                         base_text: local_text.clone(),
+                        remote_id: String::new(),
                     },
                 );
                 report.uploaded += 1;
             }
             // Only exists remotely -> download
             (None, Some(remote_etag)) => {
-                let remote_text = webdav_get(cfg, &rel)?;
+                let Some(bytes) = backend.get_bytes(&rel)? else {
+                    continue;
+                };
+                let remote_text = String::from_utf8_lossy(&bytes).to_string();
                 let abs = vault_root.join(&rel);
                 if let Some(parent) = abs.parent() {
                     let _ = fs::create_dir_all(parent);
@@ -700,6 +1413,7 @@ fn run_webdav_sync(
                         etag: remote_etag.clone(),
                         hash: fnv1a_hex(remote_text.as_bytes()),
                         base_text: remote_text,
+                        remote_id: String::new(),
                     },
                 );
                 report.downloaded += 1;
@@ -721,14 +1435,19 @@ fn run_webdav_sync(
                     continue;
                 }
                 if local_changed && !remote_changed {
-                    webdav_ensure_parents(cfg, &rel, &mut created_dirs);
-                    let etag = webdav_put(cfg, &rel, local_text)?;
+                    ensure_remote_parents(backend, &rel, &mut created_dirs);
+                    let etag = backend.put_bytes(
+                        &rel,
+                        local_text.as_bytes(),
+                        "text/plain; charset=utf-8",
+                    )?;
                     state.files.insert(
                         rel.clone(),
                         WebDavFileState {
                             etag,
                             hash: local_hash,
                             base_text: local_text.clone(),
+                            remote_id: String::new(),
                         },
                     );
                     report.uploaded += 1;
@@ -736,7 +1455,10 @@ fn run_webdav_sync(
                 }
 
                 // Remote changed (or first sync): fetch remote text
-                let remote_text = webdav_get(cfg, &rel)?;
+                let Some(bytes) = backend.get_bytes(&rel)? else {
+                    continue;
+                };
+                let remote_text = String::from_utf8_lossy(&bytes).to_string();
                 if remote_text == *local_text {
                     state.files.insert(
                         rel.clone(),
@@ -744,6 +1466,7 @@ fn run_webdav_sync(
                             etag: remote_etag.clone(),
                             hash: local_hash,
                             base_text: local_text.clone(),
+                            remote_id: String::new(),
                         },
                     );
                     continue;
@@ -759,6 +1482,7 @@ fn run_webdav_sync(
                             etag: remote_etag.clone(),
                             hash: fnv1a_hex(remote_text.as_bytes()),
                             base_text: remote_text,
+                            remote_id: String::new(),
                         },
                     );
                     report.downloaded += 1;
@@ -775,14 +1499,19 @@ fn run_webdav_sync(
                     Ok(merged) => {
                         let abs = vault_root.join(&rel);
                         fs::write(&abs, &merged).map_err(|e| e.to_string())?;
-                        webdav_ensure_parents(cfg, &rel, &mut created_dirs);
-                        let etag = webdav_put(cfg, &rel, &merged)?;
+                        ensure_remote_parents(backend, &rel, &mut created_dirs);
+                        let etag = backend.put_bytes(
+                            &rel,
+                            merged.as_bytes(),
+                            "text/plain; charset=utf-8",
+                        )?;
                         state.files.insert(
                             rel.clone(),
                             WebDavFileState {
                                 etag,
                                 hash: fnv1a_hex(merged.as_bytes()),
                                 base_text: merged,
+                                remote_id: String::new(),
                             },
                         );
                         report.auto_merged += 1;
@@ -812,8 +1541,8 @@ fn run_webdav_sync(
         "last_sync": Local::now().to_rfc3339(),
     })
     .to_string();
-    webdav_ensure_parents(cfg, &device_rel, &mut created_dirs);
-    let _ = webdav_put(cfg, &device_rel, &heartbeat);
+    ensure_remote_parents(backend, &device_rel, &mut created_dirs);
+    let _ = backend.put_bytes(&device_rel, heartbeat.as_bytes(), "application/json");
 
     report.summary = format!(
         "[{}] WebDAV: ↑{} ↓{} ⚡{} ⚠{}",
@@ -1007,5 +1736,194 @@ mod tests {
         assert!(!is_syncable_note(".mid/sync-state.mbp.json"));
         assert!(!is_syncable_note(".mid/secrets.local.json"));
         assert!(!is_syncable_note(".mid/.gitignore"));
+    }
+
+    struct MemoryWebDavBackend {
+        files: std::sync::Mutex<BTreeMap<String, (Vec<u8>, String)>>,
+        seq: std::sync::atomic::AtomicU64,
+    }
+
+    impl MemoryWebDavBackend {
+        fn new() -> Self {
+            Self {
+                files: std::sync::Mutex::new(BTreeMap::new()),
+                seq: std::sync::atomic::AtomicU64::new(1),
+            }
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.files.lock().unwrap().keys().cloned().collect()
+        }
+    }
+
+    impl WebDavBackend for MemoryWebDavBackend {
+        fn propfind(&self, sub_dir: &str, depth: &str) -> Result<BTreeMap<String, String>, String> {
+            let guard = self.files.lock().unwrap();
+            let prefix = sub_dir.trim_matches('/');
+            let mut out = BTreeMap::new();
+            for (k, (_, etag)) in guard.iter() {
+                if prefix.is_empty() {
+                    if depth == "1" && k.contains('/') {
+                        continue;
+                    }
+                    out.insert(k.clone(), etag.clone());
+                } else if let Some(rest) = k.strip_prefix(&format!("{}/", prefix)) {
+                    if depth == "1" && rest.contains('/') {
+                        continue;
+                    }
+                    out.insert(k.clone(), etag.clone());
+                }
+            }
+            Ok(out)
+        }
+
+        fn get_bytes(&self, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
+            let key = rel_path.trim_matches('/');
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|(data, _)| data.clone()))
+        }
+
+        fn put_bytes(
+            &self,
+            rel_path: &str,
+            data: &[u8],
+            _content_type: &str,
+        ) -> Result<String, String> {
+            let key = rel_path.trim_matches('/').to_string();
+            let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let etag = format!("etag-{}", n);
+            self.files
+                .lock()
+                .unwrap()
+                .insert(key, (data.to_vec(), etag.clone()));
+            Ok(etag)
+        }
+
+        fn mkcol(&self, _dir_path: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn delete(&self, rel_path: &str) -> Result<(), String> {
+            let key = rel_path.trim_matches('/');
+            self.files.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn e2ee_ab_migration_blocks_plaintext_split_brain_and_merges_offline_edits() {
+        let root = std::env::temp_dir().join(format!("mid_e2ee_ab_{}", uuid::Uuid::new_v4()));
+        let vault_a = root.join("device_a");
+        let vault_b = root.join("device_b");
+        fs::create_dir_all(vault_a.join("日记")).unwrap();
+        fs::create_dir_all(vault_b.join("日记")).unwrap();
+
+        // 0. Both A and B start synced in plaintext mode
+        fs::write(
+            vault_a.join("日记/2026-12-23.md"),
+            "line 1\nline 2\nline 3\nline 4\n",
+        )
+        .unwrap();
+        let server = MemoryWebDavBackend::new();
+        let plain_cfg = SyncConfig {
+            mode: SyncMode::WebDav,
+            webdav_url: "https://dav.example.com/vault".to_string(),
+            webdav_e2ee: false,
+            ..Default::default()
+        };
+        run_webdav_sync_with_backend(&vault_a, &plain_cfg, "MacBook-A", &server).unwrap();
+        run_webdav_sync_with_backend(&vault_b, &plain_cfg, "Linux-B", &server).unwrap();
+        assert_eq!(
+            fs::read_to_string(vault_b.join("日记/2026-12-23.md")).unwrap(),
+            "line 1\nline 2\nline 3\nline 4\n"
+        );
+
+        // 1. Offline concurrent edits BEFORE migration:
+        //    - A edits line 1 AND enables E2EE migration
+        //    - B edits line 4 offline while still in plaintext mode!
+        fs::write(
+            vault_a.join("日记/2026-12-23.md"),
+            "line 1 FROM-A\nline 2\nline 3\nline 4\n",
+        )
+        .unwrap();
+        fs::write(
+            vault_b.join("日记/2026-12-23.md"),
+            "line 1\nline 2\nline 3\nline 4 FROM-B\n",
+        )
+        .unwrap();
+
+        let e2ee_cfg = SyncConfig {
+            mode: SyncMode::WebDav,
+            webdav_url: "https://dav.example.com/vault".to_string(),
+            webdav_e2ee: true,
+            webdav_e2ee_passphrase: "top-secret-vault-pass".to_string(),
+            ..Default::default()
+        };
+        let mig_report =
+            run_webdav_sync_with_backend(&vault_a, &e2ee_cfg, "MacBook-A", &server).unwrap();
+        assert!(mig_report.uploaded >= 1);
+
+        // Server must now ONLY have `.mid-e2ee/manifest.json` + `.mid-e2ee/f/*.mide` — ZERO plaintext names!
+        let server_keys = server.keys();
+        assert!(server_keys.iter().any(|k| k == E2EE_MANIFEST_PATH));
+        assert!(server_keys.iter().all(|k| k.starts_with(E2EE_DIR)));
+        assert!(!server_keys.iter().any(|k| k.contains("日记") || k.ends_with(".md")));
+
+        // 2. Device B still in plaintext mode tries to sync -> MUST BE BLOCKED (zero split-brain / zero leak!)
+        let blocked = run_webdav_sync_with_backend(&vault_b, &plain_cfg, "Linux-B", &server);
+        assert!(blocked.is_err());
+        assert!(blocked.unwrap_err().contains("MacBook-A"));
+        assert!(server.keys().iter().all(|k| k.starts_with(E2EE_DIR)));
+
+        // 3. Device B enters wrong passphrase -> MUST BE BLOCKED cleanly
+        let wrong_cfg = SyncConfig {
+            webdav_e2ee_passphrase: "wrong-pass".to_string(),
+            ..e2ee_cfg.clone()
+        };
+        assert!(run_webdav_sync_with_backend(&vault_b, &wrong_cfg, "Linux-B", &server).is_err());
+
+        // 4. Device B enters correct passphrase -> auto-merges A's line 1 & B's offline line 4 via B's base_text!
+        let b_report =
+            run_webdav_sync_with_backend(&vault_b, &e2ee_cfg, "Linux-B", &server).unwrap();
+        assert_eq!(b_report.auto_merged, 1);
+        assert!(b_report.conflicts.is_empty());
+        assert_eq!(
+            fs::read_to_string(vault_b.join("日记/2026-12-23.md")).unwrap(),
+            "line 1 FROM-A\nline 2\nline 3\nline 4 FROM-B\n"
+        );
+
+        // 5. Device A creates a brand-new Chinese note -> Device B downloads & discovers exact path
+        fs::write(vault_a.join("秘密计划.md"), "# 加密测试\n").unwrap();
+        let a_sync2 =
+            run_webdav_sync_with_backend(&vault_a, &e2ee_cfg, "MacBook-A", &server).unwrap();
+        assert_eq!(a_sync2.downloaded, 1); // received merged 2026-12-23.md
+        assert_eq!(a_sync2.uploaded, 1); // uploaded 秘密计划.md
+        assert_eq!(
+            fs::read_to_string(vault_a.join("日记/2026-12-23.md")).unwrap(),
+            "line 1 FROM-A\nline 2\nline 3\nline 4 FROM-B\n"
+        );
+
+        let b_sync2 =
+            run_webdav_sync_with_backend(&vault_b, &e2ee_cfg, "Linux-B", &server).unwrap();
+        assert_eq!(b_sync2.downloaded, 1);
+        assert_eq!(
+            fs::read_to_string(vault_b.join("秘密计划.md")).unwrap(),
+            "# 加密测试\n"
+        );
+
+        // 6. Explicit decrypt back to plaintext removes `.mid-e2ee/` and restores readable remote files
+        let dec_report =
+            decrypt_webdav_to_plaintext_with_backend(&vault_a, &e2ee_cfg, "MacBook-A", &server)
+                .unwrap();
+        assert!(dec_report.uploaded >= 2);
+        let post_keys = server.keys();
+        assert!(!post_keys.iter().any(|k| k.starts_with(E2EE_DIR)));
+        assert!(post_keys.iter().any(|k| k == "秘密计划.md"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -2,6 +2,7 @@
 pub mod actions;
 pub mod ai;
 pub mod config;
+pub mod crypto;
 pub mod http_server;
 pub mod i18n;
 #[cfg(feature = "gui")]

@@ -29,7 +29,9 @@ use crate::search::{
     FileSearchHit, PaletteAction, PaletteItem, PaletteItemKind, SearchOptions,
     build_search_snapshot, fuzzy_score_lower, global_search_snapshot, query_palette,
 };
-use crate::sync::{ConflictChoice, SyncConflict, resolve_conflict, run_sync};
+use crate::sync::{
+    ConflictChoice, SyncConflict, decrypt_webdav_to_plaintext, resolve_conflict, run_sync,
+};
 use crate::text_input::TextInputState;
 use crate::theme::{Theme, ThemeMode, ThemePref};
 use crate::todo::{
@@ -224,6 +226,7 @@ pub enum InputFocus {
     SettingsWebDavUrl,
     SettingsWebDavUser,
     SettingsWebDavPass,
+    SettingsWebDavE2eePass,
     SettingsGitRemote,
     SettingsAiBaseUrl,
     SettingsAiApiKey,
@@ -683,6 +686,7 @@ pub struct MiDWorkspace {
     pub settings_webdav_url: TextInputState,
     pub settings_webdav_user: TextInputState,
     pub settings_webdav_pass: TextInputState,
+    pub settings_webdav_e2ee_pass: TextInputState,
     pub settings_git_remote: TextInputState,
     pub settings_ai_base_url: TextInputState,
     pub settings_ai_api_key: TextInputState,
@@ -789,6 +793,7 @@ impl MiDWorkspace {
         let initial_dav_url = config.sync.webdav_url.clone();
         let initial_dav_user = config.sync.webdav_user.clone();
         let initial_dav_pass = config.sync.webdav_password.clone();
+        let initial_dav_e2ee_pass = config.sync.webdav_e2ee_passphrase.clone();
         let initial_git_remote = config.sync.git_remote.clone();
         let initial_ai_url = config.ai.base_url.clone();
         let initial_ai_key = config.ai.api_key.clone();
@@ -884,6 +889,7 @@ impl MiDWorkspace {
             settings_webdav_url: TextInputState::new(initial_dav_url),
             settings_webdav_user: TextInputState::new(initial_dav_user),
             settings_webdav_pass: TextInputState::new(initial_dav_pass),
+            settings_webdav_e2ee_pass: TextInputState::new(initial_dav_e2ee_pass),
             settings_git_remote: TextInputState::new(initial_git_remote),
             settings_ai_base_url: TextInputState::new(initial_ai_url),
             settings_ai_api_key: TextInputState::new(initial_ai_key),
@@ -1627,6 +1633,52 @@ impl MiDWorkspace {
                         } else {
                             ws.notify_toast(report.summary, cx);
                         }
+                    }
+                    Err(err) => ws.notify_toast(err, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_decrypt_webdav_to_plaintext(&mut self, cx: &mut Context<Self>) {
+        if self.sync_in_progress {
+            return;
+        }
+        if self.config.sync.mode != SyncMode::WebDav {
+            return;
+        }
+        if self.config.sync.webdav_e2ee_passphrase.is_empty() {
+            self.notify_toast("Enter the current E2EE passphrase first", cx);
+            return;
+        }
+        self.flush_dirty_tabs_silently();
+        self.sync_in_progress = true;
+        self.set_toast(self.tr("editor.syncing"));
+        let vault_root = self.vault.root.clone();
+        let sync_cfg = self.config.sync.clone();
+        let device_name = self.config.effective_device_name();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    decrypt_webdav_to_plaintext(&vault_root, &sync_cfg, &device_name)
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                ws.sync_in_progress = false;
+                match res {
+                    Ok(report) => {
+                        if !report.changed_files.is_empty() {
+                            ws.reload_external_changes(&report.changed_files);
+                        }
+                        ws.config.sync.webdav_e2ee = false;
+                        let root = ws.vault.root.clone();
+                        ws.config.save_vault_settings(&root);
+                        ws.notify_toast(report.summary, cx);
                     }
                     Err(err) => ws.notify_toast(err, cx),
                 }
@@ -2435,6 +2487,8 @@ impl MiDWorkspace {
             .set_text(self.config.sync.webdav_user.clone());
         self.settings_webdav_pass
             .set_text(self.config.sync.webdav_password.clone());
+        self.settings_webdav_e2ee_pass
+            .set_text(self.config.sync.webdav_e2ee_passphrase.clone());
         self.settings_git_remote
             .set_text(self.config.sync.git_remote.clone());
         self.settings_ai_base_url
@@ -2460,6 +2514,7 @@ impl MiDWorkspace {
         self.config.sync.webdav_url = self.settings_webdav_url.text.trim().to_string();
         self.config.sync.webdav_user = self.settings_webdav_user.text.trim().to_string();
         self.config.sync.webdav_password = self.settings_webdav_pass.text.clone();
+        self.config.sync.webdav_e2ee_passphrase = self.settings_webdav_e2ee_pass.text.clone();
         self.config.sync.git_remote = self.settings_git_remote.text.trim().to_string();
         self.config.ai.base_url = self.settings_ai_base_url.text.trim().to_string();
         self.config.ai.api_key = self.settings_ai_api_key.text.trim().to_string();
@@ -3379,6 +3434,7 @@ impl MiDWorkspace {
             InputFocus::SettingsWebDavUrl => Some(&mut self.settings_webdav_url),
             InputFocus::SettingsWebDavUser => Some(&mut self.settings_webdav_user),
             InputFocus::SettingsWebDavPass => Some(&mut self.settings_webdav_pass),
+            InputFocus::SettingsWebDavE2eePass => Some(&mut self.settings_webdav_e2ee_pass),
             InputFocus::SettingsGitRemote => Some(&mut self.settings_git_remote),
             InputFocus::SettingsAiBaseUrl => Some(&mut self.settings_ai_base_url),
             InputFocus::SettingsAiApiKey => Some(&mut self.settings_ai_api_key),
@@ -4264,6 +4320,7 @@ impl MiDWorkspace {
             InputFocus::SettingsWebDavUrl => Some(&self.settings_webdav_url),
             InputFocus::SettingsWebDavUser => Some(&self.settings_webdav_user),
             InputFocus::SettingsWebDavPass => Some(&self.settings_webdav_pass),
+            InputFocus::SettingsWebDavE2eePass => Some(&self.settings_webdav_e2ee_pass),
             InputFocus::SettingsGitRemote => Some(&self.settings_git_remote),
             InputFocus::SettingsAiBaseUrl => Some(&self.settings_ai_base_url),
             InputFocus::SettingsAiApiKey => Some(&self.settings_ai_api_key),
@@ -4306,6 +4363,7 @@ impl MiDWorkspace {
                 | InputFocus::SettingsWebDavUrl
                 | InputFocus::SettingsWebDavUser
                 | InputFocus::SettingsWebDavPass
+                | InputFocus::SettingsWebDavE2eePass
                 | InputFocus::SettingsGitRemote
                 | InputFocus::SettingsAiBaseUrl
                 | InputFocus::SettingsAiApiKey
@@ -4672,6 +4730,7 @@ impl MiDWorkspace {
             | InputFocus::SettingsWebDavUrl
             | InputFocus::SettingsWebDavUser
             | InputFocus::SettingsWebDavPass
+            | InputFocus::SettingsWebDavE2eePass
             | InputFocus::SettingsGitRemote
             | InputFocus::SettingsAiBaseUrl
             | InputFocus::SettingsAiApiKey
@@ -5974,6 +6033,124 @@ impl MiDWorkspace {
                                                     ),
                                                 )),
                                         )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .pt(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap(px(1.5))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(t.text_primary)
+                                                                .truncate()
+                                                                .child(self.tr(
+                                                                    "settings.webdav_e2ee_title",
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(t.text_muted)
+                                                                .truncate()
+                                                                .child(self.tr(
+                                                                    "settings.webdav_e2ee_subtitle",
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("settings-dav-e2ee-toggle")
+                                                        .px(px(9.0))
+                                                        .py(px(3.5))
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .rounded(px(6.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .when(self.config.sync.webdav_e2ee, |d| {
+                                                            d.bg(t.accent_soft)
+                                                                .text_color(t.accent_primary)
+                                                        })
+                                                        .when(!self.config.sync.webdav_e2ee, |d| {
+                                                            d.bg(t.bg_sidebar)
+                                                                .border_1()
+                                                                .border_color(t.border_subtle)
+                                                                .text_color(t.text_muted)
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.config.sync.webdav_e2ee =
+                                                                !this.config.sync.webdav_e2ee;
+                                                            this.commit_settings_inputs();
+                                                            cx.notify();
+                                                        }))
+                                                        .child(if self.config.sync.webdav_e2ee {
+                                                            self.tr("settings.webdav_e2ee_on")
+                                                        } else {
+                                                            self.tr("settings.webdav_e2ee_off")
+                                                        }),
+                                                ),
+                                        )
+                                        .when(self.config.sync.webdav_e2ee, |sub| {
+                                            sub.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(div().flex_1().min_w_0().child(
+                                                        self.render_settings_text_field(
+                                                            "settings-dav-e2ee-pass",
+                                                            &self.settings_webdav_e2ee_pass,
+                                                            self.tr("settings.webdav_e2ee_pass"),
+                                                            InputFocus::SettingsWebDavE2eePass,
+                                                            true,
+                                                            cx,
+                                                        ),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .id("settings-dav-e2ee-decrypt")
+                                                            .px(px(9.0))
+                                                            .py(px(6.0))
+                                                            .flex_shrink_0()
+                                                            .whitespace_nowrap()
+                                                            .rounded(px(7.0))
+                                                            .bg(t.bg_sidebar)
+                                                            .border_1()
+                                                            .border_color(t.border_subtle)
+                                                            .hover(|s| s.bg(t.bg_hover))
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.5))
+                                                            .text_color(t.text_secondary)
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.commit_settings_inputs();
+                                                                    this.trigger_decrypt_webdav_to_plaintext(cx);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(self.tr(
+                                                                "settings.webdav_e2ee_decrypt",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_muted)
+                                                    .child(self.tr("settings.webdav_e2ee_hint")),
+                                            )
+                                        })
                                     })
                                     .when(self.config.sync.mode == SyncMode::Git, |el| {
                                         el.child(self.render_settings_text_field(
