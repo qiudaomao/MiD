@@ -34,6 +34,8 @@ impl MiDWorkspace {
                         div()
                             .flex()
                             .items_center()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(2.0))
                             .child(self.sidebar_tab_btn(
                                 "files",
@@ -54,6 +56,13 @@ impl MiDWorkspace {
                                 self.tr("sidebar.marks"),
                                 Icon::Bookmark,
                                 SidebarTab::Bookmarks,
+                                cx,
+                            ))
+                            .child(self.sidebar_tab_btn(
+                                "todos",
+                                self.tr("sidebar.todos"),
+                                Icon::Todos,
+                                SidebarTab::Todos,
                                 cx,
                             )),
                     )
@@ -112,13 +121,34 @@ impl MiDWorkspace {
                                 .when(filter_focused, |d| {
                                     d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.rename_target.is_some() {
-                                        this.commit_rename(cx);
-                                    }
-                                    this.input_focus = InputFocus::SidebarFilter;
-                                    cx.notify();
-                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if this.rename_target.is_some() {
+                                            this.commit_rename(cx);
+                                        }
+                                        this.text_input_mouse_down(
+                                            InputFocus::SidebarFilter,
+                                            false,
+                                            event,
+                                            window,
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.show_text_input_context_menu(
+                                            InputFocus::SidebarFilter,
+                                            event.position,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
                                 .child(icon(Icon::Search, px(12.0), t.text_muted))
                                 .child(self.sidebar_filter.render_content(
                                     self.tr("sidebar.filter_placeholder"),
@@ -195,6 +225,9 @@ impl MiDWorkspace {
                             SidebarTab::Tags => self.render_tags_list(cx).into_any_element(),
                             SidebarTab::Bookmarks => {
                                 self.render_bookmarks_list(cx).into_any_element()
+                            }
+                            SidebarTab::Todos => {
+                                self.render_todos_sidebar_list(cx).into_any_element()
                             }
                         }
                     }),
@@ -306,12 +339,13 @@ impl MiDWorkspace {
             .id(SharedString::from(format!("sbtab-{}", id_key)))
             .flex()
             .items_center()
-            .gap(px(4.0))
-            .px(px(7.0))
+            .gap(px(3.0))
+            .px(px(5.5))
             .py(px(3.5))
             .rounded(px(6.0))
             .cursor_pointer()
-            .text_size(px(11.0))
+            .whitespace_nowrap()
+            .text_size(px(10.5))
             .when(active, |el| {
                 el.bg(t.bg_glass_selected)
                     .text_color(t.accent_primary)
@@ -943,6 +977,187 @@ impl MiDWorkspace {
                             .child(icon(Icon::Close, px(11.0), t.text_muted)),
                     )
             }))
+            .into_any_element()
+    }
+
+    fn render_todos_sidebar_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let mut todo_files: Vec<(String, String)> = self
+            .vault
+            .notes
+            .iter()
+            .filter(|n| n.kind == NoteKind::Todo)
+            .map(|n| (n.rel_path.clone(), n.file_name.clone()))
+            .collect();
+        todo_files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+        let mut items = self.todos.items.clone();
+        items.sort_by_key(|it| (it.done, it.start_time));
+
+        if todo_files.is_empty() && items.is_empty() {
+            return div()
+                .p(px(10.0))
+                .text_xs()
+                .text_color(t.text_muted)
+                .child(self.tr("sidebar.no_todos"))
+                .into_any_element();
+        }
+
+        div()
+            .id("sidebar-todos-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(4.0))
+            .when(!todo_files.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px(px(6.0))
+                        .pt(px(2.0))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child(format!("{} ({})", self.tr("sidebar.todo_files"), todo_files.len())),
+                )
+                .children(todo_files.into_iter().enumerate().map(|(fi, (rel, name))| {
+                    let is_active = self.active_todo_rel.as_deref() == Some(rel.as_str());
+                    let rel_open = rel.clone();
+                    let rel_ctx = rel.clone();
+                    div()
+                        .id(SharedString::from(format!("sb-todo-file-{}", fi)))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(7.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .when(is_active, |d| {
+                            d.bg(t.bg_glass_selected)
+                                .text_color(t.accent_primary)
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!is_active, |d| {
+                            d.text_color(t.text_primary)
+                                .hover(|s| s.bg(t.bg_glass_hover))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_note(&rel_open, None);
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.show_sidebar_file_context_menu(
+                                    &rel_ctx,
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(icon(Icon::Todos, px(12.5), t.success))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .child(name),
+                        )
+                }))
+            })
+            .when(!items.is_empty(), |el| {
+                let pending = items.iter().filter(|i| !i.done).count();
+                el.child(
+                    div()
+                        .px(px(6.0))
+                        .pt(px(6.0))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child(format!(
+                            "{} ({}/{})",
+                            self.tr("sidebar.todo_items"),
+                            pending,
+                            items.len()
+                        )),
+                )
+                .children(items.into_iter().take(60).enumerate().map(|(ti, item)| {
+                    let id_toggle = item.id.clone();
+                    let completed = item.done;
+                    let title = item.title.clone();
+                    let cat = item.category.clone();
+                    div()
+                        .id(SharedString::from(format!("sb-todo-item-{}", ti)))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(7.0))
+                        .py(px(4.5))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(t.bg_glass_hover))
+                        .cursor_pointer()
+                        .text_xs()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.search_open = false;
+                            this.nav = crate::ui::ActiveNav::Todos;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("sb-todo-chk-{}", ti)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.todos.toggle_done(&id_toggle);
+                                    this.sync_active_todo_to_vault();
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    if completed {
+                                        Icon::CheckSquare
+                                    } else {
+                                        Icon::Square
+                                    },
+                                    px(12.5),
+                                    if completed { t.success } else { t.text_muted },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .when(completed, |d| d.line_through().text_color(t.text_muted))
+                                .when(!completed, |d| d.text_color(t.text_primary))
+                                .child(title),
+                        )
+                        .when(!cat.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_glass_control)
+                                    .text_size(px(9.5))
+                                    .text_color(t.text_muted)
+                                    .child(cat),
+                            )
+                        })
+                }))
+            })
             .into_any_element()
     }
 }

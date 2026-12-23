@@ -8,6 +8,7 @@ use mid_core::ai::{
     list_chat_sessions, load_chat_session, load_workspace_state, new_session_id, run_agent_turn,
 };
 use mid_core::config::AppConfig;
+use mid_core::http_client::{http_agent, read_response_string};
 use mid_core::http_server::run_http_server_blocking;
 use mid_core::mcp::run_stdio_server;
 use mid_core::todo::DEFAULT_TODO_FILENAME;
@@ -27,7 +28,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -178,54 +178,25 @@ impl Backend {
         json_body: Option<&Value>,
     ) -> Result<Value, String> {
         let url = format!("{}{}", base_url.trim_end_matches('/'), path_and_query);
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-sS",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "120",
-            "-X",
-            method,
-            "-H",
-            "Accept: application/json",
-        ]);
+        let agent = http_agent(10, 120);
+        let mut req = agent.request(method, &url).set("Accept", "application/json");
         if !token.trim().is_empty() {
-            cmd.arg("-H")
-                .arg(format!("Authorization: Bearer {}", token.trim()));
+            req = req.set("Authorization", &format!("Bearer {}", token.trim()));
         }
 
-        let mut tmp_file: Option<PathBuf> = None;
-        if let Some(body) = json_body {
-            let tmp = std::env::temp_dir().join(format!(
-                "mid_cli_req_{}.json",
-                uuid::Uuid::new_v4()
-            ));
+        let resp_res = if let Some(body) = json_body {
             let s = serde_json::to_string(body).map_err(|e| e.to_string())?;
-            fs::write(&tmp, s).map_err(|e| e.to_string())?;
-            cmd.args([
-                "-H",
-                "Content-Type: application/json",
-                "--data-binary",
-                &format!("@{}", tmp.display()),
-            ]);
-            tmp_file = Some(tmp);
-        }
-        cmd.arg(&url);
+            req.set("Content-Type", "application/json")
+                .send_bytes(s.as_bytes())
+        } else {
+            req.call()
+        };
 
-        let output = cmd.output();
-        if let Some(tmp) = tmp_file {
-            let _ = fs::remove_file(tmp);
-        }
-
-        let output = output.map_err(|e| format!("Failed invoking curl: {}", e))?;
-        if !output.status.success() {
-            return Err(format!(
-                "HTTP request failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = match resp_res {
+            Ok(resp) => read_response_string(resp)?,
+            Err(ureq::Error::Status(_code, resp)) => read_response_string(resp)?,
+            Err(ureq::Error::Transport(t)) => return Err(format!("HTTP request failed: {}", t)),
+        };
         let val: Value = serde_json::from_str(&stdout).map_err(|e| {
             let preview: String = stdout.chars().take(180).collect();
             format!("Invalid JSON from server ({}): {}", e, preview)

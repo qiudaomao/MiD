@@ -1,15 +1,22 @@
 use crate::ai::AiRole;
 use crate::icons::{Icon, icon};
-use crate::ui::{InputFocus, MiDWorkspace, track_ime_bounds};
+use crate::parser::{MdBlock, MdInline, parse_markdown_blocks};
+use crate::theme::Theme;
+use crate::ui::editor_view::merge_selection_highlight;
+use crate::ui::{
+    InputFocus, MiDWorkspace, PreviewPos, PreviewSelection, clamp_char_boundary, track_ime_bounds,
+    word_bounds_at,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use std::ops::Range;
 
 impl MiDWorkspace {
     /// Right-side collapsible AI Assistant sidebar styled to match the translucent left sidebar:
-    /// - Narrower 268px width directly over the window's native vibrancy backdrop
-    /// - Floating chat bubbles for each user/assistant message
-    /// - Live expanded tool-call progress while executing, auto-collapsed once finished (click to expand)
-    /// - Auto-fetched model dropdown picker + `.mid/chats/*.jsonl` session history
+    /// - Floating chat bubbles over the window's native vibrancy backdrop
+    /// - Full Markdown rendering for assistant replies (headings, lists, inline styles, code blocks w/ copy, tables, blockquotes)
+    /// - Mouse drag-to-select & Cmd/Ctrl+C copy + one-click Copy button + right-click menu on every message
+    /// - Multi-line composer supporting Shift+Enter for newline & Enter to send
     pub fn render_ai_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let input_focused = self.input_focus == InputFocus::AiChat;
@@ -20,6 +27,9 @@ impl MiDWorkspace {
             self.config.ai.model.clone()
         };
         let local_dev = self.config.effective_device_name();
+
+        // Clear stale TextLayout entries for this frame before repopulating during render
+        self.ai_layouts.borrow_mut().clear();
 
         div()
             .flex()
@@ -222,16 +232,19 @@ impl MiDWorkspace {
                                 .overflow_y_scroll()
                                 .p(px(4.0))
                                 .gap(px(2.0))
-                                .when(self.ai_models.is_empty() && !self.ai_models_loading, |d| {
-                                    d.child(
-                                        div()
-                                            .px(px(7.0))
-                                            .py(px(5.0))
-                                            .text_size(px(11.0))
-                                            .text_color(t.text_muted)
-                                            .child("Click Fetch Models or configure Base URL in Settings."),
-                                    )
-                                })
+                                .when(
+                                    self.ai_models.is_empty() && !self.ai_models_loading,
+                                    |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(5.0))
+                                                .text_size(px(11.0))
+                                                .text_color(t.text_muted)
+                                                .child("Click Fetch Models or configure Base URL in Settings."),
+                                        )
+                                    },
+                                )
                                 .children(self.ai_models.iter().enumerate().map(|(mi, m)| {
                                     let active = m == &self.config.ai.model;
                                     let chosen = m.clone();
@@ -251,21 +264,16 @@ impl MiDWorkspace {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                         })
                                         .when(!active, |d| {
-                                            d.text_color(t.text_secondary)
-                                                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                            d.text_color(t.text_secondary).hover(|s| {
+                                                s.bg(t.bg_hover).text_color(t.text_primary)
+                                            })
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.select_ai_model(chosen.clone(), cx);
                                             this.ai_model_picker_open = false;
                                             cx.notify();
                                         }))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .child(m.clone()),
-                                        )
+                                        .child(div().flex_1().min_w_0().truncate().child(m.clone()))
                                         .when(active, |d| d.child("✓"))
                                 })),
                         ),
@@ -367,7 +375,7 @@ impl MiDWorkspace {
                         })),
                 )
             })
-            // 4. Floating bubble transcript directly over the translucent vibrancy backdrop
+            // 4. Floating bubble transcript with selectable Markdown & one-click Copy
             .child(
                 div()
                     .id("ai-messages-scroll")
@@ -422,9 +430,9 @@ impl MiDWorkspace {
                         let is_user = msg.role == AiRole::User;
                         let show_dev = !msg.device.is_empty() && msg.device != local_dev;
                         let has_tools = !is_user && !msg.tool_trace.is_empty();
-                        // Tool calls are auto-collapsed once reply arrives; click to expand/collapse!
                         let tools_expanded = self.ai_expanded_tool_msgs.contains(&mi);
                         let tool_count = msg.tool_trace.len();
+                        let raw_copy = msg.content.clone();
 
                         div()
                             .id(SharedString::from(format!("ai-msg-{}", mi)))
@@ -433,7 +441,7 @@ impl MiDWorkspace {
                             .gap(px(3.0))
                             .w_full()
                             .when(is_user, |el| el.items_end().pl(px(18.0)))
-                            .when(!is_user, |el| el.items_start().pr(px(10.0)))
+                            .when(!is_user, |el| el.items_start().pr(px(6.0)))
                             .when(show_dev, |el| {
                                 el.child(
                                     div()
@@ -448,7 +456,7 @@ impl MiDWorkspace {
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.0))
-                                    .max_w_full()
+                                    .w_full()
                                     .px(px(10.5))
                                     .py(px(8.0))
                                     .rounded(px(12.0))
@@ -467,6 +475,18 @@ impl MiDWorkspace {
                                             .shadow_xs()
                                             .text_color(t.text_primary)
                                     })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.show_ai_message_context_menu(
+                                                mi,
+                                                event.position,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
                                     // Auto-collapsed tool calls summary pill inside assistant bubble
                                     .when(has_tools, |d| {
                                         d.child(
@@ -540,10 +560,70 @@ impl MiDWorkspace {
                                                 }),
                                         )
                                     })
-                                    .child(msg.content.clone()),
+                                    // Message content: full selectable Markdown for assistant, selectable plain text for user
+                                    .child(if is_user {
+                                        self.render_ai_selectable_text(
+                                            mi,
+                                            0,
+                                            msg.content.clone(),
+                                            Vec::new(),
+                                            true,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        self.render_ai_markdown_body(mi, &msg.content, cx)
+                                            .into_any_element()
+                                    })
+                                    // Compact Copy button bar at bottom-right of assistant replies
+                                    .when(!is_user, |d| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .pt(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "ai-msg-copy-{}",
+                                                            mi
+                                                        )))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.5))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .hover(|s| s.bg(t.bg_hover))
+                                                        .cursor_pointer()
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.text_muted)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        raw_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                let msg = this.tr("ai.copied");
+                                                                this.notify_toast(msg, cx);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(icon(
+                                                            Icon::Copy,
+                                                            px(10.0),
+                                                            t.text_muted,
+                                                        ))
+                                                        .child(self.tr("ai.copy")),
+                                                ),
+                                        )
+                                    }),
                             )
                     }))
-                    // Live EXPANDED tool-call progress bubble while AI is executing (auto-collapses when reply arrives!)
+                    // Live EXPANDED tool-call progress bubble while AI is executing
                     .when(self.ai_loading, |el| {
                         el.child(
                             div()
@@ -603,11 +683,11 @@ impl MiDWorkspace {
                         )
                     }),
             )
-            // 5. Bottom translucent composer bar (matches left sidebar filter style)
+            // 5. Bottom multi-line composer bar (Shift+Enter inserts newline, Enter sends)
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_end()
                     .gap(px(5.0))
                     .flex_shrink_0()
                     .pt(px(4.0))
@@ -618,9 +698,12 @@ impl MiDWorkspace {
                             .id("ai-chat-input")
                             .relative()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .flex_1()
                             .min_w_0()
+                            .min_h(px(28.0))
+                            .max_h(px(120.0))
+                            .overflow_y_scroll()
                             .px(px(8.0))
                             .py(px(5.5))
                             .rounded(px(8.0))
@@ -633,14 +716,35 @@ impl MiDWorkspace {
                             })
                             .cursor_text()
                             .text_xs()
+                            .line_height(relative(1.45))
                             .when(input_focused, |d| {
                                 d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
                             })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.focus_handle.focus(window);
-                                this.input_focus = InputFocus::AiChat;
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.text_input_mouse_down(
+                                        InputFocus::AiChat,
+                                        false,
+                                        event,
+                                        window,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.show_text_input_context_menu(
+                                        InputFocus::AiChat,
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .child(self.ai_input.render_content(
                                 self.tr("ai.placeholder"),
                                 input_focused,
@@ -680,4 +784,588 @@ impl MiDWorkspace {
                     ),
             )
     }
+
+    fn ai_selection_range_for_block(
+        &self,
+        msg_idx: usize,
+        block_idx: usize,
+        text_len: usize,
+    ) -> Option<Range<usize>> {
+        let (sel_msg, sel) = self.ai_selection?;
+        if sel_msg != msg_idx || sel.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        if block_idx < start.block_idx || block_idx > end.block_idx {
+            return None;
+        }
+        let s = if block_idx == start.block_idx {
+            start.byte_offset.min(text_len)
+        } else {
+            0
+        };
+        let e = if block_idx == end.block_idx {
+            end.byte_offset.min(text_len)
+        } else {
+            text_len
+        };
+        if s < e { Some(s..e) } else { None }
+    }
+
+    fn render_ai_selectable_text(
+        &self,
+        msg_idx: usize,
+        block_idx: usize,
+        text: String,
+        base_highlights: Vec<(Range<usize>, HighlightStyle)>,
+        is_user_bubble: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let sel_range = self.ai_selection_range_for_block(msg_idx, block_idx, text.len());
+        let sel_bg = if is_user_bubble {
+            hsla(0.0, 0.0, 1.0, 0.30).into()
+        } else {
+            t.selection_bg.into()
+        };
+        let final_highlights = if let Some(sel) = sel_range {
+            merge_selection_highlight(base_highlights, sel, sel_bg)
+        } else {
+            base_highlights
+        };
+
+        let styled = if final_highlights.is_empty() {
+            StyledText::new(text.clone())
+        } else {
+            StyledText::new(text.clone()).with_highlights(final_highlights)
+        };
+        let layout_handle = styled.layout().clone();
+        self.ai_layouts
+            .borrow_mut()
+            .insert((msg_idx, block_idx), (text, layout_handle.clone()));
+
+        div()
+            .w_full()
+            .min_w_0()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_handle.focus(window);
+                    // Defocus text input so Ctrl/Cmd+C copies AI chat selection cleanly
+                    if this.input_focus == InputFocus::AiChat {
+                        this.input_focus = InputFocus::Editor;
+                    }
+                    let raw_text = this
+                        .ai_layouts
+                        .borrow()
+                        .get(&(msg_idx, block_idx))
+                        .map(|(s, _)| s.clone())
+                        .unwrap_or_default();
+                    let offset = match layout_handle.index_for_position(event.position) {
+                        Ok(ix) | Err(ix) => clamp_char_boundary(&raw_text, ix),
+                    };
+
+                    if event.click_count >= 3 {
+                        this.ai_selection = Some((
+                            msg_idx,
+                            PreviewSelection {
+                                anchor: PreviewPos {
+                                    block_idx,
+                                    byte_offset: 0,
+                                },
+                                head: PreviewPos {
+                                    block_idx,
+                                    byte_offset: raw_text.len(),
+                                },
+                            },
+                        ));
+                        this.ai_dragging = false;
+                    } else if event.click_count == 2 {
+                        let range = word_bounds_at(&raw_text, offset);
+                        this.ai_selection = Some((
+                            msg_idx,
+                            PreviewSelection {
+                                anchor: PreviewPos {
+                                    block_idx,
+                                    byte_offset: range.start,
+                                },
+                                head: PreviewPos {
+                                    block_idx,
+                                    byte_offset: range.end,
+                                },
+                            },
+                        ));
+                        this.ai_dragging = false;
+                    } else if event.modifiers.shift {
+                        let anchor = this
+                            .ai_selection
+                            .filter(|(m, _)| *m == msg_idx)
+                            .map(|(_, s)| s.anchor)
+                            .unwrap_or(PreviewPos {
+                                block_idx,
+                                byte_offset: offset,
+                            });
+                        this.ai_selection = Some((
+                            msg_idx,
+                            PreviewSelection {
+                                anchor,
+                                head: PreviewPos {
+                                    block_idx,
+                                    byte_offset: offset,
+                                },
+                            },
+                        ));
+                        this.ai_dragging = true;
+                    } else {
+                        let pos = PreviewPos {
+                            block_idx,
+                            byte_offset: offset,
+                        };
+                        this.ai_selection = Some((
+                            msg_idx,
+                            PreviewSelection {
+                                anchor: pos,
+                                head: pos,
+                            },
+                        ));
+                        this.ai_dragging = true;
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(styled)
+    }
+
+    fn render_ai_markdown_body(
+        &self,
+        msg_idx: usize,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let blocks = parse_markdown_blocks(content);
+        if blocks.is_empty() {
+            return div()
+                .w_full()
+                .min_w_0()
+                .child(self.render_ai_selectable_text(
+                    msg_idx,
+                    0,
+                    content.to_string(),
+                    Vec::new(),
+                    false,
+                    cx,
+                ));
+        }
+
+        let mut container = div().flex().flex_col().w_full().min_w_0().gap(px(5.0));
+        let mut seq_idx = 0usize;
+
+        for block in blocks {
+            match block {
+                MdBlock::Heading { level, text } => {
+                    let b_idx = seq_idx;
+                    seq_idx += 1;
+                    let sz = match level {
+                        1 => px(14.5),
+                        2 => px(13.5),
+                        3 => px(12.5),
+                        _ => px(12.0),
+                    };
+                    container = container.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pt(px(2.0))
+                            .text_size(sz)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text_primary)
+                            .child(self.render_ai_selectable_text(
+                                msg_idx,
+                                b_idx,
+                                text,
+                                Vec::new(),
+                                false,
+                                cx,
+                            )),
+                    );
+                }
+                MdBlock::Paragraph(inlines) => {
+                    let b_idx = seq_idx;
+                    seq_idx += 1;
+                    let (plain, hl) = build_ai_inlines(&inlines, t);
+                    container = container.child(self.render_ai_selectable_text(
+                        msg_idx,
+                        b_idx,
+                        plain,
+                        hl,
+                        false,
+                        cx,
+                    ));
+                }
+                MdBlock::ListItem {
+                    ordered,
+                    checked,
+                    inlines,
+                    ..
+                } => {
+                    let b_idx = seq_idx;
+                    seq_idx += 1;
+                    let (plain, hl) = build_ai_inlines(&inlines, t);
+                    let bullet = if let Some(done) = checked {
+                        if done { "☑".to_string() } else { "☐".to_string() }
+                    } else if let Some(num) = ordered {
+                        format!("{}.", num)
+                    } else {
+                        "•".to_string()
+                    };
+                    container = container.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(5.0))
+                            .pl(px(3.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(t.accent_primary)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(bullet),
+                            )
+                            .child(self.render_ai_selectable_text(
+                                msg_idx,
+                                b_idx,
+                                plain,
+                                hl,
+                                false,
+                                cx,
+                            )),
+                    );
+                }
+                MdBlock::BlockQuote(quote_text) => {
+                    let b_idx = seq_idx;
+                    seq_idx += 1;
+                    container = container.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pl(px(8.0))
+                            .py(px(3.0))
+                            .border_l_2()
+                            .border_color(t.accent_primary)
+                            .bg(t.bg_elevated)
+                            .rounded_r(px(5.0))
+                            .text_color(t.text_secondary)
+                            .child(self.render_ai_selectable_text(
+                                msg_idx,
+                                b_idx,
+                                quote_text,
+                                Vec::new(),
+                                false,
+                                cx,
+                            )),
+                    );
+                }
+                MdBlock::CodeBlock { language, code } => {
+                    let b_idx = seq_idx;
+                    seq_idx += 1;
+                    let code_copy = code.clone();
+                    let lang_lbl = if language.trim().is_empty() {
+                        "code".to_string()
+                    } else {
+                        language
+                    };
+                    container = container.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .min_w_0()
+                            .rounded(px(7.0))
+                            .bg(t.bg_code)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .bg(t.bg_elevated)
+                                    .border_b_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_size(px(9.5))
+                                            .text_color(t.text_muted)
+                                            .child(lang_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ai-code-copy-{}-{}",
+                                                msg_idx, b_idx
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .cursor_pointer()
+                                            .text_size(px(9.5))
+                                            .text_color(t.text_muted)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    code_copy.clone(),
+                                                ));
+                                                let msg = this.tr("ai.copied");
+                                                this.notify_toast(msg, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(icon(Icon::Copy, px(9.5), t.text_muted))
+                                            .child(self.tr("ai.copy")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p(px(8.0))
+                                    .font_family("monospace")
+                                    .text_size(px(11.0))
+                                    .line_height(relative(1.45))
+                                    .text_color(t.text_primary)
+                                    .child(self.render_ai_selectable_text(
+                                        msg_idx,
+                                        b_idx,
+                                        code,
+                                        Vec::new(),
+                                        false,
+                                        cx,
+                                    )),
+                            ),
+                    );
+                }
+                MdBlock::MathBlock(tex) => {
+                    let b_idx = seq_idx;
+                    seq_idx += 1;
+                    container = container.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_elevated)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .font_family("monospace")
+                            .text_size(px(11.0))
+                            .text_color(t.accent_primary)
+                            .child(self.render_ai_selectable_text(
+                                msg_idx,
+                                b_idx,
+                                tex,
+                                Vec::new(),
+                                false,
+                                cx,
+                            )),
+                    );
+                }
+                MdBlock::Table { headers, rows } => {
+                    let b_idx = seq_idx;
+                    seq_idx += 1;
+                    let mut lines = Vec::new();
+                    if !headers.is_empty() {
+                        lines.push(headers.join(" | "));
+                        lines.push(
+                            headers
+                                .iter()
+                                .map(|_| "---")
+                                .collect::<Vec<_>>()
+                                .join(" | "),
+                        );
+                    }
+                    for r in &rows {
+                        lines.push(r.join(" | "));
+                    }
+                    let tbl_text = lines.join("\n");
+                    container = container.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_elevated)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .font_family("monospace")
+                            .text_size(px(10.5))
+                            .text_color(t.text_primary)
+                            .child(self.render_ai_selectable_text(
+                                msg_idx,
+                                b_idx,
+                                tbl_text,
+                                Vec::new(),
+                                false,
+                                cx,
+                            )),
+                    );
+                }
+                MdBlock::ThematicBreak => {
+                    container = container.child(
+                        div().w_full().h(px(1.0)).my(px(2.0)).bg(t.border_subtle),
+                    );
+                }
+                MdBlock::Image { alt, path } => {
+                    let b_idx = seq_idx;
+                    seq_idx += 1;
+                    let txt = if alt.is_empty() {
+                        format!("[Image: {}]", path)
+                    } else {
+                        format!("[{}: {}]", alt, path)
+                    };
+                    container = container.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.text_muted)
+                            .child(self.render_ai_selectable_text(
+                                msg_idx,
+                                b_idx,
+                                txt,
+                                Vec::new(),
+                                false,
+                                cx,
+                            )),
+                    );
+                }
+            }
+        }
+
+        container
+    }
+}
+
+fn build_ai_inlines(inlines: &[MdInline], t: Theme) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let mut full_text = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+
+    for inline in inlines {
+        let start = full_text.len();
+        match inline {
+            MdInline::Text(s) => full_text.push_str(s),
+            MdInline::Strong(s) => {
+                full_text.push_str(s);
+                highlights.push((
+                    start..full_text.len(),
+                    HighlightStyle {
+                        color: Some(t.text_primary.into()),
+                        font_weight: Some(FontWeight::BOLD),
+                        ..Default::default()
+                    },
+                ));
+            }
+            MdInline::Emphasis(s) => {
+                full_text.push_str(s);
+                highlights.push((
+                    start..full_text.len(),
+                    HighlightStyle {
+                        color: Some(t.text_primary.into()),
+                        font_style: Some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                ));
+            }
+            MdInline::Strikethrough(s) => {
+                full_text.push_str(s);
+                highlights.push((
+                    start..full_text.len(),
+                    HighlightStyle {
+                        color: Some(t.text_muted.into()),
+                        strikethrough: Some(StrikethroughStyle {
+                            thickness: px(1.0),
+                            color: Some(t.text_muted.into()),
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+            MdInline::Code(s) => {
+                full_text.push(' ');
+                full_text.push_str(s);
+                full_text.push(' ');
+                highlights.push((
+                    start..full_text.len(),
+                    HighlightStyle {
+                        color: Some(t.accent_primary.into()),
+                        background_color: Some(t.bg_code.into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+            MdInline::Math(tex) => {
+                full_text.push(' ');
+                full_text.push_str(tex);
+                full_text.push(' ');
+                highlights.push((
+                    start..full_text.len(),
+                    HighlightStyle {
+                        color: Some(t.accent_primary.into()),
+                        background_color: Some(t.accent_soft.into()),
+                        font_style: Some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                ));
+            }
+            MdInline::Link { text, .. } => {
+                full_text.push_str(text);
+                highlights.push((
+                    start..full_text.len(),
+                    HighlightStyle {
+                        color: Some(t.accent_primary.into()),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(t.accent_primary.into()),
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+            MdInline::WikiLink { target, alias } => {
+                full_text.push_str(if alias.is_empty() { target } else { alias });
+                highlights.push((
+                    start..full_text.len(),
+                    HighlightStyle {
+                        color: Some(t.accent_primary.into()),
+                        font_weight: Some(FontWeight::MEDIUM),
+                        ..Default::default()
+                    },
+                ));
+            }
+            MdInline::Tag(tag) => {
+                full_text.push('#');
+                full_text.push_str(tag);
+                highlights.push((
+                    start..full_text.len(),
+                    HighlightStyle {
+                        color: Some(t.accent_primary.into()),
+                        background_color: Some(t.accent_soft.into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+    }
+
+    (full_text, highlights)
 }

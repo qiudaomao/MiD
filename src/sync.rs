@@ -1,11 +1,13 @@
 use crate::config::{SyncConfig, SyncMode, ensure_mid_dir, sanitize_device_slug};
 use crate::crypto::{E2EE_DIR, E2EE_FILES_DIR, E2EE_MANIFEST_PATH, E2eeKeys, E2eeManifest};
+use crate::http_client::{
+    basic_auth_header, http_agent, no_window_command, read_response_bytes, read_response_string,
+};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use walkdir::WalkDir;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,7 +269,7 @@ pub fn resolve_conflict(
     match conflict.source {
         ConflictSource::WebDav => {
             if !cfg.webdav_url.trim().is_empty() {
-                let backend = CurlWebDavBackend { cfg };
+                let backend = UreqWebDavBackend::new(cfg);
                 resolve_webdav_conflict_with_backend(
                     vault_root,
                     cfg,
@@ -308,12 +310,12 @@ pub fn decrypt_webdav_to_plaintext(
     } else {
         device_name.trim()
     };
-    let backend = CurlWebDavBackend { cfg };
+    let backend = UreqWebDavBackend::new(cfg);
     decrypt_webdav_to_plaintext_with_backend(vault_root, cfg, dev, &backend)
 }
 
 // =============================================================================
-// WebDAV Sync + End-to-End Encryption (zero extra HTTP deps, uses system `curl`)
+// WebDAV Sync + End-to-End Encryption (built-in pure-Rust HTTP via `ureq`)
 // =============================================================================
 
 trait WebDavBackend {
@@ -330,16 +332,30 @@ trait WebDavBackend {
     fn delete(&self, rel_path: &str) -> Result<(), String>;
 }
 
-#[cfg(windows)]
-const NULL_DEV: &str = "NUL";
-#[cfg(not(windows))]
-const NULL_DEV: &str = "/dev/null";
-
-struct CurlWebDavBackend<'a> {
+struct UreqWebDavBackend<'a> {
     cfg: &'a SyncConfig,
+    agent: ureq::Agent,
 }
 
-impl<'a> CurlWebDavBackend<'a> {
+impl<'a> UreqWebDavBackend<'a> {
+    fn new(cfg: &'a SyncConfig) -> Self {
+        Self {
+            cfg,
+            agent: http_agent(10, 30),
+        }
+    }
+
+    fn apply_auth(&self, req: ureq::Request) -> ureq::Request {
+        if !self.cfg.webdav_user.trim().is_empty() || !self.cfg.webdav_password.is_empty() {
+            req.set(
+                "Authorization",
+                &basic_auth_header(self.cfg.webdav_user.trim(), &self.cfg.webdav_password),
+            )
+        } else {
+            req
+        }
+    }
+
     fn propfind_once(&self, sub_dir: &str, depth: &str) -> Result<(u16, String), String> {
         let base = webdav_base_url(self.cfg)?;
         let url = if sub_dir.trim().is_empty() {
@@ -348,43 +364,27 @@ impl<'a> CurlWebDavBackend<'a> {
             format!("{}/{}/", base, encode_url_path(sub_dir.trim_matches('/')))
         };
         let body = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>"#;
-        let out_tmp =
-            std::env::temp_dir().join(format!("mid_dav_pf_{}.xml", uuid::Uuid::new_v4()));
+        let req = self
+            .apply_auth(self.agent.request("PROPFIND", &url))
+            .set("Depth", depth)
+            .set("Content-Type", "application/xml; charset=utf-8");
 
-        let output = curl_base_cmd(self.cfg)
-            .args([
-                "-X",
-                "PROPFIND",
-                "-H",
-                &format!("Depth: {}", depth),
-                "-H",
-                "Content-Type: application/xml; charset=utf-8",
-                "--data-binary",
-                body,
-                "-o",
-                &out_tmp.display().to_string(),
-                "-w",
-                "%{http_code}",
-                &url,
-            ])
-            .output();
-        let xml_bytes = fs::read(&out_tmp).unwrap_or_default();
-        let _ = fs::remove_file(&out_tmp);
-
-        let output = output.map_err(|e| format!("Failed to invoke curl for WebDAV: {}", e))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("WebDAV PROPFIND failed: {}", stderr.trim()));
+        match req.send_bytes(body.as_bytes()) {
+            Ok(resp) => {
+                let code = resp.status();
+                let xml = read_response_string(resp)?;
+                Ok((code, xml))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let xml = read_response_string(resp).unwrap_or_default();
+                Ok((code, xml))
+            }
+            Err(ureq::Error::Transport(t)) => Err(format!("WebDAV PROPFIND failed: {}", t)),
         }
-        let code: u16 = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0);
-        Ok((code, String::from_utf8_lossy(&xml_bytes).to_string()))
     }
 }
 
-impl<'a> WebDavBackend for CurlWebDavBackend<'a> {
+impl<'a> WebDavBackend for UreqWebDavBackend<'a> {
     fn propfind(&self, sub_dir: &str, depth: &str) -> Result<BTreeMap<String, String>, String> {
         let base = webdav_base_url(self.cfg)?;
         let (code, xml) = self.propfind_once(sub_dir, depth)?;
@@ -428,39 +428,15 @@ impl<'a> WebDavBackend for CurlWebDavBackend<'a> {
     fn get_bytes(&self, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
         let base = webdav_base_url(self.cfg)?;
         let url = format!("{}/{}", base, encode_url_path(rel_path));
-        let out_tmp =
-            std::env::temp_dir().join(format!("mid_dav_get_{}.bin", uuid::Uuid::new_v4()));
-        let output = curl_base_cmd(self.cfg)
-            .args([
-                "-o",
-                &out_tmp.display().to_string(),
-                "-w",
-                "%{http_code}",
-                &url,
-            ])
-            .output();
-        let data = fs::read(&out_tmp).unwrap_or_default();
-        let _ = fs::remove_file(&out_tmp);
-
-        let output = output.map_err(|e| format!("WebDAV GET error: {}", e))?;
-        if !output.status.success() {
-            return Err(format!(
-                "WebDAV GET {} failed: {}",
-                rel_path,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+        let req = self.apply_auth(self.agent.get(&url));
+        match req.call() {
+            Ok(resp) => Ok(Some(read_response_bytes(resp)?)),
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(ureq::Error::Status(code, _)) => {
+                Err(format!("WebDAV GET {} returned HTTP {}", rel_path, code))
+            }
+            Err(ureq::Error::Transport(t)) => Err(format!("WebDAV GET {} failed: {}", rel_path, t)),
         }
-        let code: u16 = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0);
-        if code == 404 {
-            return Ok(None);
-        }
-        if !(200..300).contains(&code) {
-            return Err(format!("WebDAV GET {} returned HTTP {}", rel_path, code));
-        }
-        Ok(Some(data))
     }
 
     fn put_bytes(
@@ -471,91 +447,44 @@ impl<'a> WebDavBackend for CurlWebDavBackend<'a> {
     ) -> Result<String, String> {
         let base = webdav_base_url(self.cfg)?;
         let url = format!("{}/{}", base, encode_url_path(rel_path));
-        let tmp = std::env::temp_dir().join(format!("mid_dav_{}.tmp", uuid::Uuid::new_v4()));
-        let hdr_tmp =
-            std::env::temp_dir().join(format!("mid_dav_hdr_{}.tmp", uuid::Uuid::new_v4()));
-        fs::write(&tmp, data).map_err(|e| e.to_string())?;
-
-        let output = curl_base_cmd(self.cfg)
-            .args([
-                "-X",
-                "PUT",
-                "-H",
-                &format!("Content-Type: {}", content_type),
-                "--data-binary",
-                &format!("@{}", tmp.display()),
-                "-D",
-                &hdr_tmp.display().to_string(),
-                "-o",
-                NULL_DEV,
-                "-w",
-                "%{http_code}",
-                &url,
-            ])
-            .output();
-        let _ = fs::remove_file(&tmp);
-        let hdrs = fs::read_to_string(&hdr_tmp).unwrap_or_default();
-        let _ = fs::remove_file(&hdr_tmp);
-
-        let output = output.map_err(|e| format!("WebDAV PUT error: {}", e))?;
-        if !output.status.success() {
-            return Err(format!(
-                "WebDAV PUT {} failed: {}",
-                rel_path,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+        let req = self
+            .apply_auth(self.agent.put(&url))
+            .set("Content-Type", content_type);
+        match req.send_bytes(data) {
+            Ok(resp) => {
+                let etag = resp
+                    .header("etag")
+                    .or_else(|| resp.header("ETag"))
+                    .map(|v| v.trim().trim_matches('"').to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| fnv1a_hex(data));
+                Ok(etag)
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                Err(format!("WebDAV PUT {} returned HTTP {}", rel_path, code))
+            }
+            Err(ureq::Error::Transport(t)) => Err(format!("WebDAV PUT {} failed: {}", rel_path, t)),
         }
-        let code: u16 = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0);
-        if !(200..300).contains(&code) {
-            return Err(format!("WebDAV PUT {} returned HTTP {}", rel_path, code));
-        }
-
-        let etag = hdrs
-            .lines()
-            .find_map(|l| {
-                let lower = l.to_ascii_lowercase();
-                if lower.starts_with("etag:") {
-                    Some(l[5..].trim().trim_matches('"').to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| fnv1a_hex(data));
-        Ok(etag)
     }
 
     fn mkcol(&self, dir_path: &str) -> Result<(), String> {
         let base = webdav_base_url(self.cfg)?;
         let url = format!("{}/{}", base, encode_url_path(dir_path.trim_matches('/')));
-        let _ = curl_base_cmd(self.cfg).args(["-X", "MKCOL", &url]).output();
+        let _ = self.apply_auth(self.agent.request("MKCOL", &url)).call();
         Ok(())
     }
 
     fn delete(&self, rel_path: &str) -> Result<(), String> {
         let base = webdav_base_url(self.cfg)?;
         let url = format!("{}/{}", base, encode_url_path(rel_path.trim_matches('/')));
-        let output = curl_base_cmd(self.cfg)
-            .args(["-X", "DELETE", "-o", NULL_DEV, "-w", "%{http_code}", &url])
-            .output()
-            .map_err(|e| format!("WebDAV DELETE error: {}", e))?;
-        if !output.status.success() {
-            return Err(format!(
-                "WebDAV DELETE {} failed: {}",
-                rel_path,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let code: u16 = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0);
-        if code == 404 || (200..300).contains(&code) {
-            Ok(())
-        } else {
-            Err(format!("WebDAV DELETE {} returned HTTP {}", rel_path, code))
+        match self.apply_auth(self.agent.delete(&url)).call() {
+            Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
+            Err(ureq::Error::Status(code, _)) => {
+                Err(format!("WebDAV DELETE {} returned HTTP {}", rel_path, code))
+            }
+            Err(ureq::Error::Transport(t)) => {
+                Err(format!("WebDAV DELETE {} failed: {}", rel_path, t))
+            }
         }
     }
 }
@@ -696,19 +625,6 @@ fn webdav_base_url(cfg: &SyncConfig) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-fn curl_base_cmd(cfg: &SyncConfig) -> Command {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "--connect-timeout", "10", "--max-time", "30"]);
-    if !cfg.webdav_user.trim().is_empty() || !cfg.webdav_password.is_empty() {
-        cmd.arg("-u").arg(format!(
-            "{}:{}",
-            cfg.webdav_user.trim(),
-            cfg.webdav_password
-        ));
-    }
-    cmd
-}
-
 fn extract_xml_tag<'a>(chunk: &'a str, tag_local: &str) -> Option<&'a str> {
     let lower = chunk.to_ascii_lowercase();
     // Match `<tag`, `<d:tag`, `<lp1:tag`, etc.
@@ -841,7 +757,7 @@ fn run_webdav_sync(
     cfg: &SyncConfig,
     device_name: &str,
 ) -> Result<SyncReport, String> {
-    let backend = CurlWebDavBackend { cfg };
+    let backend = UreqWebDavBackend::new(cfg);
     run_webdav_sync_with_backend(vault_root, cfg, device_name, &backend)
 }
 
@@ -1560,7 +1476,7 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
 // =============================================================================
 
 fn run_git(vault_root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let output = no_window_command("git")
         .current_dir(vault_root)
         .args(args)
         .output()

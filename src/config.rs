@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SyncMode {
@@ -163,7 +162,10 @@ impl Default for VaultMidConfig {
 pub fn default_device_name() -> String {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("scutil").args(["--get", "ComputerName"]).output() {
+        if let Ok(out) = crate::http_client::no_window_command("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+        {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !s.is_empty() {
@@ -178,7 +180,7 @@ pub fn default_device_name() -> String {
             return trimmed.to_string();
         }
     }
-    if let Ok(out) = Command::new("hostname").arg("-s").output() {
+    if let Ok(out) = crate::http_client::no_window_command("hostname").arg("-s").output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !s.is_empty() {

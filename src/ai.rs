@@ -1,4 +1,5 @@
 use crate::config::AiConfig;
+use crate::http_client::{http_agent, read_response_string};
 use crate::parser::{extract_all_tags, split_frontmatter};
 use crate::search::find_ascii_case_insensitive;
 use crate::todo::{TodoColor, TodoItem, TodoStore};
@@ -11,7 +12,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use walkdir::WalkDir;
 
@@ -830,32 +830,16 @@ pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
         .trim_end_matches('/');
     let endpoint = format!("{}/models", trimmed_base);
 
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "20",
-        "-H",
-        "Accept: application/json",
-    ]);
+    let agent = http_agent(10, 20);
+    let mut req = agent.get(&endpoint).set("Accept", "application/json");
     if !cfg.api_key.trim().is_empty() {
-        cmd.arg("-H")
-            .arg(format!("Authorization: Bearer {}", cfg.api_key.trim()));
+        req = req.set("Authorization", &format!("Bearer {}", cfg.api_key.trim()));
     }
-    cmd.arg(&endpoint);
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to invoke curl: {}", e))?;
-    if !output.status.success() {
-        return Err(format!(
-            "Failed to fetch models: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let body = String::from_utf8_lossy(&output.stdout);
+    let body = match req.call() {
+        Ok(resp) => read_response_string(resp)?,
+        Err(ureq::Error::Status(_code, resp)) => read_response_string(resp)?,
+        Err(ureq::Error::Transport(t)) => return Err(format!("Failed to fetch models: {}", t)),
+    };
     parse_models_json(&body)
 }
 
@@ -1103,39 +1087,20 @@ pub fn run_agent_turn(
 }
 
 fn post_openai_json(endpoint: &str, api_key: &str, payload: &Value) -> Result<String, String> {
-    let tmp = std::env::temp_dir().join(format!("mid_ai_req_{}.json", uuid::Uuid::new_v4()));
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
-
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "90",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-    ]);
+    let agent = http_agent(15, 90);
+    let mut req = agent
+        .post(endpoint)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json");
     if !api_key.trim().is_empty() {
-        cmd.arg("-H")
-            .arg(format!("Authorization: Bearer {}", api_key.trim()));
+        req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
     }
-    cmd.args(["--data-binary", &format!("@{}", tmp.display()), endpoint]);
-
-    let output = cmd.output();
-    let _ = fs::remove_file(&tmp);
-
-    let output = output.map_err(|e| format!("Failed to invoke curl: {}", e))?;
-    if !output.status.success() {
-        return Err(format!(
-            "AI request failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    match req.send_bytes(body.as_bytes()) {
+        Ok(resp) => read_response_string(resp),
+        Err(ureq::Error::Status(_code, resp)) => read_response_string(resp),
+        Err(ureq::Error::Transport(t)) => Err(format!("AI request failed: {}", t)),
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 #[cfg(test)]

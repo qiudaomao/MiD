@@ -1,6 +1,7 @@
+use crate::http_client::{http_agent, http_agent_no_redirects, no_window_command};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const GITHUB_REPO: &str = "qiudaomao/MiD";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -111,27 +112,19 @@ pub fn check_for_update() -> Result<UpdateCheck, String> {
 
 pub fn check_for_update_repo(repo: &str, current_version: &str) -> Result<UpdateCheck, String> {
     let url = format!("https://github.com/{}/releases/latest", repo);
-    let output = Command::new("curl")
-        .args([
-            "-sSI",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "15",
-            &url,
-        ])
-        .output()
-        .map_err(|e| format!("Failed invoking curl: {}", e))?;
+    let agent = http_agent_no_redirects(8, 15);
+    let resp = match agent.head(&url).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(ureq::Error::Transport(t)) => return Err(format!("Update check failed: {}", t)),
+    };
 
-    if !output.status.success() {
-        return Err(format!(
-            "Update check failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-
-    let headers = String::from_utf8_lossy(&output.stdout);
-    let Some(latest_tag) = parse_release_tag_from_headers(&headers) else {
+    let location_hdr = resp
+        .header("location")
+        .or_else(|| resp.header("Location"))
+        .map(|v| format!("location: {}\r\n", v))
+        .unwrap_or_default();
+    let Some(latest_tag) = parse_release_tag_from_headers(&location_hdr) else {
         // No releases published yet -> treat as up to date cleanly
         return Ok(UpdateCheck::UpToDate {
             current: current_version.to_string(),
@@ -161,34 +154,27 @@ pub fn download_and_install_update(tag: &str, is_gui_binary: bool) -> Result<Ins
     fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
     let archive_path = work_dir.join(asset);
 
-    let dl = Command::new("curl")
-        .args([
-            "-fSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "180",
-            "-o",
-            &archive_path.to_string_lossy(),
-            &url,
-        ])
-        .output()
-        .map_err(|e| format!("Failed invoking curl: {}", e))?;
-
-    if !dl.status.success() {
+    let agent = http_agent(15, 180);
+    let resp = agent.get(&url).call().map_err(|e| {
         let _ = fs::remove_dir_all(&work_dir);
-        return Err(format!(
-            "Failed downloading {}: {}",
-            url,
-            String::from_utf8_lossy(&dl.stderr).trim()
-        ));
-    }
+        format!("Failed downloading {}: {}", url, e)
+    })?;
+    let mut reader = resp.into_reader();
+    let mut out_file = fs::File::create(&archive_path).map_err(|e| {
+        let _ = fs::remove_dir_all(&work_dir);
+        e.to_string()
+    })?;
+    io::copy(&mut reader, &mut out_file).map_err(|e| {
+        let _ = fs::remove_dir_all(&work_dir);
+        format!("Failed saving update archive: {}", e)
+    })?;
+    drop(out_file);
 
     let extract_dir = work_dir.join("extracted");
     fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
 
     let extract_res = if asset.ends_with(".tar.gz") {
-        Command::new("tar")
+        no_window_command("tar")
             .args([
                 "-xzf",
                 &archive_path.to_string_lossy(),
@@ -200,9 +186,11 @@ pub fn download_and_install_update(tag: &str, is_gui_binary: bool) -> Result<Ins
     } else {
         #[cfg(target_os = "windows")]
         {
-            Command::new("powershell")
+            no_window_command("powershell")
                 .args([
                     "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
                     "-Command",
                     &format!(
                         "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
@@ -215,7 +203,7 @@ pub fn download_and_install_update(tag: &str, is_gui_binary: bool) -> Result<Ins
         }
         #[cfg(not(target_os = "windows"))]
         {
-            Command::new("unzip")
+            no_window_command("unzip")
                 .args([
                     "-o",
                     &archive_path.to_string_lossy(),
@@ -272,7 +260,7 @@ fn install_extracted(
                 let _ = fs::remove_dir_all(&backup);
                 fs::rename(app_bundle, &backup)
                     .map_err(|e| format!("Failed backing up {}: {}", app_bundle.display(), e))?;
-                let mv = Command::new("mv")
+                let mv = no_window_command("mv")
                     .arg(&new_app)
                     .arg(app_bundle)
                     .output()
@@ -285,8 +273,8 @@ fn install_extracted(
                     ));
                 }
                 let _ = fs::remove_dir_all(&backup);
-                let _ = Command::new("xattr").args(["-cr"]).arg(app_bundle).output();
-                let _ = Command::new("codesign")
+                let _ = no_window_command("xattr").args(["-cr"]).arg(app_bundle).output();
+                let _ = no_window_command("codesign")
                     .args(["--force", "--deep", "--sign", "-"])
                     .arg(app_bundle)
                     .output();

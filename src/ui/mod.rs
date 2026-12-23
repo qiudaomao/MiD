@@ -85,6 +85,27 @@ pub enum SidebarTab {
     Files,
     Tags,
     Bookmarks,
+    Todos,
+}
+
+#[derive(Clone, Debug)]
+pub enum ContextMenuTarget {
+    AddMenu,
+    SortMenu,
+    SidebarFile(String),
+    SidebarFolder(String),
+    Preview(String),
+    Editor(String),
+    Tab(usize),
+    TextInput(InputFocus),
+    AiMessage(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct FloatingContextMenu {
+    pub pos: Point<Pixels>,
+    pub entries: Vec<NativeMenuEntry>,
+    pub target: ContextMenuTarget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -638,9 +659,12 @@ pub struct MiDWorkspace {
 
     pub tabs: Vec<OpenTab>,
     pub active_tab: Option<usize>,
+    pub tab_bar_scroll_handle: ScrollHandle,
     pub preview_parse_gen: u64,
     pub auto_save_gen: u64,
     pub preview_dragging: bool,
+    pub text_input_dragging: Option<InputFocus>,
+    pub context_menu: Option<FloatingContextMenu>,
 
     // Slash (`/`) quick-insert command popup
     pub slash_open: bool,
@@ -671,6 +695,9 @@ pub struct MiDWorkspace {
     pub ai_model_picker_open: bool,
     pub ai_input: TextInputState,
     pub ai_loading: bool,
+    pub ai_selection: Option<(usize, PreviewSelection)>,
+    pub ai_layouts: Rc<RefCell<BTreeMap<(usize, usize), (String, TextLayout)>>>,
+    pub ai_dragging: bool,
 
     // Command Palette (Cmd+Shift+P)
     pub palette_open: bool,
@@ -853,9 +880,12 @@ impl MiDWorkspace {
             rename_input: TextInputState::default(),
             tabs: Vec::new(),
             active_tab: None,
+            tab_bar_scroll_handle: ScrollHandle::new(),
             preview_parse_gen: 0,
             auto_save_gen: 0,
             preview_dragging: false,
+            text_input_dragging: None,
+            context_menu: None,
             slash_open: false,
             slash_query: String::new(),
             slash_selected: 0,
@@ -876,8 +906,11 @@ impl MiDWorkspace {
             ai_models: Vec::new(),
             ai_models_loading: false,
             ai_model_picker_open: false,
-            ai_input: TextInputState::default(),
+            ai_input: TextInputState::new_multiline(""),
             ai_loading: false,
+            ai_selection: None,
+            ai_layouts: Rc::new(RefCell::new(BTreeMap::new())),
+            ai_dragging: false,
             palette_open: false,
             palette_query: TextInputState::default(),
             palette_selected: 0,
@@ -1067,18 +1100,383 @@ impl MiDWorkspace {
         }
     }
 
-    /// Native popup menu for the `+` (Add) button: Note (.md), Plain Text (.txt), Todo Note, or Folder.
-    /// Runs outside any GPUI entity borrow to prevent re-entrant `RefCell already borrowed` panics!
+    /// Native popup menu on macOS (`NSMenu`), and crisp GPUI floating context menu on Windows/Linux!
+    pub fn open_context_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        entries: Vec<NativeMenuEntry>,
+        target: ContextMenuTarget,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ns_view_addr) = extract_ns_view_addr(window) {
+            let win_handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
+                let Some(chosen) = chosen else {
+                    return;
+                };
+                let _ = cx.update_window(win_handle, |_, window, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.dispatch_context_menu(target, chosen, window, cx);
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        } else {
+            self.context_menu = Some(FloatingContextMenu {
+                pos,
+                entries,
+                target,
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn dispatch_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        chosen: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            ContextMenuTarget::AddMenu => match chosen {
+                1 => self.create_note_in_folder(None, cx),
+                2 => self.create_txt_in_folder(None, cx),
+                3 => self.create_todo_in_folder(None, cx),
+                4 => self.create_and_rename_folder(None, cx),
+                _ => {}
+            },
+            ContextMenuTarget::SortMenu => {
+                let next = match chosen {
+                    1 => FileSortOrder::ModifiedDesc,
+                    2 => FileSortOrder::CreatedDesc,
+                    3 => FileSortOrder::NameAsc,
+                    _ => return,
+                };
+                self.set_file_sort(next, cx);
+            }
+            ContextMenuTarget::SidebarFolder(folder) => match chosen {
+                1 => self.create_note_in_folder(Some(&folder), cx),
+                2 => self.create_txt_in_folder(Some(&folder), cx),
+                3 => self.create_todo_in_folder(Some(&folder), cx),
+                4 => self.create_and_rename_folder(Some(&folder), cx),
+                5 => self.start_renaming_folder(&folder),
+                6 => {
+                    let abs = self.vault.root.join(&folder);
+                    reveal_in_file_manager(&abs);
+                }
+                7 => self.confirm_delete_folder(folder, window, cx),
+                _ => {}
+            },
+            ContextMenuTarget::SidebarFile(rel) => match chosen {
+                1 => self.open_note(&rel, None),
+                2 => self.start_renaming(&rel),
+                8 => self.toggle_pin_note(&rel, cx),
+                3 => {
+                    let added = self.vault.toggle_bookmark(&rel);
+                    self.notify_toast(
+                        if added {
+                            format!("Bookmarked {}", rel)
+                        } else {
+                            format!("Unbookmarked {}", rel)
+                        },
+                        cx,
+                    );
+                }
+                4 => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(rel));
+                    self.notify_toast("Copied relative path", cx);
+                }
+                5 => {
+                    if let Some(note) = self.vault.note(&rel) {
+                        reveal_in_file_manager(&note.abs_path);
+                    }
+                }
+                6 => self.create_and_rename_note(cx),
+                9 => self.create_txt_in_folder(None, cx),
+                7 => self.confirm_delete_note(rel, window, cx),
+                _ => {}
+            },
+            ContextMenuTarget::Preview(rel) => match chosen {
+                1 => self.handle_copy(cx),
+                2 => {
+                    if let Some(tab) = self.active_tab_ref() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(tab.cached_raw.clone()));
+                        self.notify_toast("Copied full note", cx);
+                    }
+                }
+                3 => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.select_all_preview();
+                    }
+                }
+                4 => {
+                    let target_mode = if self.editor_mode == EditorMode::View {
+                        EditorMode::Dual
+                    } else {
+                        EditorMode::View
+                    };
+                    self.set_editor_mode(target_mode);
+                }
+                5 => self.set_editor_mode(EditorMode::Edit),
+                10 => self.toggle_pin_note(&rel, cx),
+                6 => {
+                    let added = self.vault.toggle_bookmark(&rel);
+                    self.notify_toast(
+                        if added {
+                            format!("Bookmarked {}", rel)
+                        } else {
+                            format!("Removed bookmark {}", rel)
+                        },
+                        cx,
+                    );
+                }
+                7 => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(rel));
+                    self.notify_toast("Copied note path", cx);
+                }
+                8 => self.reveal_active_in_finder(cx),
+                9 => self.confirm_delete_note(rel, window, cx),
+                _ => {}
+            },
+            ContextMenuTarget::Editor(rel) => match chosen {
+                1 => self.handle_cut(cx),
+                2 => self.handle_copy(cx),
+                3 => self.handle_paste(cx),
+                4 => self.paste_image_explicit(cx),
+                5 => {
+                    if let Some(idx) = self.active_tab {
+                        self.tabs[idx].buffer.undo();
+                        self.sync_active_tab_after_edit(cx);
+                    }
+                }
+                6 => {
+                    if let Some(idx) = self.active_tab {
+                        self.tabs[idx].buffer.redo();
+                        self.sync_active_tab_after_edit(cx);
+                    }
+                }
+                7 => self.save_and_sync(cx),
+                12 => self.toggle_pin_note(&rel, cx),
+                8 => {
+                    let added = self.vault.toggle_bookmark(&rel);
+                    self.notify_toast(
+                        if added {
+                            format!("Bookmarked {}", rel)
+                        } else {
+                            format!("Removed bookmark {}", rel)
+                        },
+                        cx,
+                    );
+                }
+                9 => self.toggle_vim(cx),
+                10 => self.reveal_active_in_finder(cx),
+                11 => self.confirm_delete_note(rel, window, cx),
+                _ => {}
+            },
+            ContextMenuTarget::Tab(idx) => match chosen {
+                1 => self.close_tab(idx),
+                2 => self.close_other_tabs(idx),
+                3 => self.close_tabs_to_right(idx),
+                4 => self.close_all_tabs(),
+                _ => {}
+            },
+            ContextMenuTarget::TextInput(focus) => {
+                self.focus_handle.focus(window);
+                self.input_focus = focus;
+                match chosen {
+                    1 => self.handle_cut(cx),
+                    2 => self.handle_copy(cx),
+                    3 => self.handle_paste(cx),
+                    4 => self.handle_select_all(),
+                    _ => {}
+                }
+            }
+            ContextMenuTarget::AiMessage(msg_idx) => match chosen {
+                1 => {
+                    if let Some(sel) = self.selected_ai_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                        let msg = self.tr("ai.copied");
+                        self.notify_toast(msg, cx);
+                    }
+                }
+                2 => {
+                    if let Some(msg) = self.ai_messages.get(msg_idx) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(msg.content.clone()));
+                        let toast = self.tr("ai.copied");
+                        self.notify_toast(toast, cx);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    pub fn show_tab_context_menu(
+        &mut self,
+        tab_idx: usize,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let has_others = self.tabs.len() > 1;
+        let has_right = tab_idx + 1 < self.tabs.len();
+        let entries = vec![
+            NativeMenuEntry::item(1, self.tr("ctx.close_tab"), "w", true),
+            NativeMenuEntry::item(2, self.tr("ctx.close_other_tabs"), "", has_others),
+            NativeMenuEntry::item(3, self.tr("ctx.close_tabs_right"), "", has_right),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(4, self.tr("ctx.close_all_tabs"), "", !self.tabs.is_empty()),
+        ];
+        self.open_context_menu(pos, entries, ContextMenuTarget::Tab(tab_idx), window, cx);
+    }
+
+    pub fn show_text_input_context_menu(
+        &mut self,
+        focus: InputFocus,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        self.input_focus = focus;
+        let has_text = self
+            .focused_text_input_mut()
+            .map(|inp| !inp.is_empty())
+            .unwrap_or(false);
+        let entries = vec![
+            NativeMenuEntry::item(1, self.tr("ctx.cut"), "x", has_text),
+            NativeMenuEntry::item(2, self.tr("ctx.copy"), "c", has_text),
+            NativeMenuEntry::item(3, self.tr("ctx.paste"), "v", true),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(4, self.tr("ctx.select_all"), "a", has_text),
+        ];
+        self.open_context_menu(pos, entries, ContextMenuTarget::TextInput(focus), window, cx);
+    }
+
+    pub fn show_ai_message_context_menu(
+        &mut self,
+        msg_idx: usize,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_sel = self
+            .ai_selection
+            .filter(|(m, s)| *m == msg_idx && !s.is_empty())
+            .is_some();
+        let entries = vec![
+            NativeMenuEntry::item(1, self.tr("ctx.copy"), "c", has_sel),
+            NativeMenuEntry::item(2, self.tr("ctx.copy_message"), "", true),
+        ];
+        self.open_context_menu(pos, entries, ContextMenuTarget::AiMessage(msg_idx), window, cx);
+    }
+
+    pub fn text_input_mouse_down(
+        &mut self,
+        focus: InputFocus,
+        masked: bool,
+        event: &MouseDownEvent,
+        window: &mut Window,
+    ) {
+        let was_focused = self.input_focus == focus;
+        self.focus_handle.focus(window);
+        self.input_focus = focus;
+        self.context_menu = None;
+        if let Some(inp) = self.focused_text_input_mut() {
+            if !masked || was_focused || inp.is_empty() {
+                if inp.handle_mouse_down(event.position, event.click_count, event.modifiers.shift) {
+                    self.text_input_dragging = Some(focus);
+                } else {
+                    self.text_input_dragging = None;
+                }
+            } else {
+                // Masked input was unfocused (showing bullet dots): focus and place cursor at end
+                inp.cursor = inp.char_len();
+                inp.anchor = None;
+                self.text_input_dragging = None;
+            }
+        }
+    }
+
+    pub fn selected_ai_text(&self) -> Option<String> {
+        let (msg_idx, sel) = self.ai_selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let layouts = self.ai_layouts.borrow();
+        let mut parts = Vec::new();
+        for ((m, b_idx), (text, _)) in layouts.iter() {
+            if *m != msg_idx || *b_idx < start.block_idx || *b_idx > end.block_idx {
+                continue;
+            }
+            let s = if *b_idx == start.block_idx {
+                clamp_char_boundary(text, start.byte_offset)
+            } else {
+                0
+            };
+            let e = if *b_idx == end.block_idx {
+                clamp_char_boundary(text, end.byte_offset)
+            } else {
+                text.len()
+            };
+            if s < e {
+                parts.push(text[s..e].to_string());
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
+    }
+
+    pub fn hit_test_ai_message(&self, msg_idx: usize, pos: Point<Pixels>) -> Option<PreviewPos> {
+        let layouts = self.ai_layouts.borrow();
+        let mut best: Option<(f32, PreviewPos)> = None;
+        for ((m, b_idx), (text, layout)) in layouts.iter() {
+            if *m != msg_idx {
+                continue;
+            }
+            let bounds = layout.bounds();
+            let dy = if pos.y < bounds.top() {
+                f32::from(bounds.top() - pos.y)
+            } else if pos.y > bounds.bottom() {
+                f32::from(pos.y - bounds.bottom())
+            } else {
+                0.0
+            };
+            let offset = match layout.index_for_position(pos) {
+                Ok(ix) | Err(ix) => clamp_char_boundary(text, ix),
+            };
+            let cand = PreviewPos {
+                block_idx: *b_idx,
+                byte_offset: offset,
+            };
+            if dy == 0.0 {
+                return Some(cand);
+            }
+            if best.map(|(d, _)| dy < d).unwrap_or(true) {
+                best = Some((dy, cand));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// Popup menu for the `+` (Add) button: Note (.md), Plain Text (.txt), Todo Note, or Folder.
     pub fn show_add_menu(
         &mut self,
         pos: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
-            return;
-        };
-        let win_handle = window.window_handle();
         let entries = vec![
             NativeMenuEntry::item(1, self.tr("ctx.new_note"), "n", true),
             NativeMenuEntry::item(2, self.tr("ctx.new_txt_note"), "", true),
@@ -1086,25 +1484,7 @@ impl MiDWorkspace {
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(4, self.tr("ctx.new_folder"), "", true),
         ];
-        cx.spawn(async move |this, cx| {
-            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
-            let Some(chosen) = chosen else {
-                return;
-            };
-            let _ = cx.update_window(win_handle, |_, _window, cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    match chosen {
-                        1 => ws.create_note_in_folder(None, cx),
-                        2 => ws.create_txt_in_folder(None, cx),
-                        3 => ws.create_todo_in_folder(None, cx),
-                        4 => ws.create_and_rename_folder(None, cx),
-                        _ => {}
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.open_context_menu(pos, entries, ContextMenuTarget::AddMenu, window, cx);
     }
 
     /// Apply structured YAML property changes to the active Markdown note and save.
@@ -1422,10 +1802,6 @@ impl MiDWorkspace {
     }
 
     pub fn show_sort_menu(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
-            return;
-        };
-        let win_handle = window.window_handle();
         let entries = vec![
             NativeMenuEntry::checked_item(
                 1,
@@ -1443,25 +1819,7 @@ impl MiDWorkspace {
                 self.file_sort == FileSortOrder::NameAsc,
             ),
         ];
-        cx.spawn(async move |this, cx| {
-            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
-            let Some(chosen) = chosen else {
-                return;
-            };
-            let _ = cx.update_window(win_handle, |_, _window, cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    let next = match chosen {
-                        1 => FileSortOrder::ModifiedDesc,
-                        2 => FileSortOrder::CreatedDesc,
-                        3 => FileSortOrder::NameAsc,
-                        _ => return,
-                    };
-                    ws.set_file_sort(next, cx);
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.open_context_menu(pos, entries, ContextMenuTarget::SortMenu, window, cx);
     }
 
     pub fn toggle_folder_collapsed(&mut self, rel: &str) {
@@ -2269,6 +2627,7 @@ impl MiDWorkspace {
         self.ai_session_id = new_session_id();
         self.ai_messages.clear();
         self.ai_expanded_tool_msgs.clear();
+        self.ai_selection = None;
         self.ai_history_open = false;
         self.input_focus = InputFocus::AiChat;
     }
@@ -2277,6 +2636,7 @@ impl MiDWorkspace {
         self.ai_session_id = session_id.to_string();
         self.ai_messages = load_chat_session(&self.vault.root, session_id);
         self.ai_expanded_tool_msgs.clear();
+        self.ai_selection = None;
         self.input_focus = InputFocus::AiChat;
     }
 
@@ -2993,6 +3353,39 @@ impl MiDWorkspace {
         self.persist_open_tabs_state();
     }
 
+    pub fn close_other_tabs(&mut self, keep_idx: usize) {
+        if keep_idx >= self.tabs.len() {
+            return;
+        }
+        self.flush_dirty_tabs_silently();
+        let kept = self.tabs.remove(keep_idx);
+        self.tabs.clear();
+        self.tabs.push(kept);
+        self.active_tab = Some(0);
+        self.persist_open_tabs_state();
+    }
+
+    pub fn close_tabs_to_right(&mut self, idx: usize) {
+        if idx + 1 >= self.tabs.len() {
+            return;
+        }
+        self.flush_dirty_tabs_silently();
+        self.tabs.truncate(idx + 1);
+        if let Some(cur) = self.active_tab {
+            if cur >= self.tabs.len() {
+                self.active_tab = Some(self.tabs.len() - 1);
+            }
+        }
+        self.persist_open_tabs_state();
+    }
+
+    pub fn close_all_tabs(&mut self) {
+        self.flush_dirty_tabs_silently();
+        self.tabs.clear();
+        self.active_tab = None;
+        self.persist_open_tabs_state();
+    }
+
     pub fn save_active_note(&mut self, cx: &mut Context<Self>) {
         if self.is_viewing_todos() {
             self.todos.save();
@@ -3503,6 +3896,12 @@ impl MiDWorkspace {
             }
             return;
         }
+        if let Some(ai_sel) = self.selected_ai_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(ai_sel));
+            let msg = self.tr("ai.copied");
+            self.notify_toast(msg, cx);
+            return;
+        }
         if self.nav == ActiveNav::Notes {
             if let Some(selected) = self.active_tab_ref().and_then(|t| t.selected_preview_text()) {
                 cx.write_to_clipboard(ClipboardItem::new_string(selected));
@@ -3554,6 +3953,8 @@ impl MiDWorkspace {
                         self.run_global_search(true, cx);
                     } else if focus == InputFocus::SidebarFilter {
                         self.rebuild_sidebar_rows();
+                    } else if Self::is_settings_input_focus(focus) {
+                        self.commit_settings_inputs();
                     }
                 }
             }
@@ -3737,10 +4138,6 @@ impl MiDWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
-            return;
-        };
-        let win_handle = window.window_handle();
         let folder = folder_rel.to_string();
         let entries = vec![
             NativeMenuEntry::item(1, self.tr("ctx.new_note"), "", true),
@@ -3753,32 +4150,13 @@ impl MiDWorkspace {
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(7, self.tr("ctx.delete_folder"), "", true),
         ];
-
-        cx.spawn(async move |this, cx| {
-            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
-            let Some(chosen) = chosen else {
-                return;
-            };
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    match chosen {
-                        1 => ws.create_note_in_folder(Some(&folder), cx),
-                        2 => ws.create_txt_in_folder(Some(&folder), cx),
-                        3 => ws.create_todo_in_folder(Some(&folder), cx),
-                        4 => ws.create_and_rename_folder(Some(&folder), cx),
-                        5 => ws.start_renaming_folder(&folder),
-                        6 => {
-                            let abs = ws.vault.root.join(&folder);
-                            reveal_in_file_manager(&abs);
-                        }
-                        7 => ws.confirm_delete_folder(folder, window, cx),
-                        _ => {}
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.open_context_menu(
+            pos,
+            entries,
+            ContextMenuTarget::SidebarFolder(folder),
+            window,
+            cx,
+        );
     }
 
     pub fn reveal_active_in_finder(&mut self, cx: &mut Context<Self>) {
@@ -3798,10 +4176,6 @@ impl MiDWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
-            return;
-        };
-        let win_handle = window.window_handle();
         let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) else {
             return;
         };
@@ -3854,63 +4228,7 @@ impl MiDWorkspace {
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(9, self.tr("ctx.delete_note"), "", true),
         ];
-
-        cx.spawn(async move |this, cx| {
-            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
-            let Some(chosen) = chosen else {
-                return;
-            };
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    match chosen {
-                        1 => ws.handle_copy(cx),
-                        2 => {
-                            if let Some(tab) = ws.active_tab_ref() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    tab.cached_raw.clone(),
-                                ));
-                                ws.notify_toast("Copied full note", cx);
-                            }
-                        }
-                        3 => {
-                            if let Some(tab) = ws.active_tab_mut() {
-                                tab.select_all_preview();
-                            }
-                        }
-                        4 => {
-                            let target = if ws.editor_mode == EditorMode::View {
-                                EditorMode::Dual
-                            } else {
-                                EditorMode::View
-                            };
-                            ws.set_editor_mode(target);
-                        }
-                        5 => ws.set_editor_mode(EditorMode::Edit),
-                        10 => ws.toggle_pin_note(&rel, cx),
-                        6 => {
-                            let added = ws.vault.toggle_bookmark(&rel);
-                            ws.notify_toast(
-                                if added {
-                                    format!("Bookmarked {}", rel)
-                                } else {
-                                    format!("Removed bookmark {}", rel)
-                                },
-                                cx,
-                            );
-                        }
-                        7 => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(rel));
-                            ws.notify_toast("Copied note path", cx);
-                        }
-                        8 => ws.reveal_active_in_finder(cx),
-                        9 => ws.confirm_delete_note(rel, window, cx),
-                        _ => {}
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.open_context_menu(pos, entries, ContextMenuTarget::Preview(rel), window, cx);
     }
 
     pub fn show_editor_context_menu(
@@ -3919,10 +4237,6 @@ impl MiDWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
-            return;
-        };
-        let win_handle = window.window_handle();
         let Some(rel) = self.active_tab_ref().map(|t| t.rel_path.clone()) else {
             return;
         };
@@ -3972,54 +4286,7 @@ impl MiDWorkspace {
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(11, self.tr("ctx.delete_note"), "", true),
         ];
-
-        cx.spawn(async move |this, cx| {
-            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
-            let Some(chosen) = chosen else {
-                return;
-            };
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    match chosen {
-                        1 => ws.handle_cut(cx),
-                        2 => ws.handle_copy(cx),
-                        3 => ws.handle_paste(cx),
-                        4 => ws.paste_image_explicit(cx),
-                        5 => {
-                            if let Some(idx) = ws.active_tab {
-                                ws.tabs[idx].buffer.undo();
-                                ws.sync_active_tab_after_edit(cx);
-                            }
-                        }
-                        6 => {
-                            if let Some(idx) = ws.active_tab {
-                                ws.tabs[idx].buffer.redo();
-                                ws.sync_active_tab_after_edit(cx);
-                            }
-                        }
-                        7 => ws.save_and_sync(cx),
-                        12 => ws.toggle_pin_note(&rel, cx),
-                        8 => {
-                            let added = ws.vault.toggle_bookmark(&rel);
-                            ws.notify_toast(
-                                if added {
-                                    format!("Bookmarked {}", rel)
-                                } else {
-                                    format!("Removed bookmark {}", rel)
-                                },
-                                cx,
-                            );
-                        }
-                        9 => ws.toggle_vim(cx),
-                        10 => ws.reveal_active_in_finder(cx),
-                        11 => ws.confirm_delete_note(rel, window, cx),
-                        _ => {}
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.open_context_menu(pos, entries, ContextMenuTarget::Editor(rel), window, cx);
     }
 
     pub fn show_sidebar_file_context_menu(
@@ -4029,10 +4296,6 @@ impl MiDWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ns_view_addr) = extract_ns_view_addr(window) else {
-            return;
-        };
-        let win_handle = window.window_handle();
         let rel = rel_path.to_string();
         let is_bookmarked = self.vault.bookmarks.contains(rel_path);
         let is_pinned = self.vault.pins.contains(rel_path);
@@ -4067,57 +4330,15 @@ impl MiDWorkspace {
             NativeMenuEntry::item(9, self.tr("ctx.new_txt_note"), "", true),
             NativeMenuEntry::item(7, self.tr("ctx.delete_note"), "", true),
         ];
-
-        cx.spawn(async move |this, cx| {
-            let chosen = popup_native_menu_unborrowed(ns_view_addr, pos, &entries);
-            let Some(chosen) = chosen else {
-                return;
-            };
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    match chosen {
-                        1 => ws.open_note(&rel, None),
-                        2 => ws.start_renaming(&rel),
-                        8 => ws.toggle_pin_note(&rel, cx),
-                        3 => {
-                            let added = ws.vault.toggle_bookmark(&rel);
-                            ws.notify_toast(
-                                if added {
-                                    format!("Bookmarked {}", rel)
-                                } else {
-                                    format!("Unbookmarked {}", rel)
-                                },
-                                cx,
-                            );
-                        }
-                        4 => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(rel));
-                            ws.notify_toast("Copied relative path", cx);
-                        }
-                        5 => {
-                            if let Some(note) = ws.vault.note(&rel) {
-                                reveal_in_file_manager(&note.abs_path);
-                            }
-                        }
-                        6 => ws.create_and_rename_note(cx),
-                        9 => ws.create_txt_in_folder(None, cx),
-                        7 => ws.confirm_delete_note(rel, window, cx),
-                        _ => {}
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.open_context_menu(pos, entries, ContextMenuTarget::SidebarFile(rel), window, cx);
     }
 
     pub fn handle_paste(&mut self, cx: &mut Context<Self>) {
         if self.input_focus != InputFocus::Editor {
             if let Some(text) = read_clipboard_text(cx) {
-                let single = text.replace(['\r', '\n'], " ");
                 let focus = self.input_focus;
                 if let Some(inp) = self.focused_text_input_mut() {
-                    inp.insert_str(&single);
+                    inp.insert_str(&text);
                 }
                 match focus {
                     InputFocus::Palette => {
@@ -4387,6 +4608,13 @@ impl MiDWorkspace {
         let key = ks.key.as_str();
         let key_char = ks.key_char.as_deref();
         let primary = is_primary_mod(mods);
+
+        if self.context_menu.is_some() && key == "escape" {
+            self.context_menu = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
 
         // Settings popup keyboard handling (allows full editing of Sync / AI / Hidden wildcard inputs!)
         if self.settings_open {
@@ -4708,13 +4936,16 @@ impl MiDWorkspace {
                 }
             }
             InputFocus::AiChat => {
-                let handled = if key == "enter" && !mods.shift {
+                let handled = if key == "enter" && mods.shift {
+                    self.ai_input.insert_newline();
+                    true
+                } else if key == "enter" && !mods.shift {
                     self.send_ai_message(cx);
                     true
                 } else if key == "escape" {
                     self.input_focus = InputFocus::Editor;
                     true
-                } else if TextInputState::handles_key(key) {
+                } else if self.ai_input.handles_key_for(key) {
                     self.ai_input.handle_key(key, key_char, mods);
                     true
                 } else {
@@ -4903,10 +5134,19 @@ impl MiDWorkspace {
         }];
 
         div()
+            .relative()
             .flex()
             .items_center()
             .h(px(44.0))
             .when(!cfg!(target_os = "windows"), |el| el.pr(px(10.0)))
+            // Full-topbar drag surface underneath interactive controls (fixes Windows dragging everywhere on empty topbar!)
+            .child(
+                div()
+                    .id("topbar-drag-bg")
+                    .absolute()
+                    .inset_0()
+                    .window_control_area(WindowControlArea::Drag),
+            )
             // Transparent over native macOS NSVisualEffectView(Sidebar) vibrancy!
             .child(
                 // Left zone (matches attached screenshot): traffic lights + sidebar toggle + drag gap + frameless Notes/Todos/Search icons
@@ -4922,6 +5162,7 @@ impl MiDWorkspace {
                     .child(
                         div()
                             .id("toggle-sidebar-btn")
+                            .occlude()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -4954,6 +5195,7 @@ impl MiDWorkspace {
                     // Frameless macOS toolbar icons on the right edge of the sidebar header
                     .child(
                         div()
+                            .occlude()
                             .flex()
                             .items_center()
                             .flex_shrink_0()
@@ -5004,7 +5246,7 @@ impl MiDWorkspace {
                     ),
             )
             .child(
-                // Center Retty-style Big Pill Tab Track (shrink-wrapped cleanly to exact combined tab width!)
+                // Center Retty-style Big Pill Tab Track (horizontally scrollable on wheel/trackpad + right-click menu!)
                 div()
                     .flex()
                     .items_center()
@@ -5016,8 +5258,10 @@ impl MiDWorkspace {
                     .gap(px(6.0))
                     .when(!self.tabs.is_empty(), |el| {
                         el.child(
-                            // Big outer capsule pill container matching the exact width of all open tabs
+                            // Big outer capsule pill container matching tab width and scrolling smoothly when overflowed
                             div()
+                                .id("topbar-tabs-scroll")
+                                .occlude()
                                 .flex()
                                 .items_center()
                                 .min_w_0()
@@ -5028,7 +5272,24 @@ impl MiDWorkspace {
                                 .bg(t.tab_track_bg)
                                 .border_1()
                                 .border_color(t.border_glass)
-                                .overflow_hidden()
+                                .overflow_x_scroll()
+                                .track_scroll(&self.tab_bar_scroll_handle)
+                                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                                    let delta = event.delta.pixel_delta(px(32.0));
+                                    let dx = if f32::from(delta.x).abs() > f32::from(delta.y).abs() {
+                                        delta.x
+                                    } else {
+                                        delta.y
+                                    };
+                                    let cur = this.tab_bar_scroll_handle.offset();
+                                    let max_x = this.tab_bar_scroll_handle.max_offset().width;
+                                    if max_x > px(0.0) {
+                                        let next_x = (cur.x + dx).clamp(-max_x, px(0.0));
+                                        this.tab_bar_scroll_handle.set_offset(point(next_x, px(0.0)));
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                }))
                                 .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                                     let is_active =
                                         self.nav == ActiveNav::Notes && active_idx == Some(i);
@@ -5060,7 +5321,8 @@ impl MiDWorkspace {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .min_w(px(84.0))
+                                        .flex_shrink_0()
+                                        .min_w(px(96.0))
                                         .max_w(px(196.0))
                                         .h_full()
                                         .when(show_sep, |d| {
@@ -5105,6 +5367,23 @@ impl MiDWorkspace {
                                                     this.select_tab(i);
                                                     cx.notify();
                                                 }))
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    cx.listener(
+                                                        move |this,
+                                                              event: &MouseDownEvent,
+                                                              window,
+                                                              cx| {
+                                                            cx.stop_propagation();
+                                                            this.show_tab_context_menu(
+                                                                i,
+                                                                event.position,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ),
+                                                )
                                                 .child(
                                                     div()
                                                         .flex()
@@ -5170,7 +5449,7 @@ impl MiDWorkspace {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(20.0))
+                            .min_w(px(28.0))
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     ),
@@ -5185,6 +5464,7 @@ impl MiDWorkspace {
                     .gap(px(6.0))
                     .child(
                         div()
+                            .occlude()
                             .flex()
                             .items_center()
                             .h(px(30.0))
@@ -5206,6 +5486,7 @@ impl MiDWorkspace {
                     .child(
                         div()
                             .id("toggle-ai-sidebar-btn")
+                            .occlude()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -5309,6 +5590,7 @@ impl MiDWorkspace {
             .child(
                 div()
                     .id("win-min-btn")
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -5323,6 +5605,7 @@ impl MiDWorkspace {
             .child(
                 div()
                     .id("win-max-btn")
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -5337,6 +5620,7 @@ impl MiDWorkspace {
             .child(
                 div()
                     .id("win-close-btn")
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -6973,12 +7257,21 @@ impl MiDWorkspace {
             .when(focused, |d| {
                 d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.focus_handle.focus(window);
-                this.input_focus = focus_target;
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.text_input_mouse_down(focus_target, masked, event, window);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.show_text_input_context_menu(focus_target, event.position, window, cx);
+                }),
+            )
             .child(if let Some(dots) = masked_preview {
                 div()
                     .text_color(t.text_secondary)
@@ -7862,8 +8155,15 @@ impl Render for MiDWorkspace {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, _| {
-                    this.focus_handle.focus(window);
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if this.context_menu.is_some() {
+                        this.context_menu = None;
+                        cx.notify();
+                    }
+                    // Never interfere with Windows non-client titlebar drag when clicking empty topbar!
+                    if event.position.y > px(44.0) {
+                        this.focus_handle.focus(window);
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -7887,6 +8187,33 @@ impl Render for MiDWorkspace {
                         this.resizing_side = None;
                     }
                 }
+                if let Some(drag_focus) = this.text_input_dragging {
+                    if event.pressed_button == Some(MouseButton::Left)
+                        && this.input_focus == drag_focus
+                    {
+                        if let Some(inp) = this.focused_text_input_mut() {
+                            if inp.handle_mouse_drag(event.position) {
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    } else {
+                        this.text_input_dragging = None;
+                    }
+                }
+                if this.ai_dragging && event.pressed_button == Some(MouseButton::Left) {
+                    if let Some((msg_idx, _)) = this.ai_selection {
+                        if let Some(hit) = this.hit_test_ai_message(msg_idx, event.position) {
+                            if let Some((_, ref mut sel)) = this.ai_selection {
+                                if sel.head != hit {
+                                    sel.head = hit;
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if this.preview_dragging && event.pressed_button == Some(MouseButton::Left) {
                     if let Some(tab) = this.active_tab_mut() {
                         if let Some(hit) = tab.hit_test_preview(event.position) {
@@ -7909,6 +8236,13 @@ impl Render for MiDWorkspace {
                         this.config.save();
                         cx.notify();
                     }
+                    if this.text_input_dragging.take().is_some() {
+                        if let Some(inp) = this.focused_text_input_mut() {
+                            inp.finish_mouse_drag();
+                        }
+                        cx.notify();
+                    }
+                    this.ai_dragging = false;
                     this.preview_dragging = false;
                 }),
             )
@@ -8109,6 +8443,176 @@ impl Render for MiDWorkspace {
             .when(!self.pending_conflicts.is_empty(), |el| {
                 el.child(self.render_conflict_overlay(cx))
             })
+            .when(self.context_menu.is_some(), |el| {
+                el.child(self.render_context_menu_overlay(window, cx))
+            })
+    }
+}
+
+impl MiDWorkspace {
+    /// Crisp cross-platform floating context menu overlay (used automatically on Windows & Linux
+    /// where `extract_ns_view_addr` is `None`, clamped inside window bounds).
+    fn render_context_menu_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(ref menu) = self.context_menu else {
+            return div().into_any_element();
+        };
+        let t = self.theme;
+        let vp = window.viewport_size();
+        let menu_w = 216.0_f32;
+        let est_h = menu
+            .entries
+            .iter()
+            .map(|e| match e {
+                NativeMenuEntry::Separator => 9.0_f32,
+                NativeMenuEntry::Item { .. } => 28.0_f32,
+            })
+            .sum::<f32>()
+            + 12.0;
+        let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);
+        let max_y = (f32::from(vp.height) - est_h - 8.0).max(8.0);
+        let left = f32::from(menu.pos.x).clamp(8.0, max_x);
+        let top = f32::from(menu.pos.y).clamp(8.0, max_y);
+        let target = menu.target.clone();
+        let entries = menu.entries.clone();
+        let mod_prefix = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+
+        div()
+            .id("floating-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("floating-ctx-panel")
+                    .occlude()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(menu_w))
+                    .py(px(5.0))
+                    .px(px(4.0))
+                    .rounded(px(9.0))
+                    .bg(t.bg_canvas)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .children(entries.into_iter().enumerate().map(|(ei, entry)| match entry {
+                        NativeMenuEntry::Separator => div()
+                            .h(px(1.0))
+                            .mx(px(6.0))
+                            .my(px(4.0))
+                            .bg(t.border_subtle)
+                            .into_any_element(),
+                        NativeMenuEntry::Item {
+                            id,
+                            title,
+                            key_equivalent,
+                            enabled,
+                            checked,
+                        } => {
+                            let target_click = target.clone();
+                            let shortcut = if key_equivalent.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{}{}", mod_prefix, key_equivalent.to_ascii_uppercase())
+                            };
+                            div()
+                                .id(SharedString::from(format!("ctx-item-{}", ei)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .text_xs()
+                                .when(enabled, |d| {
+                                    d.cursor_pointer()
+                                        .text_color(t.text_primary)
+                                        .hover(|s| {
+                                            s.bg(t.accent_soft).text_color(t.accent_primary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.context_menu = None;
+                                                this.dispatch_context_menu(
+                                                    target_click.clone(),
+                                                    id,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                })
+                                .when(!enabled, |d| d.text_color(t.text_muted))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .when(checked, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_color(t.accent_primary)
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child("✓"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .whitespace_nowrap()
+                                                .child(title),
+                                        ),
+                                )
+                                .when(!shortcut.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.0))
+                                            .text_color(t.text_muted)
+                                            .child(shortcut),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                    })),
+            )
+            .into_any_element()
     }
 }
 
