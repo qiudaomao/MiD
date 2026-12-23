@@ -7959,7 +7959,9 @@ impl Render for MiDWorkspace {
             // Translucent frosted vibrancy backdrop (backed by macOS NSVisualEffectView blur)
             .bg(t.bg_vibrancy)
             .text_color(t.text_primary)
-            .track_focus(&self.focus_handle)
+            // NOTE: `.track_focus(&self.focus_handle)` lives on the body container BELOW the topbar
+            // (not on `mid-root`), because GPUI's `track_focus` calls `window.prevent_default()` on
+            // mouse-down, which on Windows swallows `WM_NCLBUTTONDOWN` and disables Drag/Min/Max/Close!
             // Register native OS IME / EntityInputHandler (enables Chinese/CJK Pinyin everywhere!)
             .child(
                 canvas(
@@ -8266,6 +8268,8 @@ impl Render for MiDWorkspace {
                 let resizing_right = self.resizing_side == Some(ResizeSide::Right);
 
                 div()
+                    .id("mid-body")
+                    .track_focus(&self.focus_handle)
                     .flex()
                     .flex_1()
                     .min_h_0()
