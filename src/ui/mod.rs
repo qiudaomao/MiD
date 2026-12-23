@@ -230,6 +230,7 @@ pub enum InputFocus {
     SettingsAiModel,
     SettingsHttpBind,
     SettingsHttpToken,
+    SettingsWebuiUsername,
     SettingsWebuiPassword,
 }
 
@@ -688,6 +689,7 @@ pub struct MiDWorkspace {
     pub settings_ai_model: TextInputState,
     pub settings_http_bind: TextInputState,
     pub settings_http_token: TextInputState,
+    pub settings_webui_username: TextInputState,
     pub settings_webui_password: TextInputState,
 
     // Embedded HTTP + Streamable MCP server handle & hot-reload watcher
@@ -793,6 +795,7 @@ impl MiDWorkspace {
         let initial_ai_model = config.ai.model.clone();
         let initial_http_bind = config.http.bind.clone();
         let initial_http_token = config.http.token.clone();
+        let initial_webui_username = config.http.webui_username.clone();
         let initial_webui_password = config.http.webui_password.clone();
         let initial_sessions = list_chat_sessions(&vault_path);
         let (initial_session_id, initial_messages) = if let Some(latest) = initial_sessions.first()
@@ -887,6 +890,7 @@ impl MiDWorkspace {
             settings_ai_model: TextInputState::new(initial_ai_model),
             settings_http_bind: TextInputState::new(initial_http_bind),
             settings_http_token: TextInputState::new(initial_http_token),
+            settings_webui_username: TextInputState::new(initial_webui_username),
             settings_webui_password: TextInputState::new(initial_webui_password),
             http_server: None,
             http_status_msg: None,
@@ -2466,6 +2470,7 @@ impl MiDWorkspace {
             self.config.http.bind = "127.0.0.1:3927".to_string();
         }
         self.config.http.token = self.settings_http_token.text.clone();
+        self.config.http.webui_username = self.settings_webui_username.text.trim().to_string();
         self.config.http.webui_password = self.settings_webui_password.text.clone();
         self.config.save_vault_settings(&root);
         if let Some(ref srv) = self.http_server {
@@ -2474,6 +2479,7 @@ impl MiDWorkspace {
                 self.config.effective_device_name(),
                 self.config.http.token.clone(),
                 self.config.http.webui_enabled,
+                self.config.http.webui_username.clone(),
                 self.config.http.webui_password.clone(),
                 self.config.ai.clone(),
             );
@@ -2499,6 +2505,7 @@ impl MiDWorkspace {
             self.config.effective_device_name(),
             self.config.http.token.clone(),
             self.config.http.webui_enabled,
+            self.config.http.webui_username.clone(),
             self.config.http.webui_password.clone(),
             self.config.ai.clone(),
         ));
@@ -2687,6 +2694,7 @@ impl MiDWorkspace {
                 self.config.effective_device_name(),
                 self.config.http.token.clone(),
                 self.config.http.webui_enabled,
+                self.config.http.webui_username.clone(),
                 self.config.http.webui_password.clone(),
                 self.config.ai.clone(),
             );
@@ -3377,6 +3385,7 @@ impl MiDWorkspace {
             InputFocus::SettingsAiModel => Some(&mut self.settings_ai_model),
             InputFocus::SettingsHttpBind => Some(&mut self.settings_http_bind),
             InputFocus::SettingsHttpToken => Some(&mut self.settings_http_token),
+            InputFocus::SettingsWebuiUsername => Some(&mut self.settings_webui_username),
             InputFocus::SettingsWebuiPassword => Some(&mut self.settings_webui_password),
             InputFocus::Editor => None,
         }
@@ -4261,6 +4270,7 @@ impl MiDWorkspace {
             InputFocus::SettingsAiModel => Some(&self.settings_ai_model),
             InputFocus::SettingsHttpBind => Some(&self.settings_http_bind),
             InputFocus::SettingsHttpToken => Some(&self.settings_http_token),
+            InputFocus::SettingsWebuiUsername => Some(&self.settings_webui_username),
             InputFocus::SettingsWebuiPassword => Some(&self.settings_webui_password),
             InputFocus::Editor => None,
         };
@@ -4302,6 +4312,7 @@ impl MiDWorkspace {
                 | InputFocus::SettingsAiModel
                 | InputFocus::SettingsHttpBind
                 | InputFocus::SettingsHttpToken
+                | InputFocus::SettingsWebuiUsername
                 | InputFocus::SettingsWebuiPassword
         )
     }
@@ -4667,6 +4678,7 @@ impl MiDWorkspace {
             | InputFocus::SettingsAiModel
             | InputFocus::SettingsHttpBind
             | InputFocus::SettingsHttpToken
+            | InputFocus::SettingsWebuiUsername
             | InputFocus::SettingsWebuiPassword => {}
             InputFocus::Palette => {}
             InputFocus::Editor => {
@@ -6434,14 +6446,32 @@ impl MiDWorkspace {
                                             ),
                                     )
                                     .when(self.config.http.webui_enabled, |el| {
-                                        el.child(self.render_settings_text_field(
-                                            "settings-webui-password",
-                                            &self.settings_webui_password,
-                                            self.tr("settings.webui_password"),
-                                            InputFocus::SettingsWebuiPassword,
-                                            true,
-                                            cx,
-                                        ))
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(div().flex_1().min_w_0().child(
+                                                    self.render_settings_text_field(
+                                                        "settings-webui-username",
+                                                        &self.settings_webui_username,
+                                                        self.tr("settings.webui_username"),
+                                                        InputFocus::SettingsWebuiUsername,
+                                                        false,
+                                                        cx,
+                                                    ),
+                                                ))
+                                                .child(div().flex_1().min_w_0().child(
+                                                    self.render_settings_text_field(
+                                                        "settings-webui-password",
+                                                        &self.settings_webui_password,
+                                                        self.tr("settings.webui_password"),
+                                                        InputFocus::SettingsWebuiPassword,
+                                                        true,
+                                                        cx,
+                                                    ),
+                                                )),
+                                        )
                                     })
                                     .child(
                                         div()

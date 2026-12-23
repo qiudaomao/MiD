@@ -73,6 +73,9 @@ pub struct HttpConfig {
     /// Enable the built-in browser WebUI served at `/` on the same HTTP port.
     #[serde(default = "default_true")]
     pub webui_enabled: bool,
+    /// Optional login username for WebUI (stored strictly on this machine, never synced to `.mid/`).
+    #[serde(default)]
+    pub webui_username: String,
     /// Login password for WebUI (stored strictly on this machine, never synced to `.mid/`).
     #[serde(default)]
     pub webui_password: String,
@@ -89,6 +92,7 @@ impl Default for HttpConfig {
             bind: default_http_bind(),
             token: String::new(),
             webui_enabled: true,
+            webui_username: String::new(),
             webui_password: String::new(),
         }
     }

@@ -593,7 +593,7 @@ COMMANDS:
   config set           Save --remote / --token / --password / --vault (add -p <name> for a profile)
   config use <NAME>    Switch default_profile in ~/.config/mid/config.json
   serve                Start headless HTTP + WebUI + Streamable MCP server
-                       Options: --bind 0.0.0.0:3927 --token <TOKEN> --password <PASS> [--no-webui]
+                       Options: --bind 0.0.0.0:3927 --token <TOKEN> --username <USER> --password <PASS> [--no-webui]
   mcp                  Start headless stdio MCP (Model Context Protocol) server
   health               Check connection, device name, and vault status
   ls [pattern]         List notes (supports wildcards like '*.todo.md')
@@ -646,6 +646,7 @@ fn main() {
         .filter(|s| !s.trim().is_empty());
     let mut remote_cli: Option<String> = None;
     let mut token_cli: Option<String> = None;
+    let mut username_cli: Option<String> = None;
     let mut password_cli: Option<String> = None;
     let mut webui_override: Option<bool> = None;
     let mut vault_cli: Option<PathBuf> = None;
@@ -669,6 +670,10 @@ fn main() {
             }
             "--token" if i + 1 < raw_args.len() => {
                 token_cli = Some(raw_args[i + 1].clone());
+                i += 2;
+            }
+            "--username" if i + 1 < raw_args.len() => {
+                username_cli = Some(raw_args[i + 1].clone());
                 i += 2;
             }
             "--password" if i + 1 < raw_args.len() => {
@@ -818,6 +823,9 @@ fn main() {
     let env_token = std::env::var("MID_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let env_username = std::env::var("MID_USERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let env_password = std::env::var("MID_PASSWORD")
         .ok()
         .filter(|s| !s.is_empty());
@@ -828,6 +836,7 @@ fn main() {
         .or_else(|| password_cli.clone())
         .or_else(|| env_password.clone())
         .unwrap_or(cfg_auth);
+    let username_arg = username_cli.or(env_username);
     let password_arg = password_cli.or(env_password);
 
     let mut cfg = AppConfig::load();
@@ -854,6 +863,7 @@ fn main() {
                 token
             };
             let webui_on = webui_override.unwrap_or(cfg.http.webui_enabled);
+            let webui_user = username_arg.unwrap_or_else(|| cfg.http.webui_username.clone());
             let webui_pass = password_arg.unwrap_or_else(|| cfg.http.webui_password.clone());
             if let Err(err) = run_http_server_blocking(
                 &bind,
@@ -861,6 +871,7 @@ fn main() {
                 cfg.effective_device_name(),
                 tok,
                 webui_on,
+                webui_user,
                 webui_pass,
                 cfg.ai.clone(),
             ) {

@@ -49,6 +49,11 @@ fn main() {
         } else {
             cfg.http.webui_enabled
         };
+        let webui_username = args
+            .windows(2)
+            .find(|w| w[0] == "--username")
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| cfg.http.webui_username.clone());
         let webui_password = args
             .windows(2)
             .find(|w| w[0] == "--password")
@@ -60,6 +65,7 @@ fn main() {
             cfg.effective_device_name(),
             token,
             webui_enabled,
+            webui_username,
             webui_password,
             cfg.ai.clone(),
         ) {

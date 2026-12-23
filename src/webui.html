@@ -259,7 +259,8 @@ aside {
 <div id="login-screen" class="hidden">
   <form class="login-card" id="login-form">
     <div class="login-brand"><span>🐌</span><span>MiD WebUI</span></div>
-    <div class="login-sub" id="login-sub">Sign in with your MiD HTTP WebUI password</div>
+    <div class="login-sub" id="login-sub">Sign in with your MiD WebUI account</div>
+    <input class="field" id="login-username" type="text" placeholder="Username" autocomplete="username" />
     <input class="field" id="login-password" type="password" placeholder="Password" autocomplete="current-password" required />
     <div class="err-msg" id="login-err"></div>
     <button class="btn btn-primary" type="submit" style="justify-content:center;padding:9px;">Sign In</button>
@@ -395,7 +396,13 @@ function showLogin(msg = '') {
   $('app').classList.add('hidden');
   $('login-screen').classList.remove('hidden');
   $('login-err').textContent = msg;
-  setTimeout(() => $('login-password').focus(), 40);
+  setTimeout(() => {
+    if (state.usernameRequired && !$('login-username').value.trim()) {
+      $('login-username').focus();
+    } else {
+      $('login-password').focus();
+    }
+  }, 40);
 }
 
 function showApp() {
@@ -681,14 +688,17 @@ $('login-form').onsubmit = async (e) => {
   try {
     await api('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ password: $('login-password').value }),
+      body: JSON.stringify({
+        username: $('login-username').value.trim(),
+        password: $('login-password').value,
+      }),
     });
     $('login-password').value = '';
     showApp();
     $('btn-logout').classList.remove('hidden');
     await loadAll();
   } catch (err) {
-    $('login-err').textContent = err.message || 'Invalid password';
+    $('login-err').textContent = err.message || 'Invalid username or password';
   }
 };
 
@@ -964,8 +974,13 @@ $('ai-form').onsubmit = async (e) => {
   try {
     const me = await (await fetch('/api/auth/me', { credentials: 'same-origin' })).json();
     state.authRequired = !!me.auth_required;
+    state.usernameRequired = !!me.username_required;
+    $('login-username').required = state.usernameRequired;
+    $('login-username').placeholder = state.usernameRequired ? 'Username' : 'Username (optional)';
     $('device-info').textContent = `${me.device || 'MiD'} · ${me.vault || ''}`;
-    $('login-sub').textContent = `${me.device || 'MiD'} (${me.vault || 'Vault'}) — Enter password to sign in`;
+    $('login-sub').textContent = state.usernameRequired
+      ? `${me.device || 'MiD'} (${me.vault || 'Vault'}) — Enter username and password to sign in`
+      : `${me.device || 'MiD'} (${me.vault || 'Vault'}) — Enter password to sign in`;
     if (me.auth_required && !me.authenticated) {
       showLogin();
     } else {

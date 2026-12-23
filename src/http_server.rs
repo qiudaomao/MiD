@@ -31,6 +31,7 @@ pub struct HttpServerState {
     pub device_name: Mutex<String>,
     pub token: Mutex<String>,
     pub webui_enabled: AtomicBool,
+    pub webui_username: Mutex<String>,
     pub webui_password: Mutex<String>,
     /// OpenAI-compatible AI config kept strictly on the server machine (never sent raw to clients).
     pub ai_config: Mutex<AiConfig>,
@@ -48,6 +49,7 @@ impl HttpServerState {
         device_name: String,
         token: String,
         webui_enabled: bool,
+        webui_username: String,
         webui_password: String,
         ai_config: AiConfig,
     ) -> Self {
@@ -56,6 +58,7 @@ impl HttpServerState {
             device_name: Mutex::new(device_name),
             token: Mutex::new(token),
             webui_enabled: AtomicBool::new(webui_enabled),
+            webui_username: Mutex::new(webui_username),
             webui_password: Mutex::new(webui_password),
             ai_config: Mutex::new(ai_config),
             sessions: Mutex::new(HashSet::new()),
@@ -70,6 +73,7 @@ impl HttpServerState {
         device_name: String,
         token: String,
         webui_enabled: bool,
+        webui_username: String,
         webui_password: String,
         ai_config: AiConfig,
     ) {
@@ -83,13 +87,23 @@ impl HttpServerState {
             *t = token;
         }
         self.webui_enabled.store(webui_enabled, Ordering::SeqCst);
+        let mut creds_changed = false;
+        if let Ok(mut u) = self.webui_username.lock() {
+            if *u != webui_username {
+                *u = webui_username;
+                creds_changed = true;
+            }
+        }
         if let Ok(mut p) = self.webui_password.lock() {
             if *p != webui_password {
                 *p = webui_password;
-                // Invalidate existing WebUI sessions when password changes
-                if let Ok(mut s) = self.sessions.lock() {
-                    s.clear();
-                }
+                creds_changed = true;
+            }
+        }
+        if creds_changed {
+            // Invalidate existing WebUI sessions when username or password changes
+            if let Ok(mut s) = self.sessions.lock() {
+                s.clear();
             }
         }
         if let Ok(mut ai) = self.ai_config.lock() {
@@ -196,6 +210,7 @@ pub fn run_http_server_blocking(
     device_name: String,
     token: String,
     webui_enabled: bool,
+    webui_username: String,
     webui_password: String,
     ai_config: AiConfig,
 ) -> Result<(), String> {
@@ -211,6 +226,7 @@ pub fn run_http_server_blocking(
         device_name.clone(),
         token,
         webui_enabled,
+        webui_username,
         webui_password,
         ai_config,
     ));
@@ -470,12 +486,18 @@ fn handle_connection(mut stream: TcpStream, state: &HttpServerState) {
         .map(|g| g.clone())
         .unwrap_or_default();
     let webui_enabled = state.webui_enabled.load(Ordering::SeqCst);
+    let webui_username = state
+        .webui_username
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let webui_password = state
         .webui_password
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
     let auth_req = is_auth_required(&token, &webui_password);
+    let username_req = !webui_username.trim().is_empty();
     let vault_name = vault_root
         .file_name()
         .and_then(|s| s.to_str())
@@ -525,6 +547,7 @@ fn handle_connection(mut stream: TcpStream, state: &HttpServerState) {
         let body = json!({
             "authenticated": authed,
             "auth_required": auth_req,
+            "username_required": username_req,
             "device": device_name,
             "vault": vault_name,
             "webui_enabled": webui_enabled,
@@ -536,25 +559,35 @@ fn handle_connection(mut stream: TcpStream, state: &HttpServerState) {
 
     if req.method == "POST" && req.path == "/api/auth/login" {
         let parsed: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+        let provided_user = parsed
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
         let provided = parsed
             .get("password")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let valid = if !auth_req {
-            true
-        } else if !webui_password.is_empty() {
+        let expected_user = webui_username.trim();
+        let user_ok = expected_user.is_empty() || provided_user == expected_user;
+        let pass_ok = if !webui_password.is_empty() {
             provided == webui_password
         } else {
             provided == token.trim()
         };
+        let valid = if !auth_req {
+            true
+        } else {
+            user_ok && pass_ok
+        };
 
         if !valid {
-            write_json_response(
-                &mut stream,
-                401,
-                "Unauthorized",
-                r#"{"error":"Invalid password"}"#,
-            );
+            let err_json = if username_req {
+                r#"{"error":"Invalid username or password"}"#
+            } else {
+                r#"{"error":"Invalid password"}"#
+            };
+            write_json_response(&mut stream, 401, "Unauthorized", err_json);
             return;
         }
 
@@ -1035,6 +1068,7 @@ mod tests {
             "Win-Desktop".to_string(),
             "secret123".to_string(),
             true,
+            "admin".to_string(),
             "webpass456".to_string(),
             AiConfig::default(),
         ));
@@ -1051,8 +1085,19 @@ mod tests {
         assert!(web_off.contains("404 Not Found"));
         state.webui_enabled.store(true, Ordering::SeqCst);
 
-        // 0b. WebUI login rejects wrong password and issues session cookie for correct password
-        let bad_body = r#"{"password":"wrong"}"#;
+        // 0b. WebUI login validates both username and password and issues session cookie
+        let bad_user_body = r#"{"username":"wrong","password":"webpass456"}"#;
+        let bad_user_login = http_exchange(
+            &addr,
+            &format!(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                bad_user_body.len(),
+                bad_user_body
+            ),
+        );
+        assert!(bad_user_login.contains("401 Unauthorized"));
+
+        let bad_body = r#"{"username":"admin","password":"wrong"}"#;
         let bad_login = http_exchange(
             &addr,
             &format!(
@@ -1063,7 +1108,7 @@ mod tests {
         );
         assert!(bad_login.contains("401 Unauthorized"));
 
-        let ok_body = r#"{"password":"webpass456"}"#;
+        let ok_body = r#"{"username":"admin","password":"webpass456"}"#;
         let ok_login = http_exchange(
             &addr,
             &format!(
