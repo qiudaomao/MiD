@@ -1377,7 +1377,7 @@ impl TuiApp {
             for &(id, title) in actions {
                 let sc = if q_lower.is_empty() {
                     200
-                } else if let Some(s) = fuzzy_score_lower(&title.to_lowercase(), &q_lower) {
+                } else if let Some(s) = fuzzy_score_lower(&q_lower, title) {
                     s
                 } else {
                     continue;
@@ -1397,8 +1397,8 @@ impl TuiApp {
                 let sc = if q_lower.is_empty() {
                     300
                 } else {
-                    let s_name = fuzzy_score_lower(&name.to_lowercase(), &q_lower).map(|s| s + 80);
-                    let s_path = fuzzy_score_lower(&tab.to_lowercase(), &q_lower);
+                    let s_name = fuzzy_score_lower(&q_lower, name).map(|s| s + 80);
+                    let s_path = fuzzy_score_lower(&q_lower, tab);
                     match (s_name, s_path) {
                         (Some(a), Some(b)) => a.max(b),
                         (Some(a), None) => a,
@@ -1419,8 +1419,8 @@ impl TuiApp {
                 let sc = if q_lower.is_empty() {
                     150
                 } else {
-                    let s_name = fuzzy_score_lower(&name.to_lowercase(), &q_lower).map(|s| s + 60);
-                    let s_path = fuzzy_score_lower(&rel.to_lowercase(), &q_lower);
+                    let s_name = fuzzy_score_lower(&q_lower, name).map(|s| s + 60);
+                    let s_path = fuzzy_score_lower(&q_lower, rel);
                     match (s_name, s_path) {
                         (Some(a), Some(b)) => a.max(b),
                         (Some(a), None) => a,
@@ -1447,7 +1447,7 @@ impl TuiApp {
             for td in &self.todos {
                 let sc = if q_lower.is_empty() {
                     200
-                } else if let Some(s) = fuzzy_score_lower(&td.title.to_lowercase(), &q_lower) {
+                } else if let Some(s) = fuzzy_score_lower(&q_lower, &td.title) {
                     s
                 } else {
                     continue;
@@ -2878,5 +2878,12 @@ mod tests {
         assert_eq!(a_mbp, "mbp-tok");
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn quick_open_matches_note_titles_and_chinese_queries() {
+        assert!(fuzzy_score_lower("adb", "Android/adb environment.md").is_some());
+        assert!(fuzzy_score_lower("dump", "Android/Android C 获取进程名与dump stack.md").is_some());
+        assert!(fuzzy_score_lower("进程", "Android/Android C 获取进程名与dump stack.md").is_some());
     }
 }
