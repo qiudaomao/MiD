@@ -1,4 +1,7 @@
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -11,17 +14,19 @@ use mid_core::config::AppConfig;
 use mid_core::http_client::{http_agent, read_response_string};
 use mid_core::http_server::run_http_server_blocking;
 use mid_core::mcp::run_stdio_server;
+use mid_core::search::fuzzy_score_lower;
 use mid_core::todo::DEFAULT_TODO_FILENAME;
 use mid_core::updater::{
     CURRENT_VERSION, UpdateCheck, check_for_update, download_and_install_update,
 };
 use mid_core::vault::Vault;
+use mid_core::vim::{VimBuffer, VimCommandResult, VimMode};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1123,7 +1128,7 @@ fn main() {
 }
 
 // =============================================================================
-// Interactive Terminal UI (TUI) — works identically on Local & Remote HTTP!
+// Interactive Terminal UI (TUI) — adaptive Light/Dark theme, Mouse, Ctrl+P, Vim!
 // =============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1135,9 +1140,16 @@ enum SidebarMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusPane {
+    Sidebar,
+    Content,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum InputMode {
     Browse,
     Edit,
+    QuickOpen,
     SearchInput,
     NewNoteInput,
     NewTodoInput,
@@ -1151,9 +1163,26 @@ struct TodoRow {
     done: bool,
 }
 
+#[derive(Clone)]
+enum QuickOpenKind {
+    File(String),
+    Tab(String),
+    Todo(String, String),
+    Action(&'static str),
+}
+
+#[derive(Clone)]
+struct QuickOpenItem {
+    label: String,
+    badge: &'static str,
+    kind: QuickOpenKind,
+    score: i32,
+}
+
 struct TuiApp {
     connection_title: String,
     sidebar_mode: SidebarMode,
+    focus_pane: FocusPane,
     input_mode: InputMode,
     files: Vec<String>,
     open_tabs: Vec<String>,
@@ -1161,11 +1190,16 @@ struct TuiApp {
     todos: Vec<TodoRow>,
     list_state: ListState,
     active_note: Option<String>,
-    lines: Vec<String>,
-    cursor_row: usize,
-    cursor_col: usize,
+    vim: VimBuffer,
     scroll_y: u16,
-    dirty: bool,
+    // Quick Open (`Ctrl+P`) goto anything overlay
+    quick_query: String,
+    quick_items: Vec<QuickOpenItem>,
+    quick_state: ListState,
+    // Rendered pane rects for mouse hit-testing (click to focus/open/position cursor + wheel scroll)
+    sidebar_area: Rect,
+    content_area: Rect,
+    quick_area: Option<Rect>,
     // Interactive AI Chat panel (`c` to toggle!)
     ai_open: bool,
     ai_session_id: String,
@@ -1186,7 +1220,7 @@ impl TuiApp {
         let dev = health["device"].as_str().unwrap_or("MiD");
         let vault = health["vault"].as_str().unwrap_or("");
         let connection_title = format!("{} · {} ({})", backend.label(), dev, vault);
-        let files = backend.list_files(None, 300)?;
+        let files = backend.list_files(None, 2000)?;
         let mut list_state = ListState::default();
         if !files.is_empty() {
             list_state.select(Some(0));
@@ -1202,6 +1236,7 @@ impl TuiApp {
         let mut app = Self {
             connection_title,
             sidebar_mode: SidebarMode::Files,
+            focus_pane: FocusPane::Sidebar,
             input_mode: InputMode::Browse,
             files,
             open_tabs: Vec::new(),
@@ -1209,11 +1244,14 @@ impl TuiApp {
             todos: Vec::new(),
             list_state,
             active_note: None,
-            lines: vec![String::new()],
-            cursor_row: 0,
-            cursor_col: 0,
+            vim: VimBuffer::from_text("", true),
             scroll_y: 0,
-            dirty: false,
+            quick_query: String::new(),
+            quick_items: Vec::new(),
+            quick_state: ListState::default(),
+            sidebar_area: Rect::default(),
+            content_area: Rect::default(),
+            quick_area: None,
             ai_open: false,
             ai_session_id: String::new(),
             ai_sessions: Vec::new(),
@@ -1224,7 +1262,7 @@ impl TuiApp {
             update_banner: None,
             update_rx: Some(rx),
             prompt_buf: String::new(),
-            status_msg: "Ready — j/k move, Enter open, e edit, c AI chat, / search, t tabs, T todos, q quit"
+            status_msg: "Ready — Ctrl+P goto anything, Tab/Click switch pane, e/i Vim edit, c AI, / search, q quit"
                 .to_string(),
         };
         app.refresh_tabs_and_todos(backend);
@@ -1235,7 +1273,7 @@ impl TuiApp {
     }
 
     fn refresh_all(&mut self, backend: &Backend) {
-        if let Ok(files) = backend.list_files(None, 300) {
+        if let Ok(files) = backend.list_files(None, 2000) {
             self.files = files;
         }
         self.refresh_tabs_and_todos(backend);
@@ -1243,7 +1281,7 @@ impl TuiApp {
             self.refresh_ai(backend);
         }
         if let Some(cur) = self.active_note.clone() {
-            if !self.dirty {
+            if !self.vim.dirty {
                 self.open_note(backend, &cur);
             }
         }
@@ -1304,6 +1342,211 @@ impl TuiApp {
         }
     }
 
+    fn open_quick_open(&mut self, backend: &Backend) {
+        self.refresh_tabs_and_todos(backend);
+        self.input_mode = InputMode::QuickOpen;
+        self.quick_query.clear();
+        self.rebuild_quick_open_items();
+    }
+
+    fn rebuild_quick_open_items(&mut self) {
+        let raw = self.quick_query.trim();
+        let (filter_kind, q_str) = if let Some(rest) = raw.strip_prefix('>') {
+            ("action", rest.trim())
+        } else if let Some(rest) = raw.strip_prefix('@') {
+            ("todo", rest.trim())
+        } else {
+            ("all", raw)
+        };
+        let q_lower = q_str.to_lowercase();
+        let mut results: Vec<QuickOpenItem> = Vec::new();
+
+        let actions: &[(&'static str, &'static str)] = &[
+            ("new_note", "New Note…"),
+            ("new_todo", "New Todo…"),
+            ("search", "Full-text Content Search (/)"),
+            ("toggle_ai", "Toggle AI Chat Panel"),
+            ("save", "Save Current Note"),
+            ("refresh", "Refresh Vault"),
+            ("show_files", "Sidebar: Files"),
+            ("show_tabs", "Sidebar: Open GUI Tabs"),
+            ("show_todos", "Sidebar: Todos"),
+        ];
+
+        if filter_kind == "action" || (filter_kind == "all" && !q_lower.is_empty()) {
+            for &(id, title) in actions {
+                let sc = if q_lower.is_empty() {
+                    200
+                } else if let Some(s) = fuzzy_score_lower(&title.to_lowercase(), &q_lower) {
+                    s
+                } else {
+                    continue;
+                };
+                results.push(QuickOpenItem {
+                    label: title.to_string(),
+                    badge: "Action",
+                    kind: QuickOpenKind::Action(id),
+                    score: if filter_kind == "action" { sc + 500 } else { sc },
+                });
+            }
+        }
+
+        if filter_kind == "all" {
+            for tab in &self.open_tabs {
+                let name = tab.rsplit('/').next().unwrap_or(tab);
+                let sc = if q_lower.is_empty() {
+                    300
+                } else {
+                    let s_name = fuzzy_score_lower(&name.to_lowercase(), &q_lower).map(|s| s + 80);
+                    let s_path = fuzzy_score_lower(&tab.to_lowercase(), &q_lower);
+                    match (s_name, s_path) {
+                        (Some(a), Some(b)) => a.max(b),
+                        (Some(a), None) => a,
+                        (None, Some(b)) => b,
+                        (None, None) => continue,
+                    }
+                };
+                results.push(QuickOpenItem {
+                    label: tab.clone(),
+                    badge: "Tab",
+                    kind: QuickOpenKind::Tab(tab.clone()),
+                    score: sc + 40,
+                });
+            }
+
+            for rel in &self.files {
+                let name = rel.rsplit('/').next().unwrap_or(rel);
+                let sc = if q_lower.is_empty() {
+                    150
+                } else {
+                    let s_name = fuzzy_score_lower(&name.to_lowercase(), &q_lower).map(|s| s + 60);
+                    let s_path = fuzzy_score_lower(&rel.to_lowercase(), &q_lower);
+                    match (s_name, s_path) {
+                        (Some(a), Some(b)) => a.max(b),
+                        (Some(a), None) => a,
+                        (None, Some(b)) => b,
+                        (None, None) => continue,
+                    }
+                };
+                results.push(QuickOpenItem {
+                    label: rel.clone(),
+                    badge: if rel.ends_with(".todo.md") {
+                        "Todo"
+                    } else if rel.ends_with(".txt") {
+                        "Text"
+                    } else {
+                        "Note"
+                    },
+                    kind: QuickOpenKind::File(rel.clone()),
+                    score: sc,
+                });
+            }
+        }
+
+        if filter_kind == "todo" || (filter_kind == "all" && !q_lower.is_empty()) {
+            for td in &self.todos {
+                let sc = if q_lower.is_empty() {
+                    200
+                } else if let Some(s) = fuzzy_score_lower(&td.title.to_lowercase(), &q_lower) {
+                    s
+                } else {
+                    continue;
+                };
+                let mark = if td.done { "[x] " } else { "[ ] " };
+                results.push(QuickOpenItem {
+                    label: format!("{}{}", mark, td.title),
+                    badge: "Task",
+                    kind: QuickOpenKind::Todo(td.id.clone(), td.title.clone()),
+                    score: if filter_kind == "todo" { sc + 400 } else { sc - 10 },
+                });
+            }
+        }
+
+        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
+        results.truncate(80);
+        self.quick_items = results;
+        if self.quick_items.is_empty() {
+            self.quick_state.select(None);
+        } else {
+            self.quick_state.select(Some(0));
+        }
+    }
+
+    fn execute_quick_open_selected(&mut self, backend: &Backend) {
+        let Some(idx) = self.quick_state.selected() else {
+            self.input_mode = InputMode::Browse;
+            return;
+        };
+        let Some(item) = self.quick_items.get(idx).cloned() else {
+            self.input_mode = InputMode::Browse;
+            return;
+        };
+        self.input_mode = InputMode::Browse;
+        match item.kind {
+            QuickOpenKind::File(rel) | QuickOpenKind::Tab(rel) => {
+                self.ai_open = false;
+                self.open_note(backend, &rel);
+                self.focus_pane = FocusPane::Content;
+                if let Some(fidx) = self.files.iter().position(|f| f == &rel) {
+                    self.sidebar_mode = SidebarMode::Files;
+                    self.list_state.select(Some(fidx));
+                }
+            }
+            QuickOpenKind::Todo(id, title) => {
+                if backend
+                    .todos_action(&json!({ "action": "toggle", "id": id }))
+                    .is_ok()
+                {
+                    self.refresh_tabs_and_todos(backend);
+                    self.sidebar_mode = SidebarMode::Todos;
+                    self.clamp_selection();
+                    self.status_msg = format!("Toggled todo: {}", title);
+                }
+            }
+            QuickOpenKind::Action(act) => match act {
+                "new_note" => {
+                    self.input_mode = InputMode::NewNoteInput;
+                    self.prompt_buf.clear();
+                }
+                "new_todo" => {
+                    self.input_mode = InputMode::NewTodoInput;
+                    self.prompt_buf.clear();
+                }
+                "search" => {
+                    self.input_mode = InputMode::SearchInput;
+                    self.prompt_buf.clear();
+                }
+                "toggle_ai" => {
+                    self.ai_open = !self.ai_open;
+                    if self.ai_open {
+                        self.focus_pane = FocusPane::Content;
+                        self.refresh_ai(backend);
+                    }
+                }
+                "save" => self.save_active_note(backend),
+                "refresh" => self.refresh_all(backend),
+                "show_files" => {
+                    self.sidebar_mode = SidebarMode::Files;
+                    self.focus_pane = FocusPane::Sidebar;
+                    self.clamp_selection();
+                }
+                "show_tabs" => {
+                    self.refresh_tabs_and_todos(backend);
+                    self.sidebar_mode = SidebarMode::Tabs;
+                    self.focus_pane = FocusPane::Sidebar;
+                    self.clamp_selection();
+                }
+                "show_todos" => {
+                    self.refresh_tabs_and_todos(backend);
+                    self.sidebar_mode = SidebarMode::Todos;
+                    self.focus_pane = FocusPane::Sidebar;
+                    self.clamp_selection();
+                }
+                _ => {}
+            },
+        }
+    }
+
     fn current_list_len(&self) -> usize {
         match self.sidebar_mode {
             SidebarMode::Files => self.files.len(),
@@ -1333,19 +1576,23 @@ impl TuiApp {
         self.list_state.select(Some(next));
     }
 
+    fn scroll_content(&mut self, delta: isize) {
+        if self.ai_open {
+            let next = (self.ai_scroll_y as isize + delta).max(0) as u16;
+            self.ai_scroll_y = next;
+        } else {
+            let max_y = self.vim.lines.len().saturating_sub(1) as isize;
+            let next = (self.scroll_y as isize + delta).clamp(0, max_y) as u16;
+            self.scroll_y = next;
+        }
+    }
+
     fn open_note(&mut self, backend: &Backend, rel_path: &str) {
         match backend.read_note(rel_path) {
             Ok(content) => {
                 self.active_note = Some(rel_path.to_string());
-                self.lines = if content.is_empty() {
-                    vec![String::new()]
-                } else {
-                    content.lines().map(|l| l.to_string()).collect()
-                };
-                self.cursor_row = 0;
-                self.cursor_col = 0;
+                self.vim = VimBuffer::from_text(&content, true);
                 self.scroll_y = 0;
-                self.dirty = false;
                 self.status_msg = format!("Opened {}", rel_path);
             }
             Err(err) => {
@@ -1358,13 +1605,10 @@ impl TuiApp {
         let Some(rel) = self.active_note.clone() else {
             return;
         };
-        let mut content = self.lines.join("\n");
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
+        let content = self.vim.to_text();
         match backend.write_note(&rel, &content) {
             Ok(_) => {
-                self.dirty = false;
+                self.vim.dirty = false;
                 self.status_msg = format!("Saved {} ✓", rel);
             }
             Err(err) => {
@@ -1380,19 +1624,26 @@ impl TuiApp {
         match self.sidebar_mode {
             SidebarMode::Files => {
                 if let Some(rel) = self.files.get(idx).cloned() {
+                    self.ai_open = false;
                     self.open_note(backend, &rel);
                 }
             }
             SidebarMode::Tabs => {
                 if let Some(rel) = self.open_tabs.get(idx).cloned() {
+                    self.ai_open = false;
                     self.open_note(backend, &rel);
                 }
             }
             SidebarMode::Search => {
                 if let Some((rel, line, _)) = self.search_results.get(idx).cloned() {
+                    self.ai_open = false;
                     self.open_note(backend, &rel);
-                    self.cursor_row = line.saturating_sub(1).min(self.lines.len().saturating_sub(1));
-                    self.scroll_y = self.cursor_row.saturating_sub(4) as u16;
+                    let row = line
+                        .saturating_sub(1)
+                        .min(self.vim.lines.len().saturating_sub(1));
+                    self.vim.set_cursor(row, 0);
+                    self.scroll_y = row.saturating_sub(4) as u16;
+                    self.focus_pane = FocusPane::Content;
                 }
             }
             SidebarMode::Todos => {
@@ -1409,121 +1660,218 @@ impl TuiApp {
         }
     }
 
+    fn enter_vim_edit(&mut self, start_insert: bool) {
+        if self.active_note.is_none() {
+            return;
+        }
+        self.ai_open = false;
+        self.focus_pane = FocusPane::Content;
+        self.input_mode = InputMode::Edit;
+        self.vim.mode = if start_insert {
+            VimMode::Insert
+        } else {
+            VimMode::Normal
+        };
+        self.ensure_vim_cursor_visible();
+        self.status_msg = if start_insert {
+            "VIM INSERT — Esc for Normal, Ctrl+S save".to_string()
+        } else {
+            "VIM NORMAL — i/a/o insert, hjkl/w/b/gg/G move, dd/yy/p/u, :w save, :q or Esc browse"
+                .to_string()
+        };
+    }
+
     fn handle_edit_key(&mut self, code: KeyCode, mods: KeyModifiers, backend: &Backend) {
-        if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('s')) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let shift = mods.contains(KeyModifiers::SHIFT);
+        let alt = mods.contains(KeyModifiers::ALT);
+
+        if ctrl && matches!(code, KeyCode::Char('s')) {
             self.save_active_note(backend);
             return;
         }
-        match code {
-            KeyCode::Esc => {
-                self.input_mode = InputMode::Browse;
-                self.status_msg = if self.dirty {
-                    "Exited Edit (unsaved — press Ctrl+S or w to save)".to_string()
-                } else {
-                    "Browse mode".to_string()
-                };
-            }
-            KeyCode::Up => {
-                self.cursor_row = self.cursor_row.saturating_sub(1);
-                self.clamp_cursor_col();
-            }
-            KeyCode::Down => {
-                if self.cursor_row + 1 < self.lines.len() {
-                    self.cursor_row += 1;
-                    self.clamp_cursor_col();
-                }
-            }
-            KeyCode::Left => {
-                if self.cursor_col > 0 {
-                    self.cursor_col -= 1;
-                } else if self.cursor_row > 0 {
-                    self.cursor_row -= 1;
-                    self.cursor_col = self.lines[self.cursor_row].chars().count();
-                }
-            }
-            KeyCode::Right => {
-                let len = self.lines[self.cursor_row].chars().count();
-                if self.cursor_col < len {
-                    self.cursor_col += 1;
-                } else if self.cursor_row + 1 < self.lines.len() {
-                    self.cursor_row += 1;
-                    self.cursor_col = 0;
-                }
-            }
-            KeyCode::Home => self.cursor_col = 0,
-            KeyCode::End => self.cursor_col = self.lines[self.cursor_row].chars().count(),
-            KeyCode::Enter => {
-                let line = &self.lines[self.cursor_row];
-                let byte_ix = char_to_byte_idx(line, self.cursor_col);
-                let tail = line[byte_ix..].to_string();
-                self.lines[self.cursor_row].truncate(byte_ix);
-                self.cursor_row += 1;
-                self.lines.insert(self.cursor_row, tail);
-                self.cursor_col = 0;
-                self.dirty = true;
-            }
-            KeyCode::Backspace => {
-                if self.cursor_col > 0 {
-                    let line = &mut self.lines[self.cursor_row];
-                    let start = char_to_byte_idx(line, self.cursor_col - 1);
-                    let end = char_to_byte_idx(line, self.cursor_col);
-                    line.replace_range(start..end, "");
-                    self.cursor_col -= 1;
-                    self.dirty = true;
-                } else if self.cursor_row > 0 {
-                    let tail = self.lines.remove(self.cursor_row);
-                    self.cursor_row -= 1;
-                    self.cursor_col = self.lines[self.cursor_row].chars().count();
-                    self.lines[self.cursor_row].push_str(&tail);
-                    self.dirty = true;
-                }
-            }
-            KeyCode::Delete => {
-                let len = self.lines[self.cursor_row].chars().count();
-                if self.cursor_col < len {
-                    let line = &mut self.lines[self.cursor_row];
-                    let start = char_to_byte_idx(line, self.cursor_col);
-                    let end = char_to_byte_idx(line, self.cursor_col + 1);
-                    line.replace_range(start..end, "");
-                    self.dirty = true;
-                } else if self.cursor_row + 1 < self.lines.len() {
-                    let next = self.lines.remove(self.cursor_row + 1);
-                    self.lines[self.cursor_row].push_str(&next);
-                    self.dirty = true;
-                }
-            }
-            KeyCode::Tab => {
-                let line = &mut self.lines[self.cursor_row];
-                let byte_ix = char_to_byte_idx(line, self.cursor_col);
-                line.insert_str(byte_ix, "  ");
-                self.cursor_col += 2;
-                self.dirty = true;
-            }
-            KeyCode::Char(ch) if !mods.contains(KeyModifiers::CONTROL) => {
-                let line = &mut self.lines[self.cursor_row];
-                let byte_ix = char_to_byte_idx(line, self.cursor_col);
-                line.insert(byte_ix, ch);
-                self.cursor_col += 1;
-                self.dirty = true;
-            }
-            _ => {}
+        if ctrl && matches!(code, KeyCode::Char('p')) && self.vim.mode == VimMode::Normal {
+            self.open_quick_open(backend);
+            return;
         }
-        // Keep cursor in viewport
-        let cur = self.cursor_row as u16;
+        if self.vim.mode == VimMode::Normal && matches!(code, KeyCode::Esc) {
+            self.input_mode = InputMode::Browse;
+            self.status_msg = if self.vim.dirty {
+                "Browse mode (unsaved — press Ctrl+S or w to save)".to_string()
+            } else {
+                "Browse mode (Tab/Click switch pane, e/i Vim edit)".to_string()
+            };
+            return;
+        }
+
+        let (key_owned, char_owned): (String, Option<String>) = match code {
+            KeyCode::Esc => ("escape".to_string(), None),
+            KeyCode::Enter => ("enter".to_string(), None),
+            KeyCode::Backspace => ("backspace".to_string(), None),
+            KeyCode::Delete => ("delete".to_string(), None),
+            KeyCode::Tab => ("tab".to_string(), None),
+            KeyCode::Left => ("left".to_string(), None),
+            KeyCode::Right => ("right".to_string(), None),
+            KeyCode::Up => ("up".to_string(), None),
+            KeyCode::Down => ("down".to_string(), None),
+            KeyCode::Home => ("home".to_string(), None),
+            KeyCode::End => ("end".to_string(), None),
+            KeyCode::PageUp => ("pageup".to_string(), None),
+            KeyCode::PageDown => ("pagedown".to_string(), None),
+            KeyCode::Char(ch) => {
+                let s = ch.to_string();
+                (ch.to_ascii_lowercase().to_string(), Some(s))
+            }
+            _ => return,
+        };
+
+        let res = self.vim.handle_key_ext(
+            &key_owned,
+            char_owned.as_deref(),
+            ctrl,
+            shift,
+            alt,
+        );
+        match res {
+            VimCommandResult::Save => self.save_active_note(backend),
+            VimCommandResult::QuitTab => {
+                self.input_mode = InputMode::Browse;
+                self.status_msg = "Returned to Browse mode".to_string();
+            }
+            VimCommandResult::SaveAndQuit => {
+                self.save_active_note(backend);
+                self.input_mode = InputMode::Browse;
+            }
+            VimCommandResult::OpenTodos => {
+                self.input_mode = InputMode::Browse;
+                self.sidebar_mode = SidebarMode::Todos;
+                self.focus_pane = FocusPane::Sidebar;
+                self.refresh_tabs_and_todos(backend);
+                self.clamp_selection();
+            }
+            VimCommandResult::Message(msg) => self.status_msg = msg,
+            VimCommandResult::SwitchMode(_) | VimCommandResult::None => {
+                if !self.vim.status_hint.is_empty() {
+                    self.status_msg = self.vim.status_hint.clone();
+                }
+            }
+        }
+        self.ensure_vim_cursor_visible();
+    }
+
+    fn ensure_vim_cursor_visible(&mut self) {
+        let cur = self.vim.row as u16;
+        let view_h = self.content_area.height.saturating_sub(2).max(8);
         if cur < self.scroll_y {
             self.scroll_y = cur;
-        } else if cur > self.scroll_y.saturating_add(24) {
-            self.scroll_y = cur.saturating_sub(24);
+        } else if cur >= self.scroll_y.saturating_add(view_h) {
+            self.scroll_y = cur.saturating_sub(view_h.saturating_sub(1));
         }
     }
 
-    fn clamp_cursor_col(&mut self) {
-        let len = self
-            .lines
-            .get(self.cursor_row)
-            .map(|l| l.chars().count())
-            .unwrap_or(0);
-        self.cursor_col = self.cursor_col.min(len);
+    fn handle_mouse(&mut self, mouse: MouseEvent, backend: &Backend) {
+        let col = mouse.column;
+        let row = mouse.row;
+        let in_rect = |r: Rect| {
+            r.width > 0
+                && r.height > 0
+                && col >= r.x
+                && col < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y.saturating_add(r.height)
+        };
+
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if self.input_mode == InputMode::QuickOpen {
+                    if let Some(cur) = self.quick_state.selected() {
+                        self.quick_state.select(Some(cur.saturating_sub(1)));
+                    }
+                } else if in_rect(self.sidebar_area) {
+                    self.move_selection(-3);
+                } else if in_rect(self.content_area) {
+                    self.scroll_content(-3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.input_mode == InputMode::QuickOpen {
+                    if !self.quick_items.is_empty() {
+                        let cur = self.quick_state.selected().unwrap_or(0);
+                        self.quick_state
+                            .select(Some((cur + 1).min(self.quick_items.len() - 1)));
+                    }
+                } else if in_rect(self.sidebar_area) {
+                    self.move_selection(3);
+                } else if in_rect(self.content_area) {
+                    self.scroll_content(3);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.input_mode == InputMode::QuickOpen {
+                    if let Some(qa) = self.quick_area {
+                        if !in_rect(qa) {
+                            self.input_mode = InputMode::Browse;
+                            return;
+                        }
+                        // Inner list starts at qa.y + 3 (top border + input line + divider)
+                        let list_top = qa.y.saturating_add(3);
+                        let list_bottom = qa.y.saturating_add(qa.height.saturating_sub(1));
+                        if row >= list_top && row < list_bottom {
+                            let idx = self.quick_state.offset() + (row - list_top) as usize;
+                            if idx < self.quick_items.len() {
+                                self.quick_state.select(Some(idx));
+                                self.execute_quick_open_selected(backend);
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                if in_rect(self.sidebar_area) {
+                    if self.input_mode == InputMode::Edit {
+                        self.input_mode = InputMode::Browse;
+                    }
+                    self.focus_pane = FocusPane::Sidebar;
+                    let inner_top = self.sidebar_area.y.saturating_add(1);
+                    let inner_bottom = self
+                        .sidebar_area
+                        .y
+                        .saturating_add(self.sidebar_area.height.saturating_sub(1));
+                    if row >= inner_top && row < inner_bottom {
+                        let idx = self.list_state.offset() + (row - inner_top) as usize;
+                        if idx < self.current_list_len() {
+                            self.list_state.select(Some(idx));
+                            self.activate_selected(backend);
+                        }
+                    }
+                } else if in_rect(self.content_area) {
+                    self.focus_pane = FocusPane::Content;
+                    if !self.ai_open && self.active_note.is_some() {
+                        let inner_top = self.content_area.y.saturating_add(1);
+                        let inner_left = self.content_area.x.saturating_add(1);
+                        let target_row = self.scroll_y as usize
+                            + row.saturating_sub(inner_top) as usize;
+                        // 5-char line number gutter `"  12 "`
+                        let target_col = col
+                            .saturating_sub(inner_left)
+                            .saturating_sub(5) as usize;
+                        let clamped_row =
+                            target_row.min(self.vim.lines.len().saturating_sub(1));
+                        self.vim.set_cursor(clamped_row, target_col);
+                        if self.input_mode != InputMode::Edit {
+                            self.status_msg = format!(
+                                "Content focused (Ln {}) — j/k scroll, e/i Vim edit, Ctrl+P goto, Tab sidebar",
+                                clamped_row + 1
+                            );
+                        }
+                    } else if self.ai_open {
+                        self.status_msg =
+                            "AI Chat focused — j/k/wheel scroll, i ask, c close".to_string();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1539,14 +1887,18 @@ fn run_tui(backend: &Backend) -> Result<(), String> {
 
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).map_err(|e| e.to_string())?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).map_err(|e| e.to_string())?;
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend).map_err(|e| e.to_string())?;
 
     let loop_res = run_tui_loop(&mut terminal, &mut app, backend);
 
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
     let _ = terminal.show_cursor();
     loop_res
 }
@@ -1568,7 +1920,12 @@ fn run_tui_loop(
         if !event::poll(Duration::from_millis(120)).map_err(|e| e.to_string())? {
             continue;
         }
-        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+        let ev = event::read().map_err(|e| e.to_string())?;
+        if let Event::Mouse(mouse) = ev {
+            app.handle_mouse(mouse, backend);
+            continue;
+        }
+        let Event::Key(key) = ev else {
             continue;
         };
         if key.kind != KeyEventKind::Press {
@@ -1577,6 +1934,50 @@ fn run_tui_loop(
 
         match app.input_mode {
             InputMode::Edit => app.handle_edit_key(key.code, key.modifiers, backend),
+            InputMode::QuickOpen => match key.code {
+                KeyCode::Esc => {
+                    app.input_mode = InputMode::Browse;
+                }
+                KeyCode::Enter => {
+                    app.execute_quick_open_selected(backend);
+                }
+                KeyCode::Down => {
+                    if !app.quick_items.is_empty() {
+                        let cur = app.quick_state.selected().unwrap_or(0);
+                        app.quick_state
+                            .select(Some((cur + 1).min(app.quick_items.len() - 1)));
+                    }
+                }
+                KeyCode::Up => {
+                    if let Some(cur) = app.quick_state.selected() {
+                        app.quick_state.select(Some(cur.saturating_sub(1)));
+                    }
+                }
+                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if !app.quick_items.is_empty() {
+                        let cur = app.quick_state.selected().unwrap_or(0);
+                        app.quick_state
+                            .select(Some((cur + 1).min(app.quick_items.len() - 1)));
+                    }
+                }
+                KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(cur) = app.quick_state.selected() {
+                        app.quick_state.select(Some(cur.saturating_sub(1)));
+                    }
+                }
+                KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.input_mode = InputMode::Browse;
+                }
+                KeyCode::Backspace => {
+                    app.quick_query.pop();
+                    app.rebuild_quick_open_items();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.quick_query.push(c);
+                    app.rebuild_quick_open_items();
+                }
+                _ => {}
+            },
             InputMode::SearchInput
             | InputMode::NewNoteInput
             | InputMode::NewTodoInput
@@ -1598,6 +1999,7 @@ fn run_tui_loop(
                             match mode {
                                 InputMode::AiChatInput => {
                                     app.ai_open = true;
+                                    app.focus_pane = FocusPane::Content;
                                     app.ai_messages.push(AiChatMessage {
                                         ts: chrono::Local::now().timestamp(),
                                         role: AiRole::User,
@@ -1674,6 +2076,7 @@ fn run_tui_loop(
                                             format!("Search '{}': {} hit(s)", text, results.len());
                                         app.search_results = results;
                                         app.sidebar_mode = SidebarMode::Search;
+                                        app.focus_pane = FocusPane::Sidebar;
                                         app.clamp_selection();
                                     }
                                     Err(err) => app.status_msg = format!("Search error: {}", err),
@@ -1700,9 +2103,9 @@ fn run_tui_loop(
                                         Ok(_) => {
                                             app.refresh_all(backend);
                                             app.open_note(backend, &rel);
-                                            app.input_mode = InputMode::Edit;
+                                            app.enter_vim_edit(true);
                                             app.status_msg =
-                                                format!("Created {} (EDIT mode — Ctrl+S save)", rel);
+                                                format!("Created {} (VIM INSERT — Esc Normal, Ctrl+S save)", rel);
                                         }
                                         Err(e) => app.status_msg = format!("Create failed: {}", e),
                                     }
@@ -1714,6 +2117,7 @@ fn run_tui_loop(
                                         Ok(_) => {
                                             app.refresh_tabs_and_todos(backend);
                                             app.sidebar_mode = SidebarMode::Todos;
+                                            app.focus_pane = FocusPane::Sidebar;
                                             app.clamp_selection();
                                             app.status_msg = format!("Added todo: {}", text);
                                         }
@@ -1729,34 +2133,79 @@ fn run_tui_loop(
                 }
             }
             InputMode::Browse => {
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('s'))
-                {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl && matches!(key.code, KeyCode::Char('s')) {
                     app.save_active_note(backend);
+                    continue;
+                }
+                if ctrl && matches!(key.code, KeyCode::Char('p')) {
+                    app.open_quick_open(backend);
+                    continue;
+                }
+                if ctrl && matches!(key.code, KeyCode::Char('h')) {
+                    app.focus_pane = FocusPane::Sidebar;
+                    continue;
+                }
+                if ctrl && matches!(key.code, KeyCode::Char('l')) {
+                    app.focus_pane = FocusPane::Content;
                     continue;
                 }
                 match key.code {
                     KeyCode::Char('q') => break,
-                    KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
-                    KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-                    KeyCode::Enter | KeyCode::Char(' ') => app.activate_selected(backend),
-                    KeyCode::Char('J') | KeyCode::PageDown => {
+                    KeyCode::Tab => {
+                        app.focus_pane = match app.focus_pane {
+                            FocusPane::Sidebar => FocusPane::Content,
+                            FocusPane::Content => FocusPane::Sidebar,
+                        };
+                    }
+                    KeyCode::Right | KeyCode::Char('l') if app.focus_pane == FocusPane::Sidebar => {
+                        app.focus_pane = FocusPane::Content;
+                    }
+                    KeyCode::Left | KeyCode::Char('h') if app.focus_pane == FocusPane::Content => {
+                        app.focus_pane = FocusPane::Sidebar;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => match app.focus_pane {
+                        FocusPane::Sidebar => app.move_selection(1),
+                        FocusPane::Content => app.scroll_content(1),
+                    },
+                    KeyCode::Up | KeyCode::Char('k') => match app.focus_pane {
+                        FocusPane::Sidebar => app.move_selection(-1),
+                        FocusPane::Content => app.scroll_content(-1),
+                    },
+                    KeyCode::Char('g') if app.focus_pane == FocusPane::Content => {
                         if app.ai_open {
-                            app.ai_scroll_y = app.ai_scroll_y.saturating_add(5);
+                            app.ai_scroll_y = 0;
                         } else {
-                            app.scroll_y = app.scroll_y.saturating_add(6);
+                            app.scroll_y = 0;
                         }
                     }
-                    KeyCode::Char('K') | KeyCode::PageUp => {
-                        if app.ai_open {
-                            app.ai_scroll_y = app.ai_scroll_y.saturating_sub(5);
-                        } else {
-                            app.scroll_y = app.scroll_y.saturating_sub(6);
+                    KeyCode::Char('G') if app.focus_pane == FocusPane::Content => {
+                        if !app.ai_open {
+                            app.scroll_y = app.vim.lines.len().saturating_sub(10) as u16;
                         }
                     }
+                    KeyCode::Enter | KeyCode::Char(' ') => match app.focus_pane {
+                        FocusPane::Sidebar => {
+                            app.activate_selected(backend);
+                            if app.sidebar_mode != SidebarMode::Todos {
+                                app.focus_pane = FocusPane::Content;
+                            }
+                        }
+                        FocusPane::Content => {
+                            if app.ai_open {
+                                app.input_mode = InputMode::AiChatInput;
+                                app.prompt_buf.clear();
+                            } else {
+                                app.enter_vim_edit(false);
+                            }
+                        }
+                    },
+                    KeyCode::Char('J') | KeyCode::PageDown => app.scroll_content(8),
+                    KeyCode::Char('K') | KeyCode::PageUp => app.scroll_content(-8),
                     KeyCode::Char('c') => {
                         app.ai_open = !app.ai_open;
                         if app.ai_open {
+                            app.focus_pane = FocusPane::Content;
                             app.refresh_ai(backend);
                             app.status_msg =
                                 "AI Chat — i: ask, N: new chat, H: switch session, x: toggle tools, c: close"
@@ -1791,14 +2240,20 @@ fn run_tui_loop(
                     KeyCode::Char('x') if app.ai_open => {
                         app.ai_show_tools = !app.ai_show_tools;
                     }
-                    KeyCode::Char('e') | KeyCode::Char('i') => {
+                    KeyCode::Char('e') => {
                         if app.ai_open {
                             app.input_mode = InputMode::AiChatInput;
                             app.prompt_buf.clear();
-                        } else if app.active_note.is_some() {
-                            app.input_mode = InputMode::Edit;
-                            app.status_msg =
-                                "EDIT mode — type freely, Ctrl+S save, Esc exit".to_string();
+                        } else {
+                            app.enter_vim_edit(false);
+                        }
+                    }
+                    KeyCode::Char('i') => {
+                        if app.ai_open {
+                            app.input_mode = InputMode::AiChatInput;
+                            app.prompt_buf.clear();
+                        } else {
+                            app.enter_vim_edit(true);
                         }
                     }
                     KeyCode::Char('w') => app.save_active_note(backend),
@@ -1816,16 +2271,19 @@ fn run_tui_loop(
                     }
                     KeyCode::Char('f') => {
                         app.sidebar_mode = SidebarMode::Files;
+                        app.focus_pane = FocusPane::Sidebar;
                         app.clamp_selection();
                     }
                     KeyCode::Char('t') => {
                         app.refresh_tabs_and_todos(backend);
                         app.sidebar_mode = SidebarMode::Tabs;
+                        app.focus_pane = FocusPane::Sidebar;
                         app.clamp_selection();
                     }
                     KeyCode::Char('T') => {
                         app.refresh_tabs_and_todos(backend);
                         app.sidebar_mode = SidebarMode::Todos;
+                        app.focus_pane = FocusPane::Sidebar;
                         app.clamp_selection();
                     }
                     KeyCode::Char('r') => app.refresh_all(backend),
@@ -1847,32 +2305,43 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         ])
         .split(f.area());
 
-    // 1. Top header bar
-    let mode_tag = match app.input_mode {
-        InputMode::Browse => (" BROWSE ", Color::Blue),
-        InputMode::Edit => (" EDIT ", Color::Green),
-        InputMode::SearchInput => (" SEARCH ", Color::Yellow),
-        InputMode::NewNoteInput => (" NEW NOTE ", Color::Magenta),
-        InputMode::NewTodoInput => (" NEW TODO ", Color::Cyan),
-        InputMode::AiChatInput => (" AI CHAT ", Color::LightMagenta),
+    // 1. Top header bar — adaptive colors readable on BOTH light and dark terminal backgrounds!
+    let (mode_label, mode_bg, mode_fg) = match app.input_mode {
+        InputMode::Browse => (" BROWSE ", Color::Blue, Color::White),
+        InputMode::Edit => match app.vim.mode {
+            VimMode::Normal => (" VIM NORMAL ", Color::Blue, Color::White),
+            VimMode::Insert => (" VIM INSERT ", Color::Green, Color::Black),
+            VimMode::Visual => (" VIM VISUAL ", Color::Magenta, Color::White),
+            VimMode::Command => (" VIM CMD ", Color::Yellow, Color::Black),
+        },
+        InputMode::QuickOpen => (" GOTO (^P) ", Color::Magenta, Color::White),
+        InputMode::SearchInput => (" SEARCH ", Color::Yellow, Color::Black),
+        InputMode::NewNoteInput => (" NEW NOTE ", Color::Magenta, Color::White),
+        InputMode::NewTodoInput => (" NEW TODO ", Color::Blue, Color::White),
+        InputMode::AiChatInput => (" AI CHAT ", Color::Magenta, Color::White),
     };
-    let dirty_mark = if app.dirty { " [modified]" } else { "" };
+    let dirty_mark = if app.vim.dirty { " [modified]" } else { "" };
     let mut top_spans = vec![
         Span::styled(
-            mode_tag.0,
+            mode_label,
             Style::default()
-                .fg(Color::Black)
-                .bg(mode_tag.1)
+                .fg(mode_fg)
+                .bg(mode_bg)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
         Span::styled(
             &app.connection_title,
             Style::default()
-                .fg(Color::Cyan)
+                .fg(Color::Reset)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(dirty_mark, Style::default().fg(Color::Yellow)),
+        Span::styled(
+            dirty_mark,
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ),
     ];
     if let Some(ref ver) = app.update_banner {
         top_spans.push(Span::raw(" "));
@@ -1884,47 +2353,81 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    let top_line = Line::from(top_spans);
-    f.render_widget(Paragraph::new(top_line), chunks[0]);
+    f.render_widget(Paragraph::new(Line::from(top_spans)), chunks[0]);
 
-    // 2. Main split: Sidebar (30%) | Editor/Viewer (70%)
+    // 2. Main split: Sidebar (30%) | Editor/Viewer/AI (70%)
     let body = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
         .split(chunks[1]);
+    app.sidebar_area = body[0];
+    app.content_area = body[1];
+
+    let sb_focused =
+        app.focus_pane == FocusPane::Sidebar && app.input_mode != InputMode::QuickOpen;
+    let content_focused =
+        app.focus_pane == FocusPane::Content && app.input_mode != InputMode::QuickOpen;
+    let active_border = Style::default()
+        .fg(Color::Blue)
+        .add_modifier(Modifier::BOLD);
+    let inactive_border = Style::default().add_modifier(Modifier::DIM);
 
     let (sb_title, items): (String, Vec<ListItem>) = match app.sidebar_mode {
         SidebarMode::Files => (
-            format!(" Files ({}) [f] ", app.files.len()),
+            format!(
+                " {}Files ({}) [f] ",
+                if sb_focused { "● " } else { "" },
+                app.files.len()
+            ),
             app.files
                 .iter()
-                .map(|p| ListItem::new(Line::from(p.as_str())))
+                .map(|p| ListItem::new(Line::from(Span::styled(p.as_str(), Style::default().fg(Color::Reset)))))
                 .collect(),
         ),
         SidebarMode::Tabs => (
-            format!(" Open GUI Tabs ({}) [t] ", app.open_tabs.len()),
+            format!(
+                " {}Tabs ({}) [t] ",
+                if sb_focused { "● " } else { "" },
+                app.open_tabs.len()
+            ),
             app.open_tabs
                 .iter()
-                .map(|p| ListItem::new(Line::from(p.as_str())))
+                .map(|p| ListItem::new(Line::from(Span::styled(p.as_str(), Style::default().fg(Color::Reset)))))
                 .collect(),
         ),
         SidebarMode::Search => (
-            format!(" Search Hits ({}) [/] ", app.search_results.len()),
+            format!(
+                " {}Search ({}) [/] ",
+                if sb_focused { "● " } else { "" },
+                app.search_results.len()
+            ),
             app.search_results
                 .iter()
-                .map(|(rel, ln, txt)| ListItem::new(Line::from(format!("{}:{} {}", rel, ln, txt))))
+                .map(|(rel, ln, txt)| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("{}:{} ", rel, ln),
+                            Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(txt.as_str(), Style::default().fg(Color::Reset)),
+                    ]))
+                })
                 .collect(),
         ),
         SidebarMode::Todos => (
-            format!(" Todos ({}) [T] ", app.todos.len()),
+            format!(
+                " {}Todos ({}) [T] ",
+                if sb_focused { "● " } else { "" },
+                app.todos.len()
+            ),
             app.todos
                 .iter()
                 .map(|t| {
                     let prefix = if t.done { "[x] " } else { "[ ] " };
                     let style = if t.done {
-                        Style::default().fg(Color::DarkGray)
+                        Style::default().add_modifier(Modifier::DIM | Modifier::CROSSED_OUT)
                     } else {
-                        Style::default().fg(Color::White)
+                        Style::default().fg(Color::Reset)
                     };
                     ListItem::new(Line::from(Span::styled(
                         format!("{}{}", prefix, t.title),
@@ -1940,11 +2443,11 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
             Block::default()
                 .borders(Borders::ALL)
                 .title(sb_title)
-                .border_style(Style::default().fg(if app.input_mode == InputMode::Browse {
-                    Color::Cyan
+                .border_style(if sb_focused {
+                    active_border
                 } else {
-                    Color::DarkGray
-                })),
+                    inactive_border
+                }),
         )
         .highlight_style(
             Style::default()
@@ -1955,7 +2458,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         .highlight_symbol("▸ ");
     f.render_stateful_widget(sidebar, body[0], &mut app.list_state);
 
-    // Right pane: either AI Chat panel (`c`) or Note Editor/Viewer
+    // Right pane: either AI Chat panel (`c`) or Note Viewer / Vim Editor
     if app.ai_open {
         let model_disp = if app.ai_model.is_empty() {
             "default"
@@ -1963,7 +2466,8 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
             app.ai_model.as_str()
         };
         let ai_title = format!(
-            " ✨ AI Chat ({}) · {} session(s) [i:Ask N:New H:History x:Tools c:Close] ",
+            " {}✨ AI Chat ({}) · {} session(s) [i:Ask N:New H:Hist x:Tools c:Close] ",
+            if content_focused { "● " } else { "" },
             model_disp,
             app.ai_sessions.len()
         );
@@ -1971,11 +2475,11 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         if app.ai_messages.is_empty() {
             chat_lines.push(Line::from(Span::styled(
                 "Press 'i' to ask AI to search, read, summarize, or edit notes in your vault.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().add_modifier(Modifier::DIM),
             )));
             chat_lines.push(Line::from(Span::styled(
                 "Sessions auto-save as JSONL in .mid/chats/.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().add_modifier(Modifier::DIM),
             )));
         } else {
             for msg in &app.ai_messages {
@@ -1983,11 +2487,14 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                     chat_lines.push(Line::from(Span::styled(
                         "▸ You:",
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(Color::Blue)
                             .add_modifier(Modifier::BOLD),
                     )));
                     for l in msg.content.lines() {
-                        chat_lines.push(Line::from(format!("  {}", l)));
+                        chat_lines.push(Line::from(Span::styled(
+                            format!("  {}", l),
+                            Style::default().fg(Color::Reset),
+                        )));
                     }
                 } else {
                     chat_lines.push(Line::from(Span::styled(
@@ -2001,18 +2508,24 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                             for tr in &msg.tool_trace {
                                 chat_lines.push(Line::from(Span::styled(
                                     format!("  ✓ {}", tr),
-                                    Style::default().fg(Color::DarkGray),
+                                    Style::default().add_modifier(Modifier::DIM),
                                 )));
                             }
                         } else {
                             chat_lines.push(Line::from(Span::styled(
-                                format!("  [⚡ {} tool call(s) — press x to expand]", msg.tool_trace.len()),
-                                Style::default().fg(Color::DarkGray),
+                                format!(
+                                    "  [⚡ {} tool call(s) — press x to expand]",
+                                    msg.tool_trace.len()
+                                ),
+                                Style::default().add_modifier(Modifier::DIM),
                             )));
                         }
                     }
                     for l in msg.content.lines() {
-                        chat_lines.push(Line::from(format!("  {}", l)));
+                        chat_lines.push(Line::from(Span::styled(
+                            format!("  {}", l),
+                            Style::default().fg(Color::Reset),
+                        )));
                     }
                 }
                 chat_lines.push(Line::from(""));
@@ -2023,115 +2536,301 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                 Block::default()
                     .borders(Borders::ALL)
                     .title(ai_title)
-                    .border_style(Style::default().fg(Color::Magenta)),
+                    .border_style(if content_focused {
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        inactive_border
+                    }),
             )
             .scroll((app.ai_scroll_y, 0))
             .wrap(Wrap { trim: false });
         f.render_widget(chat_widget, body[1]);
     } else {
-    // Editor / Viewer pane
-    let note_title = app
-        .active_note
-        .as_deref()
-        .map(|p| format!(" {} {} ", p, if app.dirty { "•" } else { "" }))
-        .unwrap_or_else(|| " MiD Viewer ".to_string());
-    let styled_lines: Vec<Line> = app
-        .lines
-        .iter()
-        .enumerate()
-        .map(|(idx, line)| {
-            let is_cur = app.input_mode == InputMode::Edit && idx == app.cursor_row;
-            let num = Span::styled(
-                format!("{:>4} ", idx + 1),
-                Style::default().fg(if is_cur { Color::Yellow } else { Color::DarkGray }),
-            );
-            let trimmed = line.trim_start();
-            let text_style = if trimmed.starts_with('#') {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else if trimmed.starts_with('>') {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::ITALIC)
-            } else if trimmed.starts_with("```") || trimmed.starts_with("$$") {
-                Style::default().fg(Color::Magenta)
-            } else if trimmed.starts_with("- [x]") || trimmed.starts_with("- [X]") {
-                Style::default().fg(Color::DarkGray)
-            } else {
-                Style::default().fg(Color::White)
-            };
+        let note_title = app
+            .active_note
+            .as_deref()
+            .map(|p| {
+                format!(
+                    " {}{}{} [Ln {}, Col {}] ",
+                    if content_focused { "● " } else { "" },
+                    p,
+                    if app.vim.dirty { " •" } else { "" },
+                    app.vim.row + 1,
+                    app.vim.col + 1
+                )
+            })
+            .unwrap_or_else(|| " MiD Viewer ".to_string());
 
-            if is_cur {
-                let b = char_to_byte_idx(line, app.cursor_col);
-                let before = &line[..b];
-                let mut chars = line[b..].chars();
-                let ch = chars
-                    .next()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| " ".to_string());
-                let after = chars.as_str();
-                Line::from(vec![
-                    num,
-                    Span::styled(before.to_string(), text_style),
-                    Span::styled(
-                        ch,
-                        Style::default().fg(Color::Black).bg(Color::Green),
-                    ),
-                    Span::styled(after.to_string(), text_style),
-                ])
-            } else {
-                Line::from(vec![num, Span::styled(line.clone(), text_style)])
-            }
-        })
-        .collect();
-
-    let editor = Paragraph::new(styled_lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(note_title)
-                .border_style(Style::default().fg(if app.input_mode == InputMode::Edit {
-                    Color::Green
+        let is_editing = app.input_mode == InputMode::Edit;
+        let styled_lines: Vec<Line> = app
+            .vim
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| {
+                let is_cur = (is_editing || content_focused) && idx == app.vim.row;
+                let is_vis = is_editing && app.vim.is_line_visually_selected(idx);
+                let num = Span::styled(
+                    format!("{:>4} ", idx + 1),
+                    if is_cur {
+                        Style::default()
+                            .fg(Color::Blue)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::DIM)
+                    },
+                );
+                let trimmed = line.trim_start();
+                let mut text_style = if trimmed.starts_with('#') {
+                    Style::default()
+                        .fg(Color::Blue)
+                        .add_modifier(Modifier::BOLD)
+                } else if trimmed.starts_with('>') {
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::ITALIC)
+                } else if trimmed.starts_with("```") || trimmed.starts_with("$$") {
+                    Style::default().fg(Color::Magenta)
+                } else if trimmed.starts_with("- [x]") || trimmed.starts_with("- [X]") {
+                    Style::default().add_modifier(Modifier::DIM | Modifier::CROSSED_OUT)
                 } else {
-                    Color::DarkGray
-                })),
-        )
-        .scroll((app.scroll_y, 0))
-        .wrap(Wrap { trim: false });
-    f.render_widget(editor, body[1]);
+                    // Use terminal's native default foreground (crisp black on light, crisp white on dark!)
+                    Style::default().fg(Color::Reset)
+                };
+                if is_vis {
+                    text_style = Style::default().bg(Color::Blue).fg(Color::White);
+                }
+
+                if is_editing && idx == app.vim.row {
+                    let b = char_to_byte_idx(line, app.vim.col);
+                    let before = &line[..b];
+                    let mut chars = line[b..].chars();
+                    let ch = chars
+                        .next()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| " ".to_string());
+                    let after = chars.as_str();
+                    let cursor_style = match app.vim.mode {
+                        VimMode::Insert => Style::default().fg(Color::Black).bg(Color::Green),
+                        _ => Style::default().add_modifier(Modifier::REVERSED),
+                    };
+                    Line::from(vec![
+                        num,
+                        Span::styled(before.to_string(), text_style),
+                        Span::styled(ch, cursor_style),
+                        Span::styled(after.to_string(), text_style),
+                    ])
+                } else {
+                    Line::from(vec![num, Span::styled(line.clone(), text_style)])
+                }
+            })
+            .collect();
+
+        let editor_border = if is_editing {
+            match app.vim.mode {
+                VimMode::Insert => Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+                VimMode::Visual => Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+                _ => active_border,
+            }
+        } else if content_focused {
+            active_border
+        } else {
+            inactive_border
+        };
+
+        let editor = Paragraph::new(styled_lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(note_title)
+                    .border_style(editor_border),
+            )
+            .scroll((app.scroll_y, 0))
+            .wrap(Wrap { trim: false });
+        f.render_widget(editor, body[1]);
     }
 
-    // 3. Bottom status / prompt bar
+    // 3. Bottom status / prompt / Vim command bar
     let footer_text = match app.input_mode {
+        InputMode::Edit if app.vim.mode == VimMode::Command => Line::from(vec![
+            Span::styled(
+                format!(" :{}█", app.vim.command_line),
+                Style::default()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  (Enter run :w / :q / :wq · Esc cancel)",
+                Style::default().add_modifier(Modifier::DIM),
+            ),
+        ]),
         InputMode::SearchInput => Line::from(vec![
-            Span::styled(" / Search: ", Style::default().fg(Color::Yellow)),
-            Span::raw(format!("{}█", app.prompt_buf)),
+            Span::styled(
+                " / Full-text Search: ",
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}█", app.prompt_buf),
+                Style::default().fg(Color::Reset),
+            ),
         ]),
         InputMode::NewNoteInput => Line::from(vec![
-            Span::styled(" + New note path: ", Style::default().fg(Color::Magenta)),
-            Span::raw(format!("{}█", app.prompt_buf)),
+            Span::styled(
+                " + New note path: ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}█", app.prompt_buf),
+                Style::default().fg(Color::Reset),
+            ),
         ]),
         InputMode::NewTodoInput => Line::from(vec![
-            Span::styled(" + New todo: ", Style::default().fg(Color::Cyan)),
-            Span::raw(format!("{}█", app.prompt_buf)),
+            Span::styled(
+                " + New todo: ",
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}█", app.prompt_buf),
+                Style::default().fg(Color::Reset),
+            ),
         ]),
         InputMode::AiChatInput => Line::from(vec![
-            Span::styled(" ✨ Ask AI: ", Style::default().fg(Color::Magenta)),
-            Span::raw(format!("{}█", app.prompt_buf)),
+            Span::styled(
+                " ✨ Ask AI: ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}█", app.prompt_buf),
+                Style::default().fg(Color::Reset),
+            ),
         ]),
         _ => Line::from(vec![
             Span::styled(
                 format!(" {} ", app.status_msg),
-                Style::default().fg(Color::White),
+                Style::default()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " | c:AI  f:Files  t:Tabs  T:Todos  /:Search  e:Edit  n:New  r:Refresh  q:Quit",
-                Style::default().fg(Color::DarkGray),
+                " | ^P:Goto  Tab:Pane  e/i:Vim  /:Search  c:AI  f:Files  t:Tabs  T:Todos  q:Quit",
+                Style::default().add_modifier(Modifier::DIM),
             ),
         ]),
     };
     f.render_widget(Paragraph::new(footer_text), chunks[2]);
+
+    // 4. Centered Floating Quick Open / Goto Anything Modal (`Ctrl+P`)
+    if app.input_mode == InputMode::QuickOpen {
+        let area = centered_rect(72, 68, f.area());
+        app.quick_area = Some(area);
+        f.render_widget(Clear, area);
+
+        let outer = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(
+                " Quick Open / Goto Anything ({}) — type title, >action, @todo ",
+                app.quick_items.len()
+            ))
+            .border_style(active_border);
+        let inner = outer.inner(area);
+        f.render_widget(outer, area);
+
+        let modal_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(3),
+            ])
+            .split(inner);
+
+        let prompt_line = Line::from(vec![
+            Span::styled(
+                " > ",
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}█", app.quick_query),
+                Style::default()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(prompt_line), modal_chunks[0]);
+
+        let divider = "─".repeat(modal_chunks[1].width as usize);
+        f.render_widget(
+            Paragraph::new(Span::styled(divider, Style::default().add_modifier(Modifier::DIM))),
+            modal_chunks[1],
+        );
+
+        let q_items: Vec<ListItem> = app
+            .quick_items
+            .iter()
+            .map(|it| {
+                let badge_col = match it.badge {
+                    "Tab" => Color::Green,
+                    "Action" => Color::Magenta,
+                    "Task" | "Todo" => Color::Yellow,
+                    _ => Color::Blue,
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("[{:>6}] ", it.badge),
+                        Style::default().fg(badge_col).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(it.label.as_str(), Style::default().fg(Color::Reset)),
+                ]))
+            })
+            .collect();
+
+        let q_list = List::new(q_items)
+            .highlight_style(
+                Style::default()
+                    .bg(Color::Blue)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▸ ");
+        f.render_stateful_widget(q_list, modal_chunks[2], &mut app.quick_state);
+    } else {
+        app.quick_area = None;
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
 }
 
 #[cfg(test)]
