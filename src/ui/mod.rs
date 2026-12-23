@@ -57,6 +57,18 @@ const PREVIEW_DEBOUNCE_MS: u64 = 75;
 const AUTO_SAVE_DEBOUNCE_MS: u64 = 600;
 const SEARCH_DEBOUNCE_MS: u64 = 110;
 const TOAST_TTL_MS: u64 = 3500;
+const LEFT_SIDEBAR_MIN_W: f32 = 210.0;
+const LEFT_SIDEBAR_MAX_W: f32 = 440.0;
+const LEFT_SIDEBAR_DEFAULT_W: f32 = 272.0;
+const RIGHT_SIDEBAR_MIN_W: f32 = 220.0;
+const RIGHT_SIDEBAR_MAX_W: f32 = 480.0;
+const RIGHT_SIDEBAR_DEFAULT_W: f32 = 268.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeSide {
+    Left,
+    Right,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveNav {
@@ -595,6 +607,11 @@ pub struct MiDWorkspace {
     pub sidebar_visible: bool,
     pub sidebar_anim_progress: f32,
     pub sidebar_anim_gen: u64,
+    pub left_sidebar_width: f32,
+    pub right_sidebar_width: f32,
+    pub resizing_side: Option<ResizeSide>,
+    pub resize_start_x: f32,
+    pub resize_start_width: f32,
     pub sidebar_filter: TextInputState,
     pub file_sort: FileSortOrder,
     pub sidebar_rows: Vec<SidebarRow>,
@@ -756,6 +773,12 @@ impl MiDWorkspace {
         config.load_vault_settings(&vault_path);
         let assets_folder = config.assets_folder_for(&vault_path);
 
+        let initial_left_w = config
+            .left_sidebar_width
+            .clamp(LEFT_SIDEBAR_MIN_W, LEFT_SIDEBAR_MAX_W);
+        let initial_right_w = config
+            .right_sidebar_width
+            .clamp(RIGHT_SIDEBAR_MIN_W, RIGHT_SIDEBAR_MAX_W);
         let initial_theme_pref = config.theme_pref;
         let initial_hidden = config.hidden_patterns.join(", ");
         let initial_device_name = config.effective_device_name();
@@ -797,6 +820,11 @@ impl MiDWorkspace {
             sidebar_visible: true,
             sidebar_anim_progress: 1.0,
             sidebar_anim_gen: 0,
+            left_sidebar_width: initial_left_w,
+            right_sidebar_width: initial_right_w,
+            resizing_side: None,
+            resize_start_x: 0.0,
+            resize_start_width: 0.0,
             sidebar_filter: TextInputState::default(),
             file_sort: FileSortOrder::ModifiedDesc,
             sidebar_rows: Vec::new(),
@@ -4792,7 +4820,8 @@ impl MiDWorkspace {
         } else {
             138.0_f32
         };
-        let topbar_left_w = min_left_w + (272.0 - min_left_w) * p;
+        let target_left_w = self.left_sidebar_width.clamp(LEFT_SIDEBAR_MIN_W, LEFT_SIDEBAR_MAX_W);
+        let topbar_left_w = min_left_w + (target_left_w - min_left_w) * p;
         let active_tab_shadow = vec![BoxShadow {
             color: hsla(0.0, 0.0, 0.0, if self.config.dark_mode { 0.30 } else { 0.08 }),
             offset: point(px(0.0), px(1.0)),
@@ -6195,18 +6224,35 @@ impl MiDWorkspace {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(8.0))
+                                            .gap(px(10.0))
                                             .child(
                                                 div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(t.text_primary)
-                                                    .child(self.tr("settings.http_section")),
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.text_primary)
+                                                            .truncate()
+                                                            .child(self.tr("settings.http_section")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(t.text_muted)
+                                                            .truncate()
+                                                            .child(self.tr("settings.http_subtitle")),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
+                                                    .flex_shrink_0()
                                                     .gap(px(6.0))
                                                     .child(
                                                         div()
@@ -6215,6 +6261,7 @@ impl MiDWorkspace {
                                                             .py(px(3.5))
                                                             .rounded(px(6.0))
                                                             .cursor_pointer()
+                                                            .whitespace_nowrap()
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .when(self.config.http.webui_enabled, |d| {
@@ -6246,6 +6293,7 @@ impl MiDWorkspace {
                                                             .py(px(3.5))
                                                             .rounded(px(6.0))
                                                             .cursor_pointer()
+                                                            .whitespace_nowrap()
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .when(self.config.http.enabled, |d| {
@@ -6412,18 +6460,22 @@ impl MiDWorkspace {
                                         div()
                                             .flex()
                                             .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
                                             .gap(px(2.0))
                                             .child(
                                                 div()
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.text_primary)
+                                                    .truncate()
                                                     .child(self.tr("settings.update_section")),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(t.text_muted)
+                                                    .truncate()
                                                     .child(format!(
                                                         "v{} · github.com/{}{}",
                                                         CURRENT_VERSION,
@@ -6439,6 +6491,7 @@ impl MiDWorkspace {
                                         div()
                                             .flex()
                                             .items_center()
+                                            .flex_shrink_0()
                                             .gap(px(6.0))
                                             .child(
                                                 div()
@@ -6451,6 +6504,7 @@ impl MiDWorkspace {
                                                     .border_color(t.border_strong)
                                                     .hover(|s| s.bg(t.bg_hover))
                                                     .cursor_pointer()
+                                                    .whitespace_nowrap()
                                                     .text_xs()
                                                     .text_color(t.text_primary)
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -7519,6 +7573,26 @@ impl Render for MiDWorkspace {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if let Some(side) = this.resizing_side {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        let cur_x: f32 = f32::from(event.position.x);
+                        let dx = cur_x - this.resize_start_x;
+                        match side {
+                            ResizeSide::Left => {
+                                this.left_sidebar_width = (this.resize_start_width + dx)
+                                    .clamp(LEFT_SIDEBAR_MIN_W, LEFT_SIDEBAR_MAX_W);
+                            }
+                            ResizeSide::Right => {
+                                this.right_sidebar_width = (this.resize_start_width - dx)
+                                    .clamp(RIGHT_SIDEBAR_MIN_W, RIGHT_SIDEBAR_MAX_W);
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    } else {
+                        this.resizing_side = None;
+                    }
+                }
                 if this.preview_dragging && event.pressed_button == Some(MouseButton::Left) {
                     if let Some(tab) = this.active_tab_mut() {
                         if let Some(hit) = tab.hit_test_preview(event.position) {
@@ -7534,21 +7608,34 @@ impl Render for MiDWorkspace {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_side.take().is_some() {
+                        this.config.left_sidebar_width = this.left_sidebar_width;
+                        this.config.right_sidebar_width = this.right_sidebar_width;
+                        this.config.save();
+                        cx.notify();
+                    }
                     this.preview_dragging = false;
                 }),
             )
             .child(self.render_topbar(window, cx))
             .child({
                 let p = self.sidebar_anim_progress.clamp(0.0, 1.0);
-                let sidebar_w = 272.0 * p;
-                let slide_x = -272.0 * (1.0 - p) * 0.35;
-                let card_pl = 10.0 - 8.0 * p;
+                let left_target_w =
+                    self.left_sidebar_width.clamp(LEFT_SIDEBAR_MIN_W, LEFT_SIDEBAR_MAX_W);
+                let sidebar_w = left_target_w * p;
+                let slide_x = -left_target_w * (1.0 - p) * 0.35;
+                let card_pl = 10.0 - 10.0 * p;
 
                 let ai_p = self.ai_anim_progress.clamp(0.0, 1.0);
-                let ai_w = 268.0 * ai_p;
-                let ai_slide_x = 268.0 * (1.0 - ai_p) * 0.35;
-                let card_pr = 10.0 - 8.0 * ai_p;
+                let right_target_w =
+                    self.right_sidebar_width.clamp(RIGHT_SIDEBAR_MIN_W, RIGHT_SIDEBAR_MAX_W);
+                let ai_w = right_target_w * ai_p;
+                let ai_slide_x = right_target_w * (1.0 - ai_p) * 0.35;
+                let card_pr = 10.0 - 10.0 * ai_p;
+
+                let resizing_left = self.resizing_side == Some(ResizeSide::Left);
+                let resizing_right = self.resizing_side == Some(ResizeSide::Right);
 
                 div()
                     .flex()
@@ -7565,10 +7652,51 @@ impl Render for MiDWorkspace {
                                 .opacity(p)
                                 .child(
                                     div()
-                                        .w(px(272.0))
+                                        .w(px(left_target_w))
                                         .h_full()
                                         .ml(px(slide_x))
                                         .child(self.render_sidebar(cx)),
+                                ),
+                        )
+                    })
+                    .when(self.sidebar_visible && p >= 0.99, |el| {
+                        // Draggable left sidebar resize handle (210px..440px, double-click resets)
+                        el.child(
+                            div()
+                                .id("left-sidebar-resizer")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(6.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor_col_resize()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if event.click_count >= 2 {
+                                            this.left_sidebar_width = LEFT_SIDEBAR_DEFAULT_W;
+                                            this.config.left_sidebar_width = LEFT_SIDEBAR_DEFAULT_W;
+                                            this.config.save();
+                                            this.resizing_side = None;
+                                        } else {
+                                            this.resizing_side = Some(ResizeSide::Left);
+                                            this.resize_start_x = f32::from(event.position.x);
+                                            this.resize_start_width = this.left_sidebar_width;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h(px(40.0))
+                                        .rounded_full()
+                                        .when(resizing_left, |d| d.bg(t.accent_primary))
+                                        .when(!resizing_left, |d| {
+                                            d.hover(|s| s.bg(t.border_strong))
+                                        }),
                                 ),
                         )
                     })
@@ -7615,6 +7743,48 @@ impl Render for MiDWorkspace {
                                     .child(self.render_statusbar(cx)),
                             ),
                     )
+                    .when(self.ai_sidebar_open && ai_p >= 0.99, |el| {
+                        // Draggable right AI sidebar resize handle (220px..480px, double-click resets)
+                        el.child(
+                            div()
+                                .id("right-sidebar-resizer")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(6.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor_col_resize()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if event.click_count >= 2 {
+                                            this.right_sidebar_width = RIGHT_SIDEBAR_DEFAULT_W;
+                                            this.config.right_sidebar_width =
+                                                RIGHT_SIDEBAR_DEFAULT_W;
+                                            this.config.save();
+                                            this.resizing_side = None;
+                                        } else {
+                                            this.resizing_side = Some(ResizeSide::Right);
+                                            this.resize_start_x = f32::from(event.position.x);
+                                            this.resize_start_width = this.right_sidebar_width;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h(px(40.0))
+                                        .rounded_full()
+                                        .when(resizing_right, |d| d.bg(t.accent_primary))
+                                        .when(!resizing_right, |d| {
+                                            d.hover(|s| s.bg(t.border_strong))
+                                        }),
+                                ),
+                        )
+                    })
                     .when(ai_w > 0.5, |el| {
                         el.child(
                             div()
@@ -7625,7 +7795,7 @@ impl Render for MiDWorkspace {
                                 .opacity(ai_p)
                                 .child(
                                     div()
-                                        .w(px(268.0))
+                                        .w(px(right_target_w))
                                         .h_full()
                                         .ml(px(ai_slide_x))
                                         .child(self.render_ai_sidebar(cx)),

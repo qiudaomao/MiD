@@ -243,6 +243,10 @@ pub struct AppConfig {
     pub vim_enabled: bool,
     #[serde(default)]
     pub language_pref: LanguagePref,
+    #[serde(default = "default_left_sidebar_width")]
+    pub left_sidebar_width: f32,
+    #[serde(default = "default_right_sidebar_width")]
+    pub right_sidebar_width: f32,
     /// Friendly name of this machine (shown in Git commit messages, WebDAV device heartbeats, and conflict modals).
     #[serde(default = "default_device_name")]
     pub device_name: String,
@@ -265,6 +269,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_left_sidebar_width() -> f32 {
+    272.0
+}
+
+fn default_right_sidebar_width() -> f32 {
+    268.0
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -275,6 +287,8 @@ impl Default for AppConfig {
             dark_mode: true,
             vim_enabled: true,
             language_pref: LanguagePref::System,
+            left_sidebar_width: default_left_sidebar_width(),
+            right_sidebar_width: default_right_sidebar_width(),
             device_name: default_device_name(),
             hidden_patterns: Vec::new(),
             sync: SyncConfig::default(),

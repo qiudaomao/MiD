@@ -24,7 +24,7 @@ impl MiDWorkspace {
         div()
             .flex()
             .flex_col()
-            .w(px(268.0))
+            .w_full()
             .h_full()
             .pt(px(4.0))
             .pb(px(10.0))
