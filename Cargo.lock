@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "mid"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "chrono",

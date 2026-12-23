@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build macOS arm64 GUI + CLI
+        run: cargo build --release --bins
+      - name: Package MiD-macos-arm64.tar.gz
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/MiD.app/Contents/MacOS dist/MiD.app/Contents/Resources
+          cp target/release/mid dist/MiD.app/Contents/MacOS/mid
+          cp target/release/mid-cli dist/MiD.app/Contents/MacOS/mid-cli
+          cp assets/MiD.icns dist/MiD.app/Contents/Resources/MiD.icns
+          cat > dist/MiD.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>MiD</string>
+            <key>CFBundleDisplayName</key><string>MiD</string>
+            <key>CFBundleIdentifier</key><string>com.mid.notes</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleExecutable</key><string>mid</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleIconFile</key><string>MiD</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          EOF
+          codesign --force --deep --sign - dist/MiD.app
+          tar -czf MiD-macos-arm64.tar.gz -C dist MiD.app
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: MiD-macos-arm64.tar.gz
+
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build headless Linux mid-cli (zero GUI deps)
+        run: cargo build --release --no-default-features --bin mid-cli
+      - name: Package mid-cli-linux-x86_64.tar.gz
+        run: tar -czf mid-cli-linux-x86_64.tar.gz -C target/release mid-cli
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: mid-cli-linux-x86_64.tar.gz
+
+  build-windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows GUI + CLI
+        run: cargo build --release --bins
+      - name: Package MiD-windows-x86_64.zip
+        shell: pwsh
+        run: |
+          mkdir dist-win
+          Copy-Item target/release/mid.exe dist-win/
+          Copy-Item target/release/mid-cli.exe dist-win/
+          Compress-Archive -Path dist-win/* -DestinationPath MiD-windows-x86_64.zip -Force
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: MiD-windows-x86_64.zip

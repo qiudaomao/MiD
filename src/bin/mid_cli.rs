@@ -11,6 +11,9 @@ use mid_core::config::AppConfig;
 use mid_core::http_server::run_http_server_blocking;
 use mid_core::mcp::run_stdio_server;
 use mid_core::todo::DEFAULT_TODO_FILENAME;
+use mid_core::updater::{
+    CURRENT_VERSION, UpdateCheck, check_for_update, download_and_install_update,
+};
 use mid_core::vault::Vault;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -609,6 +612,8 @@ COMMANDS:
                        Toggle completion of a todo item
   chat <prompt>        Ask AI assistant (with native vault tools & .mid/chats/*.jsonl history)
                        Options: --session <ID> --model <MODEL>
+  update [--check]     Check or install latest MiD release (zero GitHub API quota!)
+  -V, --version        Print current version
 
 EXAMPLES:
   # Save Windows GUI remote once into ~/.config/mid/config.json, then just run `mid-cli`:
@@ -628,6 +633,10 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
+        return;
+    }
+    if raw_args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("mid-cli {}", CURRENT_VERSION);
         return;
     }
 
@@ -862,6 +871,46 @@ fn main() {
         }
         "mcp" => {
             run_stdio_server(&local_vault);
+            return;
+        }
+        "update" => {
+            let check_only = raw_args.iter().any(|a| a == "--check");
+            match check_for_update() {
+                Ok(UpdateCheck::UpToDate { current }) => {
+                    println!("mid-cli v{} is already up to date.", current);
+                }
+                Ok(UpdateCheck::Available {
+                    current,
+                    latest,
+                    download_url,
+                }) => {
+                    if check_only {
+                        println!(
+                            "Update available: v{} -> {}\nDownload: {}",
+                            current, latest, download_url
+                        );
+                    } else {
+                        println!("Updating mid-cli v{} -> {} ...", current, latest);
+                        match download_and_install_update(&latest, false) {
+                            Ok(info) => {
+                                println!(
+                                    "Successfully updated to {} ({})",
+                                    info.version,
+                                    info.target_path.display()
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("Update failed: {}", err);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Update check error: {}", err);
+                    std::process::exit(1);
+                }
+            }
             return;
         }
         _ => {}
@@ -1143,6 +1192,8 @@ struct TuiApp {
     ai_model: String,
     ai_show_tools: bool,
     ai_scroll_y: u16,
+    update_banner: Option<String>,
+    update_rx: Option<std::sync::mpsc::Receiver<String>>,
     prompt_buf: String,
     status_msg: String,
 }
@@ -1158,6 +1209,13 @@ impl TuiApp {
         if !files.is_empty() {
             list_state.select(Some(0));
         }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok(UpdateCheck::Available { latest, .. }) = check_for_update() {
+                let _ = tx.send(latest);
+            }
+        });
 
         let mut app = Self {
             connection_title,
@@ -1181,6 +1239,8 @@ impl TuiApp {
             ai_model: String::new(),
             ai_show_tools: false,
             ai_scroll_y: 0,
+            update_banner: None,
+            update_rx: Some(rx),
             prompt_buf: String::new(),
             status_msg: "Ready — j/k move, Enter open, e edit, c AI chat, / search, t tabs, T todos, q quit"
                 .to_string(),
@@ -1515,6 +1575,12 @@ fn run_tui_loop(
     backend: &Backend,
 ) -> Result<(), String> {
     loop {
+        if let Some(ref rx) = app.update_rx {
+            if let Ok(latest) = rx.try_recv() {
+                app.update_banner = Some(latest);
+                app.update_rx = None;
+            }
+        }
         terminal.draw(|f| draw_tui(f, app)).map_err(|e| e.to_string())?;
 
         if !event::poll(Duration::from_millis(120)).map_err(|e| e.to_string())? {
@@ -1809,7 +1875,7 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
         InputMode::AiChatInput => (" AI CHAT ", Color::LightMagenta),
     };
     let dirty_mark = if app.dirty { " [modified]" } else { "" };
-    let top_line = Line::from(vec![
+    let mut top_spans = vec![
         Span::styled(
             mode_tag.0,
             Style::default()
@@ -1825,7 +1891,18 @@ fn draw_tui(f: &mut ratatui::Frame, app: &mut TuiApp) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(dirty_mark, Style::default().fg(Color::Yellow)),
-    ]);
+    ];
+    if let Some(ref ver) = app.update_banner {
+        top_spans.push(Span::raw(" "));
+        top_spans.push(Span::styled(
+            format!(" ↑ {} (`mid-cli update`) ", ver),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let top_line = Line::from(top_spans);
     f.render_widget(Paragraph::new(top_line), chunks[0]);
 
     // 2. Main split: Sidebar (30%) | Editor/Viewer (70%)

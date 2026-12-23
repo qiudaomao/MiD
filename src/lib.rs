@@ -20,5 +20,6 @@ pub mod theme;
 pub mod todo;
 #[cfg(feature = "gui")]
 pub mod ui;
+pub mod updater;
 pub mod vault;
 pub mod vim;

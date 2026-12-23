@@ -34,6 +34,9 @@ use crate::todo::{
     DEFAULT_TODO_FILENAME, TimelineZoom, TodoColor, TodoItem, TodoSort, TodoStore,
     parse_start_time_input,
 };
+use crate::updater::{
+    CURRENT_VERSION, GITHUB_REPO, UpdateCheck, check_for_update, download_and_install_update,
+};
 use crate::vault::{
     FileSortOrder, FolderNode, NoteKind, Vault, index_notes_batch, is_hidden_by_patterns,
 };
@@ -670,6 +673,12 @@ pub struct MiDWorkspace {
     pub http_server: Option<HttpServerHandle>,
     pub http_status_msg: Option<String>,
 
+    // Zero-API-quota GitHub Releases auto-updater
+    pub update_available: Option<String>,
+    pub update_checking: bool,
+    pub update_installing: bool,
+    pub update_status: Option<String>,
+
     // Global Search Popup Dialog (Cmd+Shift+F / Search icon)
     pub search_open: bool,
     pub search_gen: u64,
@@ -847,6 +856,10 @@ impl MiDWorkspace {
             settings_webui_password: TextInputState::new(initial_webui_password),
             http_server: None,
             http_status_msg: None,
+            update_available: None,
+            update_checking: false,
+            update_installing: false,
+            update_status: None,
             search_open: false,
             search_gen: 0,
             search_loading: false,
@@ -874,6 +887,7 @@ impl MiDWorkspace {
 
         ws.start_vault_load(vault_path, cx);
         ws.restart_http_server(cx);
+        ws.schedule_startup_update_check(cx);
         ws
     }
 
@@ -2484,6 +2498,100 @@ impl MiDWorkspace {
                 self.config.http.token.trim()
             )
         }
+    }
+
+    // --- Zero-API-Quota Auto-Updater ---
+
+    pub fn schedule_startup_update_check(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.check_for_updates(true, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.update_checking = true;
+        if !silent {
+            self.update_status = Some(self.tr("settings.checking_update").to_string());
+        }
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_for_update() })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.update_checking = false;
+                match res {
+                    Ok(UpdateCheck::Available { latest, .. }) => {
+                        ws.update_available = Some(latest.clone());
+                        ws.update_status = Some(format!("New version {} available", latest));
+                        ws.notify_toast(format!("Update {} available — open Settings to install", latest), cx);
+                    }
+                    Ok(UpdateCheck::UpToDate { current }) => {
+                        ws.update_available = None;
+                        ws.update_status = Some(format!("{} (v{})", ws.tr("settings.up_to_date"), current));
+                        if !silent {
+                            ws.notify_toast(format!("{} (v{})", ws.tr("settings.up_to_date"), current), cx);
+                        }
+                    }
+                    Err(err) => {
+                        if !silent {
+                            ws.update_status = Some(err.clone());
+                            ws.notify_toast(err, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_installing {
+            return;
+        }
+        let Some(tag) = self.update_available.clone() else {
+            self.check_for_updates(false, cx);
+            return;
+        };
+        self.update_installing = true;
+        self.update_status = Some(format!("Downloading & installing {}…", tag));
+        self.set_toast(format!("Updating MiD to {}…", tag));
+        cx.spawn(async move |this, cx| {
+            let tag_bg = tag.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { download_and_install_update(&tag_bg, true) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.update_installing = false;
+                match res {
+                    Ok(info) => {
+                        ws.update_available = None;
+                        let msg = if info.restart_required {
+                            format!("Installed {} — restart MiD to apply", info.version)
+                        } else {
+                            format!("Installed {}", info.version)
+                        };
+                        ws.update_status = Some(msg.clone());
+                        ws.notify_toast(msg, cx);
+                    }
+                    Err(err) => {
+                        ws.update_status = Some(err.clone());
+                        ws.notify_toast(err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Non-blocking two-phase background vault loader:
@@ -6251,6 +6359,102 @@ impl MiDWorkspace {
                                             ),
                                     ),
                             )
+                            // Zero-API-Quota Auto-Update Section
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child(self.tr("settings.update_section")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .child(format!(
+                                                        "v{} · github.com/{}{}",
+                                                        CURRENT_VERSION,
+                                                        GITHUB_REPO,
+                                                        self.update_status
+                                                            .as_ref()
+                                                            .map(|s| format!(" · {}", s))
+                                                            .unwrap_or_default()
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("settings-check-update-btn")
+                                                    .px(px(10.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.bg_sidebar)
+                                                    .border_1()
+                                                    .border_color(t.border_strong)
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(t.text_primary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.check_for_updates(false, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if self.update_checking {
+                                                        self.tr("settings.checking_update")
+                                                    } else {
+                                                        self.tr("settings.check_update")
+                                                    }),
+                                            )
+                                            .when_some(self.update_available.clone(), |el, tag| {
+                                                el.child(
+                                                    div()
+                                                        .id("settings-install-update-btn")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.accent_primary)
+                                                        .text_color(rgb(0xffffff))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.install_available_update(cx);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(if self.update_installing {
+                                                            self.tr("settings.updating").to_string()
+                                                        } else {
+                                                            format!(
+                                                                "{} ({})",
+                                                                self.tr("settings.install_update"),
+                                                                tag
+                                                            )
+                                                        }),
+                                                )
+                                            }),
+                                    ),
+                            )
                             // Keyboard Shortcuts
                             .child(
                                 div()
@@ -6777,6 +6981,24 @@ impl MiDWorkspace {
                                 .bg(t.accent_soft)
                                 .text_color(t.accent_primary)
                                 .child(st),
+                        )
+                    })
+                    .when_some(self.update_available.clone(), |el, tag| {
+                        el.child(
+                            div()
+                                .id("status-update-pill")
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(t.accent_primary)
+                                .text_color(rgb(0xffffff))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.install_available_update(cx);
+                                    cx.notify();
+                                }))
+                                .child(format!("↑ {}", tag)),
                         )
                     })
                     .when_some(self.toast.clone(), |el, msg| {
