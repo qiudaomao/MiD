@@ -12,7 +12,9 @@ use crate::ai::{
     list_chat_sessions, load_chat_session, new_session_id, run_agent_turn, save_workspace_state,
 };
 use crate::config::{AppConfig, SyncMode};
-use crate::http_server::{HttpServerHandle, HttpServerState, spawn_http_server};
+use crate::http_server::{
+    HttpServerHandle, HttpServerState, generate_bearer_token, spawn_http_server,
+};
 use crate::i18n::{Language, LanguagePref};
 use crate::icons::{Icon, icon};
 use crate::macos_menu::{
@@ -6324,8 +6326,9 @@ impl MiDWorkspace {
                                     .child(
                                         div()
                                             .flex()
+                                            .items_center()
                                             .gap(px(8.0))
-                                            .child(div().flex_1().min_w_0().child(
+                                            .child(div().w(px(162.0)).flex_shrink_0().child(
                                                 self.render_settings_text_field(
                                                     "settings-http-bind",
                                                     &self.settings_http_bind,
@@ -6344,7 +6347,91 @@ impl MiDWorkspace {
                                                     true,
                                                     cx,
                                                 ),
-                                            )),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .id("settings-http-token-gen")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(9.0))
+                                                    .py(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .rounded(px(7.0))
+                                                    .bg(t.accent_soft)
+                                                    .hover(|s| s.bg(t.bg_selected))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.accent_primary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let token = generate_bearer_token();
+                                                        this.settings_http_token
+                                                            .set_text(token.clone());
+                                                        this.commit_settings_inputs();
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(token),
+                                                        );
+                                                        let msg = this
+                                                            .tr("settings.http_token_generated");
+                                                        this.notify_toast(msg, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon(
+                                                        Icon::Sparkles,
+                                                        px(11.5),
+                                                        t.accent_primary,
+                                                    ))
+                                                    .child(self.tr("settings.http_token_gen")),
+                                            )
+                                            .when(
+                                                !self.settings_http_token.text.trim().is_empty(),
+                                                |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("settings-http-token-copy")
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .px(px(7.0))
+                                                            .py(px(6.0))
+                                                            .flex_shrink_0()
+                                                            .rounded(px(7.0))
+                                                            .bg(t.bg_sidebar)
+                                                            .border_1()
+                                                            .border_color(t.border_subtle)
+                                                            .hover(|s| s.bg(t.bg_hover))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    let tok = this
+                                                                        .settings_http_token
+                                                                        .text
+                                                                        .trim()
+                                                                        .to_string();
+                                                                    if !tok.is_empty() {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                tok,
+                                                                            ),
+                                                                        );
+                                                                        let msg = this.tr(
+                                                                            "settings.http_token_copied",
+                                                                        );
+                                                                        this.notify_toast(msg, cx);
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(icon(
+                                                                Icon::Copy,
+                                                                px(12.0),
+                                                                t.text_secondary,
+                                                            )),
+                                                    )
+                                                },
+                                            ),
                                     )
                                     .when(self.config.http.webui_enabled, |el| {
                                         el.child(self.render_settings_text_field(

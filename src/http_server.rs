@@ -20,6 +20,11 @@ use std::time::Duration;
 
 const WEBUI_HTML: &str = include_str!("webui.html");
 
+/// Generate a cryptographically random, URL-safe Bearer token for HTTP / MCP access.
+pub fn generate_bearer_token() -> String {
+    format!("mid_{}", uuid::Uuid::new_v4().simple())
+}
+
 /// Live shared state for the embedded or standalone MiD HTTP + WebUI + MCP server.
 pub struct HttpServerState {
     pub vault_root: Mutex<PathBuf>,
@@ -1136,5 +1141,15 @@ mod tests {
 
         handle.stop();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generate_bearer_token_is_unique_and_urlsafe() {
+        let a = generate_bearer_token();
+        let b = generate_bearer_token();
+        assert!(a.starts_with("mid_"));
+        assert_eq!(a.len(), 36);
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        assert_ne!(a, b);
     }
 }
