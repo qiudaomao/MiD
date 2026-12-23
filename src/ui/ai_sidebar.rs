@@ -1,6 +1,9 @@
 use crate::ai::AiRole;
 use crate::icons::{Icon, icon};
-use crate::parser::{MdBlock, MdInline, parse_markdown_blocks};
+use crate::parser::{
+    MdBlock, MdInline, extract_nested_markdown_blocks_if_table, parse_markdown_blocks,
+    serialize_markdown_table,
+};
 use crate::theme::Theme;
 use crate::ui::editor_view::merge_selection_highlight;
 use crate::ui::{
@@ -960,7 +963,6 @@ impl MiDWorkspace {
         content: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let t = self.theme;
         let blocks = parse_markdown_blocks(content);
         if blocks.is_empty() {
             return div()
@@ -978,12 +980,26 @@ impl MiDWorkspace {
 
         let mut container = div().flex().flex_col().w_full().min_w_0().gap(px(5.0));
         let mut seq_idx = 0usize;
+        container = self.append_ai_markdown_blocks(container, msg_idx, &mut seq_idx, blocks, true, cx);
+        container
+    }
+
+    fn append_ai_markdown_blocks(
+        &self,
+        mut container: Div,
+        msg_idx: usize,
+        seq_idx: &mut usize,
+        blocks: Vec<MdBlock>,
+        allow_nested_fenced_table: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
 
         for block in blocks {
             match block {
                 MdBlock::Heading { level, text } => {
-                    let b_idx = seq_idx;
-                    seq_idx += 1;
+                    let b_idx = *seq_idx;
+                    *seq_idx += 1;
                     let sz = match level {
                         1 => px(14.5),
                         2 => px(13.5),
@@ -1009,8 +1025,8 @@ impl MiDWorkspace {
                     );
                 }
                 MdBlock::Paragraph(inlines) => {
-                    let b_idx = seq_idx;
-                    seq_idx += 1;
+                    let b_idx = *seq_idx;
+                    *seq_idx += 1;
                     let (plain, hl) = build_ai_inlines(&inlines, t);
                     container = container.child(self.render_ai_selectable_text(
                         msg_idx,
@@ -1027,8 +1043,8 @@ impl MiDWorkspace {
                     inlines,
                     ..
                 } => {
-                    let b_idx = seq_idx;
-                    seq_idx += 1;
+                    let b_idx = *seq_idx;
+                    *seq_idx += 1;
                     let (plain, hl) = build_ai_inlines(&inlines, t);
                     let bullet = if let Some(done) = checked {
                         if done { "☑".to_string() } else { "☐".to_string() }
@@ -1063,8 +1079,8 @@ impl MiDWorkspace {
                     );
                 }
                 MdBlock::BlockQuote(quote_text) => {
-                    let b_idx = seq_idx;
-                    seq_idx += 1;
+                    let b_idx = *seq_idx;
+                    *seq_idx += 1;
                     container = container.child(
                         div()
                             .w_full()
@@ -1087,8 +1103,76 @@ impl MiDWorkspace {
                     );
                 }
                 MdBlock::CodeBlock { language, code } => {
-                    let b_idx = seq_idx;
-                    seq_idx += 1;
+                    // Render Markdown/ASCII tables nested inside ``` / ```markdown blocks cleanly!
+                    if allow_nested_fenced_table {
+                        if let Some(nested_blocks) =
+                            extract_nested_markdown_blocks_if_table(&language, &code)
+                        {
+                            let raw_copy = code.clone();
+                            let card_id = *seq_idx;
+                            let inner = self.append_ai_markdown_blocks(
+                                div().flex().flex_col().w_full().min_w_0().gap(px(5.0)),
+                                msg_idx,
+                                seq_idx,
+                                nested_blocks,
+                                false,
+                                cx,
+                            );
+                            container = container.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap(px(4.0))
+                                    .p(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(inner)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ai-fenced-tbl-copy-{}-{}",
+                                                        msg_idx, card_id
+                                                    )))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .cursor_pointer()
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.text_muted)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                raw_copy.clone(),
+                                                            ),
+                                                        );
+                                                        let msg = this.tr("ai.copied");
+                                                        this.notify_toast(msg, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon(Icon::Copy, px(9.5), t.text_muted))
+                                                    .child(self.tr("ai.copy")),
+                                            ),
+                                    ),
+                            );
+                            continue;
+                        }
+                    }
+
+                    let b_idx = *seq_idx;
+                    *seq_idx += 1;
                     let code_copy = code.clone();
                     let lang_lbl = if language.trim().is_empty() {
                         "code".to_string()
@@ -1173,8 +1257,8 @@ impl MiDWorkspace {
                     );
                 }
                 MdBlock::MathBlock(tex) => {
-                    let b_idx = seq_idx;
-                    seq_idx += 1;
+                    let b_idx = *seq_idx;
+                    *seq_idx += 1;
                     container = container.child(
                         div()
                             .w_full()
@@ -1198,44 +1282,13 @@ impl MiDWorkspace {
                     );
                 }
                 MdBlock::Table { headers, rows } => {
-                    let b_idx = seq_idx;
-                    seq_idx += 1;
-                    let mut lines = Vec::new();
-                    if !headers.is_empty() {
-                        lines.push(headers.join(" | "));
-                        lines.push(
-                            headers
-                                .iter()
-                                .map(|_| "---")
-                                .collect::<Vec<_>>()
-                                .join(" | "),
-                        );
-                    }
-                    for r in &rows {
-                        lines.push(r.join(" | "));
-                    }
-                    let tbl_text = lines.join("\n");
-                    container = container.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .p(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .font_family("monospace")
-                            .text_size(px(10.5))
-                            .text_color(t.text_primary)
-                            .child(self.render_ai_selectable_text(
-                                msg_idx,
-                                b_idx,
-                                tbl_text,
-                                Vec::new(),
-                                false,
-                                cx,
-                            )),
-                    );
+                    container = container.child(self.render_ai_visual_table(
+                        msg_idx,
+                        seq_idx,
+                        &headers,
+                        &rows,
+                        cx,
+                    ));
                 }
                 MdBlock::ThematicBreak => {
                     container = container.child(
@@ -1243,8 +1296,8 @@ impl MiDWorkspace {
                     );
                 }
                 MdBlock::Image { alt, path } => {
-                    let b_idx = seq_idx;
-                    seq_idx += 1;
+                    let b_idx = *seq_idx;
+                    *seq_idx += 1;
                     let txt = if alt.is_empty() {
                         format!("[Image: {}]", path)
                     } else {
@@ -1268,6 +1321,157 @@ impl MiDWorkspace {
         }
 
         container
+    }
+
+    /// Render a Markdown table as a genuine bordered visual grid inside AI Chat (with selectable cells & Copy).
+    fn render_ai_visual_table(
+        &self,
+        msg_idx: usize,
+        seq_idx: &mut usize,
+        headers: &[String],
+        rows: &[Vec<String>],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let col_count = headers
+            .len()
+            .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+            .max(1);
+        let tbl_id = *seq_idx;
+        let md_copy = serialize_markdown_table(headers, rows).join("\n");
+
+        let mut header_cells: Vec<AnyElement> = Vec::with_capacity(col_count);
+        for ci in 0..col_count {
+            let b_idx = *seq_idx;
+            *seq_idx += 1;
+            let cell_text = headers.get(ci).cloned().unwrap_or_default();
+            header_cells.push(
+                div()
+                    .flex_1()
+                    .min_w(px(64.0))
+                    .px(px(7.0))
+                    .py(px(4.5))
+                    .when(ci > 0, |d| d.border_l_1().border_color(t.border_subtle))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(10.5))
+                    .text_color(t.text_primary)
+                    .child(self.render_ai_selectable_text(
+                        msg_idx,
+                        b_idx,
+                        cell_text,
+                        Vec::new(),
+                        false,
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        let mut body_rows: Vec<AnyElement> = Vec::with_capacity(rows.len());
+        for (ri, row) in rows.iter().enumerate() {
+            let mut row_cells: Vec<AnyElement> = Vec::with_capacity(col_count);
+            for ci in 0..col_count {
+                let b_idx = *seq_idx;
+                *seq_idx += 1;
+                let cell_text = row.get(ci).cloned().unwrap_or_default();
+                row_cells.push(
+                    div()
+                        .flex_1()
+                        .min_w(px(64.0))
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .when(ci > 0, |d| d.border_l_1().border_color(t.border_subtle))
+                        .text_size(px(10.5))
+                        .text_color(t.text_secondary)
+                        .child(self.render_ai_selectable_text(
+                            msg_idx,
+                            b_idx,
+                            cell_text,
+                            Vec::new(),
+                            false,
+                            cx,
+                        ))
+                        .into_any_element(),
+                );
+            }
+            body_rows.push(
+                div()
+                    .flex()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(t.border_subtle)
+                    .when(ri % 2 == 1, |d| d.bg(t.bg_elevated))
+                    .children(row_cells)
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .rounded(px(7.0))
+            .bg(t.bg_canvas)
+            .border_1()
+            .border_color(t.border_subtle)
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(SharedString::from(format!("ai-tbl-scroll-{}-{}", msg_idx, tbl_id)))
+                    .w_full()
+                    .overflow_x_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_full()
+                            .when(!headers.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .w_full()
+                                        .bg(t.bg_elevated)
+                                        .children(header_cells),
+                                )
+                            })
+                            .children(body_rows),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .bg(t.bg_elevated)
+                    .border_t_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("ai-tbl-copy-{}-{}", msg_idx, tbl_id)))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .text_color(t.text_muted)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(md_copy.clone()));
+                                let msg = this.tr("ai.copied");
+                                this.notify_toast(msg, cx);
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Copy, px(9.5), t.text_muted))
+                            .child(self.tr("ai.copy")),
+                    ),
+            )
     }
 }
 

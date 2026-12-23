@@ -553,10 +553,21 @@ impl MiDWorkspace {
             .when(focused, |d| {
                 d.child(track_ime_bounds(self.ime_anchor_bounds.clone()))
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.input_focus = focus_target;
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.text_input_mouse_down(focus_target, false, event, window);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.show_text_input_context_menu(focus_target, event.position, window, cx);
+                }),
+            )
             .child(state.render_content(placeholder, focused, t, px(13.0)))
     }
 
@@ -760,11 +771,14 @@ impl MiDWorkspace {
                 let id_minus = item.id.clone();
                 let id_plus = item.id.clone();
                 let id_del = item.id.clone();
+                let id_ctx = item.id.clone();
+                let id_dbl = item.id.clone();
                 let rel_label = item.relative_start_label(now);
                 let start_fmt = item.start_time.format("%b %d %H:%M").to_string();
 
-                // Sleek single-line compact todo row
+                // Sleek single-line compact todo row (right-click to edit / change category / toggle tags!)
                 div()
+                    .id(SharedString::from(format!("td-row-{}", item.id)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -776,6 +790,23 @@ impl MiDWorkspace {
                     .border_1()
                     .border_color(t.border_subtle)
                     .hover(|s| s.border_color(t.border_strong))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.show_todo_context_menu(&id_ctx, event.position, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if event.click_count >= 2 {
+                                cx.stop_propagation();
+                                this.start_editing_todo(&id_dbl, InputFocus::TodoEditTitle, window);
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1090,6 +1121,7 @@ impl MiDWorkspace {
                 let color = item.color.rgb();
                 let rel_label = item.relative_start_label(now);
                 let id_toggle = item.id.clone();
+                let id_ctx = item.id.clone();
 
                 div()
                     .id(SharedString::from(format!("tl-row-{}", item.id)))
@@ -1106,6 +1138,13 @@ impl MiDWorkspace {
                         this.sync_active_todo_to_vault();
                         cx.notify();
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.show_todo_context_menu(&id_ctx, event.position, window, cx);
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1200,5 +1239,350 @@ impl MiDWorkspace {
                             }),
                     )
             }))
+    }
+
+    /// Floating modal for editing a Todo's content/title, category, color, and tags.
+    pub fn render_todo_edit_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let categories = self.todos.categories();
+        let custom_existing_tags: Vec<String> = self
+            .todo_edit_tags
+            .iter()
+            .filter(|tag| !PRESET_TAGS.iter().any(|p| p.eq_ignore_ascii_case(tag)))
+            .cloned()
+            .collect();
+
+        div()
+            .id("todo-edit-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0.0, 0.0, 0.0, 0.35))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.cancel_edit_todo();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("todo-edit-card")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .w(px(460.0))
+                    .max_w(px(520.0))
+                    .p(px(16.0))
+                    .gap(px(11.0))
+                    .rounded(px(12.0))
+                    .bg(t.bg_canvas)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow_lg()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text_primary)
+                                    .child(self.tr("todo.edit_title")),
+                            )
+                            .child(
+                                div()
+                                    .id("todo-edit-close")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_edit_todo();
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Close, px(13.0), t.text_muted)),
+                            ),
+                    )
+                    // Title / Content input
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(self.tr("todo.add_placeholder")),
+                            )
+                            .child(self.todo_input_box(
+                                "todo-edit-title-in",
+                                &self.todo_edit_title,
+                                self.tr("todo.add_placeholder"),
+                                self.input_focus == InputFocus::TodoEditTitle,
+                                InputFocus::TodoEditTitle,
+                                true,
+                                px(200.0),
+                                cx,
+                            )),
+                    )
+                    // Category input + quick existing category chips
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(self.tr("todo.category")),
+                            )
+                            .child(self.todo_input_box(
+                                "todo-edit-cat-in",
+                                &self.todo_edit_category,
+                                self.tr("todo.category_placeholder"),
+                                self.input_focus == InputFocus::TodoEditCategory,
+                                InputFocus::TodoEditCategory,
+                                true,
+                                px(200.0),
+                                cx,
+                            ))
+                            .when(!categories.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(4.0))
+                                        .children(categories.into_iter().enumerate().map(
+                                            |(ci, cat)| {
+                                                let active = self
+                                                    .todo_edit_category
+                                                    .text
+                                                    .trim()
+                                                    .eq_ignore_ascii_case(&cat);
+                                                let chosen = cat.clone();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "todo-edit-cat-chip-{}",
+                                                        ci
+                                                    )))
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .when(active, |d| {
+                                                        d.bg(t.accent_soft)
+                                                            .text_color(t.accent_primary)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .when(!active, |d| {
+                                                        d.bg(t.bg_sidebar)
+                                                            .border_1()
+                                                            .border_color(t.border_subtle)
+                                                            .text_color(t.text_secondary)
+                                                            .hover(|s| s.bg(t.bg_hover))
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.todo_edit_category
+                                                            .set_text(chosen.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(cat)
+                                            },
+                                        )),
+                                )
+                            }),
+                    )
+                    // Color swatches
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(self.tr("todo.color")),
+                            )
+                            .children(TodoColor::ALL.iter().copied().map(|color| {
+                                let selected = self.todo_edit_color == color;
+                                div()
+                                    .id(SharedString::from(format!("edit-col-{}", color.name())))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(99.0))
+                                    .bg(color.rgb())
+                                    .cursor_pointer()
+                                    .when(selected, |el| {
+                                        el.border_2().border_color(t.text_primary)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.todo_edit_color = color;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    // Tags: preset toggles + existing custom tags + add custom tags input
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(self.tr("todo.tags")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .children(PRESET_TAGS.iter().copied().map(|tag| {
+                                        let on = self
+                                            .todo_edit_tags
+                                            .iter()
+                                            .any(|x| x.eq_ignore_ascii_case(tag));
+                                        let c = t.tag_color(tag);
+                                        div()
+                                            .id(SharedString::from(format!("edit-tag-{}", tag)))
+                                            .px(px(8.0))
+                                            .py(px(2.5))
+                                            .rounded(px(99.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .when(on, |el| {
+                                                el.bg(t.soft_bg(c))
+                                                    .text_color(c)
+                                                    .border_1()
+                                                    .border_color(c)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .when(!on, |el| {
+                                                el.bg(t.bg_sidebar)
+                                                    .text_color(t.text_muted)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(pos) = this
+                                                    .todo_edit_tags
+                                                    .iter()
+                                                    .position(|x| x.eq_ignore_ascii_case(tag))
+                                                {
+                                                    this.todo_edit_tags.remove(pos);
+                                                } else {
+                                                    this.todo_edit_tags.push(tag.to_string());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(tag)
+                                    }))
+                                    .children(custom_existing_tags.into_iter().enumerate().map(
+                                        |(ci, tag)| {
+                                            let rm = tag.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "edit-ctag-{}",
+                                                    ci
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(99.0))
+                                                .bg(t.accent_soft)
+                                                .text_color(t.accent_primary)
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.todo_edit_tags.retain(|x| {
+                                                        !x.eq_ignore_ascii_case(&rm)
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(format!("#{} ×", tag))
+                                        },
+                                    )),
+                            )
+                            .child(self.todo_input_box(
+                                "todo-edit-ctag-in",
+                                &self.todo_edit_custom_tag,
+                                "+tag1, tag2",
+                                self.input_focus == InputFocus::TodoEditCustomTag,
+                                InputFocus::TodoEditCustomTag,
+                                true,
+                                px(200.0),
+                                cx,
+                            )),
+                    )
+                    // Footer buttons
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .pt(px(4.0))
+                            .child(
+                                div()
+                                    .id("todo-edit-cancel-btn")
+                                    .px(px(12.0))
+                                    .py(px(5.5))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_sidebar)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_edit_todo();
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("todo.cancel")),
+                            )
+                            .child(
+                                div()
+                                    .id("todo-edit-save-btn")
+                                    .px(px(14.0))
+                                    .py(px(5.5))
+                                    .rounded(px(6.0))
+                                    .bg(t.accent_primary)
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_edit_todo(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("todo.save_changes")),
+                            ),
+                    ),
+            )
     }
 }

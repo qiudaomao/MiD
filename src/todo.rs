@@ -369,6 +369,54 @@ impl TodoStore {
         self.save();
     }
 
+    pub fn get(&self, id: &str) -> Option<&TodoItem> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    pub fn update_item(
+        &mut self,
+        id: &str,
+        title: String,
+        category: String,
+        tags: Vec<String>,
+        color: TodoColor,
+    ) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                item.title = trimmed.to_string();
+            }
+            item.category = category.trim().to_string();
+            item.tags = tags;
+            item.color = color;
+            self.save();
+            return true;
+        }
+        false
+    }
+
+    pub fn set_category(&mut self, id: &str, category: String) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.category = category.trim().to_string();
+            self.save();
+            return true;
+        }
+        false
+    }
+
+    pub fn toggle_tag(&mut self, id: &str, tag: &str) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            if let Some(pos) = item.tags.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
+                item.tags.remove(pos);
+            } else {
+                item.tags.push(tag.to_string());
+            }
+            self.save();
+            return true;
+        }
+        false
+    }
+
     pub fn toggle_done(&mut self, id: &str) {
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             item.done = !item.done;

@@ -1089,6 +1089,7 @@ impl MiDWorkspace {
                 )
                 .children(items.into_iter().take(60).enumerate().map(|(ti, item)| {
                     let id_toggle = item.id.clone();
+                    let id_ctx = item.id.clone();
                     let completed = item.done;
                     let title = item.title.clone();
                     let cat = item.category.clone();
@@ -1108,6 +1109,13 @@ impl MiDWorkspace {
                             this.nav = crate::ui::ActiveNav::Todos;
                             cx.notify();
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.show_todo_context_menu(&id_ctx, event.position, window, cx);
+                            }),
+                        )
                         .child(
                             div()
                                 .id(SharedString::from(format!("sb-todo-chk-{}", ti)))

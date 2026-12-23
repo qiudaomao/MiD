@@ -99,6 +99,10 @@ pub enum ContextMenuTarget {
     Tab(usize),
     TextInput(InputFocus),
     AiMessage(usize),
+    TodoItem {
+        id: String,
+        categories: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -237,6 +241,9 @@ pub enum InputFocus {
     TodoCategory,
     TodoStartTime,
     TodoCustomTag,
+    TodoEditTitle,
+    TodoEditCategory,
+    TodoEditCustomTag,
     PropNewKey,
     PropNewVal,
     PropEditVal,
@@ -756,6 +763,12 @@ pub struct MiDWorkspace {
     pub todo_tag_filter: Option<String>,
     pub todo_show_done: bool,
     pub todo_draft: TodoDraft,
+    pub todo_edit_id: Option<String>,
+    pub todo_edit_title: TextInputState,
+    pub todo_edit_category: TextInputState,
+    pub todo_edit_tags: Vec<String>,
+    pub todo_edit_custom_tag: TextInputState,
+    pub todo_edit_color: TodoColor,
 
     // Focus, IME anchor & feedback
     pub focus_handle: FocusHandle,
@@ -959,6 +972,12 @@ impl MiDWorkspace {
             todo_tag_filter: None,
             todo_show_done: true,
             todo_draft: TodoDraft::default(),
+            todo_edit_id: None,
+            todo_edit_title: TextInputState::default(),
+            todo_edit_category: TextInputState::default(),
+            todo_edit_tags: Vec::new(),
+            todo_edit_custom_tag: TextInputState::default(),
+            todo_edit_color: TodoColor::Blue,
             focus_handle,
             input_focus: InputFocus::Editor,
             ime_anchor_bounds: Rc::new(RefCell::new(Bounds::default())),
@@ -1318,7 +1337,161 @@ impl MiDWorkspace {
                 }
                 _ => {}
             },
+            ContextMenuTarget::TodoItem { id, categories } => match chosen {
+                1 => self.start_editing_todo(&id, InputFocus::TodoEditTitle, window),
+                2 => {
+                    self.todos.toggle_done(&id);
+                    self.sync_active_todo_to_vault();
+                }
+                3 => self.start_editing_todo(&id, InputFocus::TodoEditCategory, window),
+                4 => {
+                    self.todos.cycle_color(&id);
+                    self.sync_active_todo_to_vault();
+                }
+                5 => {
+                    self.todos.delete(&id);
+                    self.sync_active_todo_to_vault();
+                }
+                10..=19 => {
+                    let tag_idx = chosen - 10;
+                    if let Some(&tag) = crate::todo::PRESET_TAGS.get(tag_idx) {
+                        self.todos.toggle_tag(&id, tag);
+                        self.sync_active_todo_to_vault();
+                    }
+                }
+                20..=99 => {
+                    let cat_idx = chosen - 20;
+                    if let Some(cat) = categories.get(cat_idx) {
+                        self.todos.set_category(&id, cat.clone());
+                        self.sync_active_todo_to_vault();
+                    }
+                }
+                _ => {}
+            },
         }
+    }
+
+    pub fn show_todo_context_menu(
+        &mut self,
+        todo_id: &str,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.todos.get(todo_id).cloned() else {
+            return;
+        };
+        let categories = self.todos.categories();
+        let mut entries = vec![
+            NativeMenuEntry::item(1, self.tr("ctx.edit_todo"), "", true),
+            NativeMenuEntry::item(
+                2,
+                if item.done {
+                    self.tr("ctx.mark_active")
+                } else {
+                    self.tr("ctx.mark_done")
+                },
+                "",
+                true,
+            ),
+            NativeMenuEntry::separator(),
+        ];
+
+        // Quick 1-click preset tag toggles
+        for (ti, &tag) in crate::todo::PRESET_TAGS.iter().enumerate() {
+            let has_tag = item.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+            entries.push(NativeMenuEntry::checked_item(
+                10 + ti,
+                format!("#{}", tag),
+                has_tag,
+            ));
+        }
+
+        // Quick 1-click category switcher + custom category edit
+        entries.push(NativeMenuEntry::separator());
+        for (ci, cat) in categories.iter().take(12).enumerate() {
+            let is_cur = item.category.eq_ignore_ascii_case(cat);
+            entries.push(NativeMenuEntry::checked_item(
+                20 + ci,
+                format!("{} {}", self.tr("todo.category"), cat),
+                is_cur,
+            ));
+        }
+        entries.push(NativeMenuEntry::item(
+            3,
+            self.tr("ctx.change_category"),
+            "",
+            true,
+        ));
+        entries.push(NativeMenuEntry::separator());
+        entries.push(NativeMenuEntry::item(4, self.tr("ctx.cycle_color"), "", true));
+        entries.push(NativeMenuEntry::item(5, self.tr("ctx.delete_todo"), "", true));
+
+        self.open_context_menu(
+            pos,
+            entries,
+            ContextMenuTarget::TodoItem {
+                id: item.id,
+                categories,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn start_editing_todo(
+        &mut self,
+        todo_id: &str,
+        initial_focus: InputFocus,
+        window: &mut Window,
+    ) {
+        let Some(item) = self.todos.get(todo_id).cloned() else {
+            return;
+        };
+        self.todo_edit_id = Some(item.id);
+        self.todo_edit_title.set_text(item.title);
+        self.todo_edit_category.set_text(item.category);
+        self.todo_edit_tags = item.tags;
+        self.todo_edit_custom_tag.clear();
+        self.todo_edit_color = item.color;
+        self.focus_handle.focus(window);
+        self.input_focus = initial_focus;
+    }
+
+    pub fn commit_edit_todo(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.todo_edit_id.take() else {
+            return;
+        };
+        let title = self.todo_edit_title.text.trim().to_string();
+        let category = self.todo_edit_category.text.trim().to_string();
+        let mut tags = self.todo_edit_tags.clone();
+        for extra in self.todo_edit_custom_tag.text.split([',', ' ', ';']) {
+            let clean = extra.trim().trim_start_matches('#');
+            if !clean.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
+                tags.push(clean.to_string());
+            }
+        }
+        if self
+            .todos
+            .update_item(&id, title, category, tags, self.todo_edit_color)
+        {
+            self.sync_active_todo_to_vault();
+            self.notify_toast(self.tr("todo.save_changes"), cx);
+        }
+        self.input_focus = if self.nav == ActiveNav::Todos {
+            InputFocus::TodoTitle
+        } else {
+            InputFocus::Editor
+        };
+    }
+
+    pub fn cancel_edit_todo(&mut self) {
+        self.todo_edit_id = None;
+        self.input_focus = if self.nav == ActiveNav::Todos {
+            InputFocus::TodoTitle
+        } else {
+            InputFocus::Editor
+        };
     }
 
     pub fn show_tab_context_menu(
@@ -3824,6 +3997,9 @@ impl MiDWorkspace {
             InputFocus::TodoCategory => Some(&mut self.todo_draft.category),
             InputFocus::TodoStartTime => Some(&mut self.todo_draft.start_input),
             InputFocus::TodoCustomTag => Some(&mut self.todo_draft.custom_tag),
+            InputFocus::TodoEditTitle => Some(&mut self.todo_edit_title),
+            InputFocus::TodoEditCategory => Some(&mut self.todo_edit_category),
+            InputFocus::TodoEditCustomTag => Some(&mut self.todo_edit_custom_tag),
             InputFocus::PropNewKey => Some(&mut self.prop_new_key),
             InputFocus::PropNewVal => Some(&mut self.prop_new_val),
             InputFocus::PropEditVal => Some(&mut self.prop_edit_val),
@@ -4538,6 +4714,9 @@ impl MiDWorkspace {
             InputFocus::TodoCategory => Some(&self.todo_draft.category),
             InputFocus::TodoStartTime => Some(&self.todo_draft.start_input),
             InputFocus::TodoCustomTag => Some(&self.todo_draft.custom_tag),
+            InputFocus::TodoEditTitle => Some(&self.todo_edit_title),
+            InputFocus::TodoEditCategory => Some(&self.todo_edit_category),
+            InputFocus::TodoEditCustomTag => Some(&self.todo_edit_custom_tag),
             InputFocus::PropNewKey => Some(&self.prop_new_key),
             InputFocus::PropNewVal => Some(&self.prop_new_val),
             InputFocus::PropEditVal => Some(&self.prop_edit_val),
@@ -4855,6 +5034,69 @@ impl MiDWorkspace {
                     true
                 } else if TextInputState::handles_key(key) {
                     self.todo_draft.custom_tag.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            InputFocus::TodoEditTitle => {
+                let handled = if key == "enter" {
+                    self.commit_edit_todo(cx);
+                    true
+                } else if key == "tab" {
+                    self.input_focus = InputFocus::TodoEditCategory;
+                    true
+                } else if key == "escape" {
+                    self.cancel_edit_todo();
+                    true
+                } else if TextInputState::handles_key(key) {
+                    self.todo_edit_title.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            InputFocus::TodoEditCategory => {
+                let handled = if key == "enter" {
+                    self.commit_edit_todo(cx);
+                    true
+                } else if key == "tab" {
+                    self.input_focus = InputFocus::TodoEditCustomTag;
+                    true
+                } else if key == "escape" {
+                    self.cancel_edit_todo();
+                    true
+                } else if TextInputState::handles_key(key) {
+                    self.todo_edit_category.handle_key(key, key_char, mods);
+                    true
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            InputFocus::TodoEditCustomTag => {
+                let handled = if key == "enter" {
+                    self.commit_edit_todo(cx);
+                    true
+                } else if key == "tab" {
+                    self.input_focus = InputFocus::TodoEditTitle;
+                    true
+                } else if key == "escape" {
+                    self.cancel_edit_todo();
+                    true
+                } else if TextInputState::handles_key(key) {
+                    self.todo_edit_custom_tag.handle_key(key, key_char, mods);
                     true
                 } else {
                     false
@@ -8561,6 +8803,9 @@ impl Render for MiDWorkspace {
             })
             .when(self.settings_open, |el| {
                 el.child(self.render_settings_overlay(cx))
+            })
+            .when(self.todo_edit_id.is_some(), |el| {
+                el.child(self.render_todo_edit_overlay(cx))
             })
             .when(!self.pending_conflicts.is_empty(), |el| {
                 el.child(self.render_conflict_overlay(cx))

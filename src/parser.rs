@@ -1413,6 +1413,95 @@ pub fn parse_inline_syntax_spans(line: &str) -> Vec<(std::ops::Range<usize>, Inl
     spans
 }
 
+/// Inspect a fenced code block (e.g. ```` ```markdown ````, ```` ```table ````, or bare ```` ``` ````)
+/// and, when it contains a Markdown pipe table (or ASCII `+---+---+` grid table), return the parsed
+/// `MdBlock` sequence so the AI Chat UI can render nested tables properly instead of raw pipes.
+pub fn extract_nested_markdown_blocks_if_table(language: &str, code: &str) -> Option<Vec<MdBlock>> {
+    let lang = language.trim().to_ascii_lowercase();
+    let allowed_lang = matches!(
+        lang.as_str(),
+        "" | "md" | "markdown" | "gfm" | "table" | "text" | "txt" | "plain" | "plaintext"
+    );
+    if !allowed_lang {
+        return None;
+    }
+
+    // Dedent common leading spaces so indented tables inside ``` blocks parse cleanly
+    let min_indent = code
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.bytes().take_while(|&b| b == b' ').count())
+        .min()
+        .unwrap_or(0);
+    let dedented: String = code
+        .lines()
+        .map(|l| {
+            if l.len() >= min_indent && l.as_bytes()[..min_indent].iter().all(|&b| b == b' ') {
+                &l[min_indent..]
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let blocks = parse_markdown_blocks(&dedented);
+    if blocks.iter().any(|b| matches!(b, MdBlock::Table { .. })) {
+        return Some(blocks);
+    }
+
+    // Fallback: parse ASCII grid tables (`+---+---+` / `| a | b |`)
+    if let Some(table) = parse_ascii_grid_table(&dedented) {
+        return Some(vec![table]);
+    }
+    None
+}
+
+fn parse_ascii_grid_table(raw: &str) -> Option<MdBlock> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 3 {
+        return None;
+    }
+    let is_border = |l: &str| {
+        (l.starts_with('+') || l.starts_with('┌') || l.starts_with('├') || l.starts_with('└'))
+            && l.chars()
+                .all(|c| matches!(c, '+' | '-' | '=' | '┌' | '┬' | '┐' | '├' | '┼' | '┤' | '└' | '┴' | '┘' | '─' | '═' | ' '))
+    };
+    let split_row = |l: &str| -> Option<Vec<String>> {
+        let sep = if l.contains('│') { '│' } else if l.contains('|') { '|' } else { return None };
+        let trimmed = l.trim_matches(sep);
+        let cells: Vec<String> = trimmed.split(sep).map(|c| c.trim().to_string()).collect();
+        if cells.len() >= 2 { Some(cells) } else { None }
+    };
+
+    if !lines.iter().any(|l| is_border(l)) {
+        return None;
+    }
+    let mut data_rows: Vec<Vec<String>> = Vec::new();
+    for l in &lines {
+        if is_border(l) {
+            continue;
+        }
+        if let Some(cells) = split_row(l) {
+            data_rows.push(cells);
+        } else {
+            return None;
+        }
+    }
+    if data_rows.len() < 2 {
+        return None;
+    }
+    let headers = data_rows.remove(0);
+    Some(MdBlock::Table {
+        headers,
+        rows: data_rows,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1566,5 +1655,32 @@ mod tests {
                 "| Alice | 98 |",
             ]
         );
+    }
+
+    #[test]
+    fn extracts_tables_nested_inside_fenced_code_blocks() {
+        let gfm = "  | Feature | Status |\n  | --- | --- |\n  | Sync | Done |\n";
+        let blocks = extract_nested_markdown_blocks_if_table("markdown", gfm)
+            .expect("should parse markdown table in fenced block");
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Table { headers, rows }
+            if headers == &vec!["Feature".to_string(), "Status".to_string()]
+                && rows == &vec![vec!["Sync".to_string(), "Done".to_string()]]
+        )));
+
+        // Bare ``` block with ASCII grid table
+        let ascii = "+------+-------+\n| Key  | Value |\n+======+=======+\n| Mode | E2EE  |\n+------+-------+\n";
+        let ascii_blocks = extract_nested_markdown_blocks_if_table("", ascii)
+            .expect("should parse ASCII grid table in bare fenced block");
+        assert!(ascii_blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Table { headers, rows }
+            if headers == &vec!["Key".to_string(), "Value".to_string()]
+                && rows == &vec![vec!["Mode".to_string(), "E2EE".to_string()]]
+        )));
+
+        // Real code languages (rust/python) must NOT be rewritten
+        assert!(extract_nested_markdown_blocks_if_table("rust", gfm).is_none());
     }
 }
