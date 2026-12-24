@@ -1277,10 +1277,13 @@ function destroyVditor() {
 function mountVditor(mode, content) {
   if (!hasVditor()) return false;
   const dark = isDarkTheme();
-  if (state.vditor && state.vditorReady && state.vditorMode === mode) {
-    state.vditorIgnoreInput = true;
-    state.vditor.setValue(content || '');
-    setTimeout(() => { state.vditorIgnoreInput = false; }, 60);
+  if (state.vditor && state.vditorMode === mode) {
+    if (state.vditorReady) {
+      state.vditorIgnoreInput = true;
+      state.vditor.setValue(content || '', true);
+      setTimeout(() => { state.vditorIgnoreInput = false; }, 60);
+    }
+    // If still initializing, `after()` will apply the latest `state.bodyContent`.
     return true;
   }
   destroyVditor();
@@ -1378,17 +1381,25 @@ function syncVditorTheme() {
   }
 }
 
+function switchEditorMode(newMode) {
+  // Capture unsaved edits from the current editor ONLY when switching modes on the same note
+  if (!state.inTodoView && !state.activeIsPlainText && state.mode !== 'preview') {
+    if (hasVditor() && state.vditor && state.vditorReady) {
+      state.bodyContent = state.vditor.getValue();
+    } else if (!hasVditor()) {
+      state.bodyContent = $('editor').value;
+    }
+  }
+  state.mode = newMode;
+  setWorkspaceMode(false);
+}
+
 function applyMode() {
   document.querySelectorAll('#mode-seg button').forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === state.mode);
   });
   $('mode-seg').classList.toggle('hidden', state.inTodoView || state.activeIsPlainText);
   if (state.inTodoView) return;
-
-  // Capture latest body from active editor before switching mode
-  if (!state.activeIsPlainText && hasVditor() && state.vditor && state.vditorReady) {
-    state.bodyContent = state.vditor.getValue();
-  }
 
   renderPropsCard();
 
@@ -2014,10 +2025,10 @@ async function executeGotoItem(it) {
     await selectTagFilter(it.value);
   } else if (it.kind === 'action') {
     switch (it.value) {
-      case 'mode_ir': state.mode = 'ir'; setWorkspaceMode(false); break;
-      case 'mode_sv': state.mode = 'sv'; setWorkspaceMode(false); break;
-      case 'mode_wysiwyg': state.mode = 'wysiwyg'; setWorkspaceMode(false); break;
-      case 'mode_preview': state.mode = 'preview'; setWorkspaceMode(false); break;
+      case 'mode_ir': switchEditorMode('ir'); break;
+      case 'mode_sv': switchEditorMode('sv'); break;
+      case 'mode_wysiwyg': switchEditorMode('wysiwyg'); break;
+      case 'mode_preview': switchEditorMode('preview'); break;
       case 'new_note': $('btn-new-note').click(); break;
       case 'new_todo': $('btn-td-new-file').click(); break;
       case 'open_todos': openTodoFile(state.activeTodoFile || state.todoFiles[0] || 'MiD.todo.md'); break;
@@ -2703,7 +2714,7 @@ $('btn-theme').onclick = () => {
 };
 
 document.querySelectorAll('#mode-seg button').forEach((btn) => {
-  btn.onclick = () => { state.mode = btn.dataset.mode; applyMode(); };
+  btn.onclick = () => switchEditorMode(btn.dataset.mode);
 });
 
 document.querySelectorAll('.sb-tabs button').forEach((btn) => {
