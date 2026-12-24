@@ -5,12 +5,22 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach assets to (e.g. v0.4.0)'
+        required: true
+        default: 'v0.4.0'
+      windows_only:
+        description: 'Build & upload Windows assets only'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build-macos-arm64:
+    if: ${{ !inputs.windows_only }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +29,8 @@ jobs:
         run: cargo build --release --bins
       - name: Package MiD-macos-arm64.tar.gz
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
           mkdir -p dist/MiD.app/Contents/MacOS dist/MiD.app/Contents/Resources
           cp target/release/mid dist/MiD.app/Contents/MacOS/mid
           cp target/release/mid-cli dist/MiD.app/Contents/MacOS/mid-cli
@@ -43,9 +54,11 @@ jobs:
           tar -czf MiD-macos-arm64.tar.gz -C dist MiD.app
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: MiD-macos-arm64.tar.gz
 
   build-linux-x86_64:
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +69,7 @@ jobs:
         run: tar -czf mid-cli-linux-x86_64.tar.gz -C target/release mid-cli
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: mid-cli-linux-x86_64.tar.gz
 
   build-windows-x86_64:
@@ -65,13 +79,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Windows GUI + CLI
         run: cargo build --release --bins
-      - name: Package MiD-windows-x86_64.zip
+      - name: Package MiD-windows-x86_64.zip & MiD-windows-x86_64-setup.exe
         shell: pwsh
         run: |
-          mkdir dist-win
+          $TAG = "${{ inputs.tag || github.ref_name }}"
+          $VER = $TAG -replace '^v', ''
+          mkdir dist-win -Force | Out-Null
           Copy-Item target/release/mid.exe dist-win/
           Copy-Item target/release/mid-cli.exe dist-win/
           Compress-Archive -Path dist-win/* -DestinationPath MiD-windows-x86_64.zip -Force
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          } else {
+            $iscc = $iscc.Source
+          }
+          & $iscc "/DMyAppVersion=$VER" "packaging\windows\MiD.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item MiD-windows-x86_64-setup.exe
       - uses: softprops/action-gh-release@v2
         with:
-          files: MiD-windows-x86_64.zip
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            MiD-windows-x86_64.zip
+            MiD-windows-x86_64-setup.exe
