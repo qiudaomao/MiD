@@ -1,6 +1,6 @@
 [package]
 name = "mid"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "MiD — Native GPUI Markdown, Plain-Text, and Todo-Timeline app compatible with Obsidian vaults, with HTTP/MCP server and standalone CLI+TUI"
 
