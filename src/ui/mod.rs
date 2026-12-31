@@ -1114,6 +1114,7 @@ impl MiDWorkspace {
         self.table_edit_cell = None;
         self.nav = ActiveNav::Notes;
         self.active_tab = Some(idx);
+        self.tab_bar_scroll_handle.scroll_to_item(idx);
         if self.tabs[idx].kind == NoteKind::Todo {
             let rel = self.tabs[idx].rel_path.clone();
             self.activate_todo_file(&rel);
@@ -3761,16 +3762,19 @@ impl MiDWorkspace {
         // Any `xxx.todo.md` file opens directly in the interactive Todo & Timeline renderer/editor!
         if kind == NoteKind::Todo {
             self.activate_todo_file(rel_path);
-            if let Some(idx) = self.tabs.iter().position(|t| t.rel_path == rel_path) {
+            let idx = if let Some(idx) = self.tabs.iter().position(|t| t.rel_path == rel_path) {
                 self.tabs[idx].kind = NoteKind::Todo;
-                self.active_tab = Some(idx);
+                idx
             } else {
                 let buf = VimBuffer::from_text("", self.config.vim_enabled);
                 let tab = OpenTab::new(rel_path.to_string(), NoteKind::Todo, buf, &self.vault);
                 self.tabs.push(tab);
-                self.active_tab = Some(self.tabs.len() - 1);
-            }
+                self.tabs.len() - 1
+            };
+            self.active_tab = Some(idx);
+            self.tab_bar_scroll_handle.scroll_to_item(idx);
             self.input_focus = InputFocus::TodoTitle;
+            self.persist_open_tabs_state();
             return;
         }
 
@@ -3778,6 +3782,7 @@ impl MiDWorkspace {
 
         if let Some(idx) = self.tabs.iter().position(|t| t.rel_path == rel_path) {
             self.active_tab = Some(idx);
+            self.tab_bar_scroll_handle.scroll_to_item(idx);
             if let Some(line) = jump_line {
                 self.tabs[idx].buffer.set_cursor(line.saturating_sub(1), 0);
                 self.tabs[idx].scroll_cursor_into_view();
@@ -3818,7 +3823,9 @@ impl MiDWorkspace {
             tab.scroll_cursor_into_view();
         }
         self.tabs.push(tab);
-        self.active_tab = Some(self.tabs.len() - 1);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab = Some(new_idx);
+        self.tab_bar_scroll_handle.scroll_to_item(new_idx);
 
         if kind == NoteKind::PlainText && self.editor_mode == EditorMode::View {
             self.editor_mode = EditorMode::Edit;
@@ -5989,9 +5996,8 @@ impl MiDWorkspace {
                     .gap(px(6.0))
                     .when(!self.tabs.is_empty(), |el| {
                         el.child(
-                            // Big outer capsule pill container matching tab width and scrolling smoothly when overflowed
+                            // Outer capsule pill (keeps border & 2.5px padding cleanly outside the scroll clip!)
                             div()
-                                .id("topbar-tabs-scroll")
                                 .occlude()
                                 .flex()
                                 .items_center()
@@ -6003,184 +6009,211 @@ impl MiDWorkspace {
                                 .bg(t.tab_track_bg)
                                 .border_1()
                                 .border_color(t.border_glass)
-                                .overflow_x_scroll()
-                                .track_scroll(&self.tab_bar_scroll_handle)
-                                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                                    let delta = event.delta.pixel_delta(px(32.0));
-                                    let dx = if f32::from(delta.x).abs() > f32::from(delta.y).abs() {
-                                        delta.x
-                                    } else {
-                                        delta.y
-                                    };
-                                    let cur = this.tab_bar_scroll_handle.offset();
-                                    let max_x = this.tab_bar_scroll_handle.max_offset().width;
-                                    if max_x > px(0.0) {
-                                        let next_x = (cur.x + dx).clamp(-max_x, px(0.0));
-                                        this.tab_bar_scroll_handle.set_offset(point(next_x, px(0.0)));
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
-                                }))
-                                .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                                    let is_active =
-                                        self.nav == ActiveNav::Notes && active_idx == Some(i);
-                                    let prev_is_active = self.nav == ActiveNav::Notes
-                                        && i > 0
-                                        && active_idx == Some(i - 1);
-                                    let show_sep = i > 0 && !is_active && !prev_is_active;
-                                    let name = tab
-                                        .rel_path
-                                        .rsplit('/')
-                                        .next()
-                                        .unwrap_or(&tab.rel_path)
-                                        .to_string();
-                                    let dirty = tab.buffer.dirty;
-                                    let (tab_ic, tab_ic_col) = match tab.kind {
-                                        NoteKind::Todo => (Icon::Todos, t.success),
-                                        NoteKind::PlainText => (Icon::FileCode, t.tag_easy),
-                                        NoteKind::Markdown => (
-                                            Icon::FileText,
-                                            if is_active {
-                                                t.accent_primary
-                                            } else {
-                                                t.text_muted
-                                            },
-                                        ),
-                                    };
-                                    let shadow = active_tab_shadow.clone();
-
+                                .overflow_hidden()
+                                .child(
+                                    // Inner horizontal scroll viewport strictly inside the pill padding
                                     div()
+                                        .id("topbar-tabs-scroll")
                                         .flex()
                                         .items_center()
-                                        .flex_shrink_0()
-                                        .min_w(px(96.0))
-                                        .max_w(px(196.0))
+                                        .min_w_0()
+                                        .max_w_full()
                                         .h_full()
-                                        .when(show_sep, |d| {
-                                            d.child(
-                                                div()
-                                                    .w(px(1.0))
-                                                    .h(px(13.0))
-                                                    .flex_shrink_0()
-                                                    .mx(px(1.5))
-                                                    .bg(t.border_glass),
-                                            )
-                                        })
-                                        .child(
+                                        .rounded_full()
+                                        .overflow_x_scroll()
+                                        .track_scroll(&self.tab_bar_scroll_handle)
+                                        .on_scroll_wheel(cx.listener(
+                                            |this, event: &ScrollWheelEvent, _, cx| {
+                                                let delta = event.delta.pixel_delta(px(32.0));
+                                                let dx = if f32::from(delta.x).abs()
+                                                    > f32::from(delta.y).abs()
+                                                {
+                                                    delta.x
+                                                } else {
+                                                    delta.y
+                                                };
+                                                let cur = this.tab_bar_scroll_handle.offset();
+                                                let max_x = this
+                                                    .tab_bar_scroll_handle
+                                                    .max_offset()
+                                                    .width;
+                                                if max_x > px(0.0) {
+                                                    let next_x =
+                                                        (cur.x + dx).clamp(-max_x, px(0.0));
+                                                    this.tab_bar_scroll_handle
+                                                        .set_offset(point(next_x, px(0.0)));
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                                            let is_active = self.nav == ActiveNav::Notes
+                                                && active_idx == Some(i);
+                                            let prev_is_active = self.nav == ActiveNav::Notes
+                                                && i > 0
+                                                && active_idx == Some(i - 1);
+                                            let show_sep = i > 0 && !is_active && !prev_is_active;
+                                            let name = tab
+                                                .rel_path
+                                                .rsplit('/')
+                                                .next()
+                                                .unwrap_or(&tab.rel_path)
+                                                .to_string();
+                                            let dirty = tab.buffer.dirty;
+                                            let (tab_ic, tab_ic_col) = match tab.kind {
+                                                NoteKind::Todo => (Icon::Todos, t.success),
+                                                NoteKind::PlainText => (Icon::FileCode, t.tag_easy),
+                                                NoteKind::Markdown => (
+                                                    Icon::FileText,
+                                                    if is_active {
+                                                        t.accent_primary
+                                                    } else {
+                                                        t.text_muted
+                                                    },
+                                                ),
+                                            };
+                                            let shadow = active_tab_shadow.clone();
+
                                             div()
-                                                .id(SharedString::from(format!("tab-{}", i)))
                                                 .flex()
                                                 .items_center()
-                                                .justify_between()
-                                                .flex_1()
-                                                .min_w_0()
+                                                .flex_shrink_0()
+                                                .min_w(px(84.0))
+                                                .max_w(px(164.0))
                                                 .h_full()
-                                                .gap(px(6.0))
-                                                .px(px(11.0))
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .when(is_active, |el| {
-                                                    el.bg(t.tab_active_bg)
-                                                        .text_color(t.text_primary)
-                                                        .border_1()
-                                                        .border_color(t.card_border)
-                                                        .shadow(shadow)
-                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                .when(show_sep, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .w(px(1.0))
+                                                            .h(px(13.0))
+                                                            .flex_shrink_0()
+                                                            .mx(px(1.5))
+                                                            .bg(t.border_glass),
+                                                    )
                                                 })
-                                                .when(!is_active, |el| {
-                                                    el.text_color(t.text_muted).hover(|s| {
-                                                        s.bg(t.bg_glass_hover)
-                                                            .text_color(t.text_primary)
-                                                    })
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_tab(i);
-                                                    cx.notify();
-                                                }))
-                                                .on_mouse_down(
-                                                    MouseButton::Right,
-                                                    cx.listener(
-                                                        move |this,
-                                                              event: &MouseDownEvent,
-                                                              window,
-                                                              cx| {
-                                                            cx.stop_propagation();
-                                                            this.show_tab_context_menu(
-                                                                i,
-                                                                event.position,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ),
-                                                )
                                                 .child(
                                                     div()
+                                                        .id(SharedString::from(format!("tab-{}", i)))
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(6.0))
+                                                        .justify_between()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .child(icon(tab_ic, px(12.0), tab_ic_col))
-                                                        .when(
-                                                            dirty && tab.kind != NoteKind::Todo,
-                                                            |el| {
-                                                                el.child(
-                                                                    div()
-                                                                        .w(px(5.5))
-                                                                        .h(px(5.5))
-                                                                        .flex_shrink_0()
-                                                                        .rounded_full()
-                                                                        .bg(t.tag_important),
-                                                                )
-                                                            },
+                                                        .h_full()
+                                                        .gap(px(5.0))
+                                                        .px(px(10.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .when(is_active, |el| {
+                                                            el.bg(t.tab_active_bg)
+                                                                .text_color(t.text_primary)
+                                                                .border_1()
+                                                                .border_color(t.card_border)
+                                                                .shadow(shadow)
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                        })
+                                                        .when(!is_active, |el| {
+                                                            el.text_color(t.text_muted).hover(|s| {
+                                                                s.bg(t.bg_glass_hover)
+                                                                    .text_color(t.text_primary)
+                                                            })
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.select_tab(i);
+                                                            cx.notify();
+                                                        }))
+                                                        .on_mouse_down(
+                                                            MouseButton::Right,
+                                                            cx.listener(
+                                                                move |this,
+                                                                      event: &MouseDownEvent,
+                                                                      window,
+                                                                      cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.show_tab_context_menu(
+                                                                        i,
+                                                                        event.position,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ),
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.0))
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .truncate()
-                                                                .whitespace_nowrap()
-                                                                .child(name),
+                                                                .child(icon(
+                                                                    tab_ic,
+                                                                    px(12.0),
+                                                                    tab_ic_col,
+                                                                ))
+                                                                .when(
+                                                                    dirty
+                                                                        && tab.kind
+                                                                            != NoteKind::Todo,
+                                                                    |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .w(px(5.5))
+                                                                                .h(px(5.5))
+                                                                                .flex_shrink_0()
+                                                                                .rounded_full()
+                                                                                .bg(t.tag_important),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .whitespace_nowrap()
+                                                                        .child(name),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "tab-close-{}",
+                                                                    i
+                                                                )))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .w(px(16.0))
+                                                                .h(px(16.0))
+                                                                .flex_shrink_0()
+                                                                .rounded_full()
+                                                                .hover(|s| s.bg(t.bg_hover))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.close_tab(i);
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(icon(
+                                                                    Icon::Close,
+                                                                    px(10.0),
+                                                                    t.text_muted,
+                                                                )),
                                                         ),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "tab-close-{}",
-                                                            i
-                                                        )))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .w(px(16.0))
-                                                        .h(px(16.0))
-                                                        .flex_shrink_0()
-                                                        .rounded_full()
-                                                        .hover(|s| s.bg(t.bg_hover))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.close_tab(i);
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(icon(
-                                                            Icon::Close,
-                                                            px(10.0),
-                                                            t.text_muted,
-                                                        )),
-                                                ),
-                                        )
-                                })),
+                                        })),
+                                ),
                         )
                     })
                     // Draggable empty space filling remaining titlebar width to the right of the tab pill
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(28.0))
+                            .min_w(px(12.0))
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     ),
