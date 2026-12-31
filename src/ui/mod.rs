@@ -2414,6 +2414,7 @@ impl MiDWorkspace {
                             summary: report.summary.clone(),
                             uploaded: report.uploaded,
                             downloaded: report.downloaded,
+                            deleted: report.deleted,
                             auto_merged: report.auto_merged,
                             conflicts: report.conflicts.len(),
                         };
@@ -2441,6 +2442,7 @@ impl MiDWorkspace {
                             summary: err.clone(),
                             uploaded: 0,
                             downloaded: 0,
+                            deleted: 0,
                             auto_merged: 0,
                             conflicts: 0,
                         };
@@ -2553,6 +2555,7 @@ impl MiDWorkspace {
                             summary: report.summary.clone(),
                             uploaded: report.uploaded,
                             downloaded: report.downloaded,
+                            deleted: report.deleted,
                             auto_merged: report.auto_merged,
                             conflicts: report.conflicts.len(),
                         };
@@ -2569,6 +2572,7 @@ impl MiDWorkspace {
                             summary: err.clone(),
                             uploaded: 0,
                             downloaded: 0,
+                            deleted: 0,
                             auto_merged: 0,
                             conflicts: 0,
                         };
@@ -2620,6 +2624,16 @@ impl MiDWorkspace {
             }
             let abs = self.vault.root.join(rel);
             if !abs.exists() {
+                if self.vault.note(rel).is_some() {
+                    let _ = self.vault.delete_note(rel, self.file_sort);
+                    if let Some(tab_idx) = self.tabs.iter().position(|t| t.rel_path == *rel) {
+                        self.close_tab(tab_idx);
+                    }
+                    if self.active_todo_rel.as_deref() == Some(rel.as_str()) {
+                        self.active_todo_rel = None;
+                    }
+                    need_sidebar_rebuild = true;
+                }
                 continue;
             }
             if self.vault.note(rel).is_none() {

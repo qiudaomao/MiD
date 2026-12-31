@@ -305,6 +305,7 @@ impl SyncProgressEvent {
 pub struct SyncReport {
     pub uploaded: usize,
     pub downloaded: usize,
+    pub deleted: usize,
     pub auto_merged: usize,
     pub conflicts: Vec<SyncConflict>,
     pub changed_files: Vec<String>,
@@ -321,6 +322,8 @@ pub struct SyncHistoryEntry {
     pub uploaded: usize,
     #[serde(default)]
     pub downloaded: usize,
+    #[serde(default)]
+    pub deleted: usize,
     #[serde(default)]
     pub auto_merged: usize,
     #[serde(default)]
@@ -1387,6 +1390,7 @@ fn migrate_and_init_e2ee_webdav<B: WebDavBackend>(
     let mut report = SyncReport {
         uploaded: uploaded_count,
         downloaded: pre_report.downloaded,
+        deleted: pre_report.deleted,
         auto_merged: pre_report.auto_merged,
         conflicts: Vec::new(),
         changed_files: pre_report.changed_files,
@@ -1470,38 +1474,78 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
             let prev_opt = rel_opt.as_ref().and_then(|r| state.files.get(r)).cloned();
 
             match (local_opt, remote_etag_opt) {
-                // Only exists locally -> encrypt & upload
+                // Only exists locally: either a brand-new local file OR remotely deleted since last E2EE sync!
                 (Some(local_text), None) => {
                     let rel = rel_opt.unwrap();
-                    on_progress(SyncProgressEvent::file(
-                        format!("↑ {}/{}: {}", idx + 1, total, rel),
-                        idx + 1,
-                        total,
-                    ));
-                    let blob = keys.encrypt_file(&rel, local_text.as_bytes())?;
-                    let remote_path = keys.remote_rel_path(&rel);
-                    let etag =
-                        backend.put_bytes(&remote_path, &blob, "application/octet-stream")?;
-                    state.files.insert(
-                        rel,
-                        WebDavFileState {
-                            etag,
-                            hash: fnv1a_hex(local_text.as_bytes()),
-                            base_text: local_text.clone(),
-                            remote_id: id,
-                        },
-                    );
-                    dirty_state += 1;
-                    report.uploaded += 1;
+                    let local_hash = fnv1a_hex(local_text.as_bytes());
+                    let deleted_remotely = prev_opt.as_ref().is_some_and(|p| {
+                        p.remote_id == id && p.hash == local_hash
+                    });
+                    if deleted_remotely {
+                        on_progress(SyncProgressEvent::file(
+                            format!("🗑 {}/{}: {}", idx + 1, total, rel),
+                            idx + 1,
+                            total,
+                        ));
+                        let abs = vault_root.join(&rel);
+                        if abs.exists() {
+                            let _ = fs::remove_file(&abs);
+                        }
+                        state.files.remove(&rel);
+                        dirty_state += 1;
+                        report.deleted += 1;
+                        report.changed_files.push(rel);
+                    } else {
+                        on_progress(SyncProgressEvent::file(
+                            format!("↑ {}/{}: {}", idx + 1, total, rel),
+                            idx + 1,
+                            total,
+                        ));
+                        let blob = keys.encrypt_file(&rel, local_text.as_bytes())?;
+                        let remote_path = keys.remote_rel_path(&rel);
+                        let etag =
+                            backend.put_bytes(&remote_path, &blob, "application/octet-stream")?;
+                        state.files.insert(
+                            rel,
+                            WebDavFileState {
+                                etag,
+                                hash: local_hash,
+                                base_text: local_text.clone(),
+                                remote_id: id,
+                            },
+                        );
+                        dirty_state += 1;
+                        report.uploaded += 1;
+                    }
                 }
-                // Only exists remotely -> download & decrypt to discover original rel_path + content
+                // Only exists remotely: either a new remote file OR locally deleted since last E2EE sync!
                 (None, Some(remote_etag)) => {
+                    let remote_path = format!("{}/{}.mide", E2EE_FILES_DIR, id);
+                    let deleted_locally_and_remote_unchanged = prev_opt.as_ref().is_some_and(|p| {
+                        p.remote_id == id
+                            && !p.etag.is_empty()
+                            && !remote_etag.is_empty()
+                            && p.etag == *remote_etag
+                    });
+                    if deleted_locally_and_remote_unchanged {
+                        let rel = rel_opt.unwrap();
+                        on_progress(SyncProgressEvent::file(
+                            format!("🗑 {}/{}: {}", idx + 1, total, rel),
+                            idx + 1,
+                            total,
+                        ));
+                        backend.delete(&remote_path)?;
+                        state.files.remove(&rel);
+                        dirty_state += 1;
+                        report.deleted += 1;
+                        continue;
+                    }
+
                     on_progress(SyncProgressEvent::file(
                         format!("↓ {}/{}: decrypting remote item…", idx + 1, total),
                         idx + 1,
                         total,
                     ));
-                    let remote_path = format!("{}/{}.mide", E2EE_FILES_DIR, id);
                     let Some(blob) = backend.get_bytes(&remote_path)? else {
                         continue;
                     };
@@ -1699,7 +1743,13 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
                         }
                     }
                 }
-                (None, None) => {}
+                (None, None) => {
+                    if let Some(rel) = rel_opt {
+                        if state.files.remove(&rel).is_some() {
+                            dirty_state += 1;
+                        }
+                    }
+                }
             }
 
             if dirty_state >= WEBDAV_STATE_CHECKPOINT_INTERVAL {
@@ -1714,14 +1764,26 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
         save_webdav_state(vault_root, device_name, &state);
     }
     loop_res?;
-    report.summary = format!(
-        "[{}] WebDAV 🔒: ↑{} ↓{} ⚡{} ⚠{}",
-        device_name,
-        report.uploaded,
-        report.downloaded,
-        report.auto_merged,
-        report.conflicts.len()
-    );
+    report.summary = if report.deleted > 0 {
+        format!(
+            "[{}] WebDAV 🔒: ↑{} ↓{} 🗑{} ⚡{} ⚠{}",
+            device_name,
+            report.uploaded,
+            report.downloaded,
+            report.deleted,
+            report.auto_merged,
+            report.conflicts.len()
+        )
+    } else {
+        format!(
+            "[{}] WebDAV 🔒: ↑{} ↓{} ⚡{} ⚠{}",
+            device_name,
+            report.uploaded,
+            report.downloaded,
+            report.auto_merged,
+            report.conflicts.len()
+        )
+    };
     Ok(report)
 }
 
@@ -1847,6 +1909,7 @@ fn decrypt_webdav_to_plaintext_with_backend<B: WebDavBackend>(
     Ok(SyncReport {
         uploaded,
         downloaded: pre.downloaded,
+        deleted: pre.deleted,
         auto_merged: pre.auto_merged,
         conflicts: Vec::new(),
         changed_files: pre.changed_files,
@@ -1871,12 +1934,14 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
         .collect();
     let local_files = collect_local_sync_files(vault_root);
     let mut state = load_webdav_state(vault_root, device_name);
+    state.files.retain(|rel, _| is_syncable_note(rel));
     let mut created_dirs = BTreeSet::new();
     let mut report = SyncReport::default();
 
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
     all_paths.extend(local_files.keys().cloned());
     all_paths.extend(remote_files.keys().cloned());
+    all_paths.extend(state.files.keys().cloned());
 
     let total = all_paths.len();
     on_progress(SyncProgressEvent::step(format!(
@@ -1894,33 +1959,72 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
             let prev_opt = state.files.get(&rel).cloned();
 
             match (local_opt, remote_etag_opt) {
-                // Only exists locally -> upload
+                // Only exists locally: either new local file OR remotely deleted since last sync!
                 (Some(local_text), None) => {
-                    on_progress(SyncProgressEvent::file(
-                        format!("↑ {}/{}: {}", idx + 1, total, rel),
-                        idx + 1,
-                        total,
-                    ));
-                    ensure_remote_parents(backend, &rel, &mut created_dirs);
-                    let etag = backend.put_bytes(
-                        &rel,
-                        local_text.as_bytes(),
-                        "text/plain; charset=utf-8",
-                    )?;
-                    state.files.insert(
-                        rel.clone(),
-                        WebDavFileState {
-                            etag,
-                            hash: fnv1a_hex(local_text.as_bytes()),
-                            base_text: local_text.clone(),
-                            remote_id: String::new(),
-                        },
-                    );
-                    dirty_state += 1;
-                    report.uploaded += 1;
+                    let local_hash = fnv1a_hex(local_text.as_bytes());
+                    let deleted_remotely = prev_opt
+                        .as_ref()
+                        .is_some_and(|p| p.remote_id.is_empty() && p.hash == local_hash);
+                    if deleted_remotely {
+                        on_progress(SyncProgressEvent::file(
+                            format!("🗑 {}/{}: {}", idx + 1, total, rel),
+                            idx + 1,
+                            total,
+                        ));
+                        let abs = vault_root.join(&rel);
+                        if abs.exists() {
+                            let _ = fs::remove_file(&abs);
+                        }
+                        state.files.remove(&rel);
+                        dirty_state += 1;
+                        report.deleted += 1;
+                        report.changed_files.push(rel);
+                    } else {
+                        on_progress(SyncProgressEvent::file(
+                            format!("↑ {}/{}: {}", idx + 1, total, rel),
+                            idx + 1,
+                            total,
+                        ));
+                        ensure_remote_parents(backend, &rel, &mut created_dirs);
+                        let etag = backend.put_bytes(
+                            &rel,
+                            local_text.as_bytes(),
+                            "text/plain; charset=utf-8",
+                        )?;
+                        state.files.insert(
+                            rel.clone(),
+                            WebDavFileState {
+                                etag,
+                                hash: local_hash,
+                                base_text: local_text.clone(),
+                                remote_id: String::new(),
+                            },
+                        );
+                        dirty_state += 1;
+                        report.uploaded += 1;
+                    }
                 }
-                // Only exists remotely -> download
+                // Only exists remotely: either new remote file OR locally deleted since last sync!
                 (None, Some(remote_etag)) => {
+                    let deleted_locally_and_remote_unchanged = prev_opt.as_ref().is_some_and(|p| {
+                        p.remote_id.is_empty()
+                            && !p.etag.is_empty()
+                            && !remote_etag.is_empty()
+                            && p.etag == *remote_etag
+                    });
+                    if deleted_locally_and_remote_unchanged {
+                        on_progress(SyncProgressEvent::file(
+                            format!("🗑 {}/{}: {}", idx + 1, total, rel),
+                            idx + 1,
+                            total,
+                        ));
+                        backend.delete(&rel)?;
+                        state.files.remove(&rel);
+                        dirty_state += 1;
+                        report.deleted += 1;
+                        continue;
+                    }
+
                     on_progress(SyncProgressEvent::file(
                         format!("↓ {}/{}: {}", idx + 1, total, rel),
                         idx + 1,
@@ -2101,7 +2205,11 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
                         }
                     }
                 }
-                (None, None) => {}
+                (None, None) => {
+                    if state.files.remove(&rel).is_some() {
+                        dirty_state += 1;
+                    }
+                }
             }
 
             if dirty_state >= WEBDAV_STATE_CHECKPOINT_INTERVAL {
@@ -2127,14 +2235,26 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
     ensure_remote_parents(backend, &device_rel, &mut created_dirs);
     let _ = backend.put_bytes(&device_rel, heartbeat.as_bytes(), "application/json");
 
-    report.summary = format!(
-        "[{}] WebDAV: ↑{} ↓{} ⚡{} ⚠{}",
-        device_name,
-        report.uploaded,
-        report.downloaded,
-        report.auto_merged,
-        report.conflicts.len()
-    );
+    report.summary = if report.deleted > 0 {
+        format!(
+            "[{}] WebDAV: ↑{} ↓{} 🗑{} ⚡{} ⚠{}",
+            device_name,
+            report.uploaded,
+            report.downloaded,
+            report.deleted,
+            report.auto_merged,
+            report.conflicts.len()
+        )
+    } else {
+        format!(
+            "[{}] WebDAV: ↑{} ↓{} ⚡{} ⚠{}",
+            device_name,
+            report.uploaded,
+            report.downloaded,
+            report.auto_merged,
+            report.conflicts.len()
+        )
+    };
     Ok(report)
 }
 
@@ -2690,5 +2810,71 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn webdav_sync_propagates_deletions_and_protects_concurrent_edits() {
+        for e2ee in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "mid_del_sync_{}_{}",
+                e2ee,
+                uuid::Uuid::new_v4()
+            ));
+            let vault_a = root.join("a");
+            let vault_b = root.join("b");
+            fs::create_dir_all(&vault_a).unwrap();
+            fs::create_dir_all(&vault_b).unwrap();
+            fs::write(vault_a.join("delete_me.md"), "# Bye\n").unwrap();
+            fs::write(vault_a.join("edit_wins.md"), "# Original\n").unwrap();
+
+            let cfg = SyncConfig {
+                mode: SyncMode::WebDav,
+                webdav_url: "https://dav.example.com/vault".to_string(),
+                webdav_e2ee: e2ee,
+                webdav_e2ee_passphrase: if e2ee {
+                    "del-secret".to_string()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            };
+            let server = MemoryWebDavBackend::new();
+
+            // Initial sync: both A and B have both files
+            run_webdav_sync_with_backend(&vault_a, &cfg, "Dev-A", &server, &|_| {}).unwrap();
+            run_webdav_sync_with_backend(&vault_b, &cfg, "Dev-B", &server, &|_| {}).unwrap();
+            assert!(vault_b.join("delete_me.md").exists());
+            assert!(vault_b.join("edit_wins.md").exists());
+
+            // 1. Device A deletes `delete_me.md` locally and syncs -> deleted on remote & never resurrected!
+            fs::remove_file(vault_a.join("delete_me.md")).unwrap();
+            let a_del =
+                run_webdav_sync_with_backend(&vault_a, &cfg, "Dev-A", &server, &|_| {}).unwrap();
+            assert_eq!(a_del.deleted, 1);
+            assert_eq!(a_del.downloaded, 0);
+            assert!(!vault_a.join("delete_me.md").exists());
+
+            // Device B syncs -> receives deletion and removes local copy!
+            let b_del =
+                run_webdav_sync_with_backend(&vault_b, &cfg, "Dev-B", &server, &|_| {}).unwrap();
+            assert_eq!(b_del.deleted, 1);
+            assert!(!vault_b.join("delete_me.md").exists());
+            assert!(b_del.changed_files.contains(&"delete_me.md".to_string()));
+
+            // 2. Concurrent delete on A vs edit on B -> edit wins, zero data loss!
+            fs::remove_file(vault_a.join("edit_wins.md")).unwrap();
+            fs::write(vault_b.join("edit_wins.md"), "# Important Edit From B\n").unwrap();
+            run_webdav_sync_with_backend(&vault_b, &cfg, "Dev-B", &server, &|_| {}).unwrap();
+            let a_safe =
+                run_webdav_sync_with_backend(&vault_a, &cfg, "Dev-A", &server, &|_| {}).unwrap();
+            assert_eq!(a_safe.deleted, 0);
+            assert_eq!(a_safe.downloaded, 1);
+            assert_eq!(
+                fs::read_to_string(vault_a.join("edit_wins.md")).unwrap(),
+                "# Important Edit From B\n"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }
