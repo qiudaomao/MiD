@@ -791,8 +791,12 @@ impl MiDWorkspace {
                                     ))
                                     .into_any_element()
                             } else {
+                                let row_group = SharedString::from(format!("file-row-{}", idx));
+                                let pin_group = SharedString::from(format!("pin-btn-{}", idx));
+                                let star_group = SharedString::from(format!("star-btn-{}", idx));
                                 div()
                                     .id(SharedString::from(format!("file-{}", idx)))
+                                    .group(row_group.clone())
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -893,41 +897,61 @@ impl MiDWorkspace {
                                             .flex_shrink_0()
                                             .pl(px(4.0))
                                             .gap(px(2.0))
-                                            .when(is_pinned, |el| {
-                                                el.child(
-                                                    div()
-                                                        .id(SharedString::from(format!("pin-{}", idx)))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .w(px(16.0))
-                                                        .h(px(20.0))
-                                                        .rounded(px(4.0))
-                                                        .hover(|s| s.bg(t.bg_glass_hover))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.toggle_pin_note(&rel_pin, cx);
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(icon(
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("pin-{}", idx)))
+                                                    .group(pin_group.clone())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(16.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .when(!is_pinned, |d| {
+                                                        d.opacity(0.0).group_hover(
+                                                            row_group.clone(),
+                                                            |s| s.opacity(1.0),
+                                                        )
+                                                    })
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.toggle_pin_note(&rel_pin, cx);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        icon(
                                                             Icon::Pin,
                                                             px(11.0),
-                                                            t.accent_primary,
-                                                        )),
-                                                )
-                                            })
+                                                            if is_pinned {
+                                                                t.accent_primary
+                                                            } else {
+                                                                t.text_secondary
+                                                            },
+                                                        )
+                                                        .group_hover(pin_group, |s| {
+                                                            s.text_color(t.accent_primary)
+                                                        }),
+                                                    ),
+                                            )
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!("star-{}", idx)))
+                                                    .group(star_group.clone())
                                                     .flex()
                                                     .items_center()
                                                     .justify_end()
                                                     .w(px(16.0))
                                                     .h(px(20.0))
                                                     .rounded(px(4.0))
-                                                    .hover(|s| s.bg(t.bg_glass_hover))
+                                                    .when(!is_bookmarked, |d| {
+                                                        d.opacity(0.0).group_hover(row_group, |s| {
+                                                            s.opacity(1.0)
+                                                        })
+                                                    })
+                                                    .hover(|s| s.bg(t.bg_hover))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         let added =
@@ -942,19 +966,24 @@ impl MiDWorkspace {
                                                         );
                                                         cx.notify();
                                                     }))
-                                                    .child(icon(
-                                                        if is_bookmarked {
-                                                            Icon::StarFilled
-                                                        } else {
-                                                            Icon::Star
-                                                        },
-                                                        px(11.5),
-                                                        if is_bookmarked {
-                                                            t.tag_important
-                                                        } else {
-                                                            t.border_strong
-                                                        },
-                                                    )),
+                                                    .child(
+                                                        icon(
+                                                            if is_bookmarked {
+                                                                Icon::StarFilled
+                                                            } else {
+                                                                Icon::Star
+                                                            },
+                                                            px(11.5),
+                                                            if is_bookmarked {
+                                                                t.tag_important
+                                                            } else {
+                                                                t.text_secondary
+                                                            },
+                                                        )
+                                                        .group_hover(star_group, |s| {
+                                                            s.text_color(t.tag_important)
+                                                        }),
+                                                    ),
                                             ),
                                     )
                                     .into_any_element()
