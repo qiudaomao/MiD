@@ -104,9 +104,9 @@ fn main() {
                     titlebar: Some(TitlebarOptions {
                         title: Some("MiD".into()),
                         appears_transparent: true,
-                        // Keep y <= 12pt inside macOS's 28pt NSTitlebarView so traffic-light
-                        // circles (16pt frame height) are never bottom-clipped into ovals!
-                        traffic_light_position: Some(point(px(14.0), px(10.0))),
+                        // y = 12pt inside macOS's 28pt NSTitlebarView keeps origin.y = 0pt (12pt circle
+                        // spans y = 2..14pt with zero clipping) and centers at ~18.75pt, matching our 38pt topbar!
+                        traffic_light_position: Some(point(px(14.0), px(12.0))),
                     }),
                     window_background,
                     window_min_size: Some(size(px(900.0), px(600.0))),

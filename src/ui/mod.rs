@@ -5915,7 +5915,7 @@ impl MiDWorkspace {
             .relative()
             .flex()
             .items_center()
-            .h(px(if cfg!(target_os = "macos") { 40.0 } else { 44.0 }))
+            .h(px(if cfg!(target_os = "macos") { 38.0 } else { 44.0 }))
             .when(!cfg!(target_os = "windows"), |el| el.pr(px(10.0)))
             // Full-topbar drag surface underneath interactive controls (fixes Windows dragging everywhere on empty topbar!)
             .child(
