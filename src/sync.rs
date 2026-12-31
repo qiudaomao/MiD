@@ -71,6 +71,51 @@ pub struct SyncReport {
     pub summary: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SyncHistoryEntry {
+    pub timestamp: String,
+    pub mode: String,
+    pub success: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub uploaded: usize,
+    #[serde(default)]
+    pub downloaded: usize,
+    #[serde(default)]
+    pub auto_merged: usize,
+    #[serde(default)]
+    pub conflicts: usize,
+}
+
+const SYNC_HISTORY_MAX_ENTRIES: usize = 30;
+
+fn sync_history_path(vault_root: &Path) -> PathBuf {
+    ensure_mid_dir(vault_root).join("sync-history.local.json")
+}
+
+/// Load machine-local sync history (never synced via WebDAV/Git because of `*.local.json`).
+pub fn load_sync_history(vault_root: &Path) -> Vec<SyncHistoryEntry> {
+    let path = sync_history_path(vault_root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Prepend a sync run record (newest first, capped at 30 entries) and persist locally.
+pub fn append_sync_history(vault_root: &Path, entry: SyncHistoryEntry) -> Vec<SyncHistoryEntry> {
+    let mut history = load_sync_history(vault_root);
+    history.insert(0, entry);
+    if history.len() > SYNC_HISTORY_MAX_ENTRIES {
+        history.truncate(SYNC_HISTORY_MAX_ENTRIES);
+    }
+    let path = sync_history_path(vault_root);
+    if let Ok(json) = serde_json::to_string_pretty(&history) {
+        let _ = fs::write(path, json);
+    }
+    history
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct WebDavSyncState {
     #[serde(default)]
@@ -1800,6 +1845,7 @@ mod tests {
         assert!(is_syncable_note(".mid/chats/20261223-014500-ab12.jsonl"));
         assert!(is_syncable_note("Notes/plan.md"));
         assert!(!is_syncable_note(".mid/sync-state.mbp.json"));
+        assert!(!is_syncable_note(".mid/sync-history.local.json"));
         assert!(!is_syncable_note(".mid/secrets.local.json"));
         assert!(!is_syncable_note(".mid/.gitignore"));
     }

@@ -486,6 +486,16 @@ impl Vault {
         folder_rel: Option<&str>,
         order: FileSortOrder,
     ) -> Result<String, String> {
+        self.create_todo_in_folder_with_tags(folder_rel, &[], order)
+    }
+
+    /// Create a unique `Untitled.todo.md` inside `folder_rel` with built-in timestamps & tags.
+    pub fn create_todo_in_folder_with_tags(
+        &mut self,
+        folder_rel: Option<&str>,
+        extra_tags: &[String],
+        order: FileSortOrder,
+    ) -> Result<String, String> {
         let prefix = folder_rel
             .map(|f| f.trim_matches('/'))
             .filter(|f| !f.is_empty());
@@ -502,15 +512,32 @@ impl Vault {
             n += 1;
         }
         let fname = candidate.rsplit('/').next().unwrap_or(&candidate);
-        let stem = fname.trim_end_matches(".todo.md");
-        let initial = format!("---\ntitle: {}\ntags:\n  - todo\n---\n\n# {}\n\n", stem, stem);
+        let stem = note_stem_from_filename(fname);
+        let mut tags = vec!["todo".to_string()];
+        for tag in extra_tags {
+            let clean = tag.trim().trim_start_matches('#');
+            if !clean.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
+                tags.push(clean.to_string());
+            }
+        }
+        let initial = build_new_note_content(&stem, &tags);
         self.create_note_with_order(&candidate, &initial, order)
     }
 
-    /// Create a unique `Untitled.md` inside `folder_rel` (or vault root if `None`).
+    /// Create a unique `Untitled.md` inside `folder_rel` (or vault root if `None`) with built-in properties.
     pub fn create_note_in_folder(
         &mut self,
         folder_rel: Option<&str>,
+        order: FileSortOrder,
+    ) -> Result<String, String> {
+        self.create_note_in_folder_with_tags(folder_rel, &[], order)
+    }
+
+    /// Create a unique `Untitled.md` inside `folder_rel` with built-in `title`, `created`, `updated`, and optional `tags`.
+    pub fn create_note_in_folder_with_tags(
+        &mut self,
+        folder_rel: Option<&str>,
+        tags: &[String],
         order: FileSortOrder,
     ) -> Result<String, String> {
         let prefix = folder_rel
@@ -529,8 +556,8 @@ impl Vault {
             n += 1;
         }
         let fname = candidate.rsplit('/').next().unwrap_or(&candidate);
-        let stem = fname.trim_end_matches(".md");
-        let initial = format!("# {}\n\n", stem);
+        let stem = note_stem_from_filename(fname);
+        let initial = build_new_note_content(&stem, tags);
         self.create_note_with_order(&candidate, &initial, order)
     }
 
@@ -849,6 +876,7 @@ impl Vault {
         }
 
         let old_abs = self.notes[idx].abs_path.clone();
+        let old_stem = note_stem_from_filename(&self.notes[idx].file_name);
         let new_abs = self.root.join(&new_rel);
         if let Some(parent) = new_abs.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -861,11 +889,23 @@ impl Vault {
             .and_then(|s| s.to_str())
             .unwrap_or(&new_rel)
             .to_string();
-        let new_stem = new_abs
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&new_file_name)
-            .to_string();
+        let new_stem = note_stem_from_filename(&new_file_name);
+
+        // When renaming a Markdown / Todo note whose frontmatter `title:` or opening `# Heading`
+        // still matches the old filename stem (e.g. `Untitled` -> `Meeting Notes`), update them!
+        let mut synced_content: Option<String> = None;
+        if new_kind != NoteKind::PlainText && !new_stem.is_empty() && old_stem != new_stem {
+            if let Ok(disk_text) = fs::read_to_string(&new_abs) {
+                let now_ts = format_now_timestamp();
+                if let Some(updated) =
+                    sync_note_content_on_rename(&disk_text, &old_stem, &new_stem, &now_ts)
+                {
+                    if fs::write(&new_abs, &updated).is_ok() {
+                        synced_content = Some(updated);
+                    }
+                }
+            }
+        }
 
         let old_tags = self.notes[idx].tags.clone();
         let now_secs = system_time_to_secs(Ok(SystemTime::now()));
@@ -876,7 +916,16 @@ impl Vault {
             note.file_name = new_file_name;
             note.kind = new_kind;
             note.modified_secs = now_secs;
-            if note.frontmatter.as_ref().and_then(|f| f.title.as_ref()).is_none() {
+            if let Some(updated) = synced_content {
+                let (fm, _) = split_frontmatter(&updated);
+                note.title = fm
+                    .as_ref()
+                    .and_then(|f| f.title.clone())
+                    .unwrap_or_else(|| new_stem.clone());
+                note.frontmatter = fm.map(Arc::new);
+                note.content = Arc::from(updated.as_str());
+                note.content_loaded = true;
+            } else if note.frontmatter.as_ref().and_then(|f| f.title.as_ref()).is_none() {
                 note.title = new_stem;
             }
         }
@@ -1467,6 +1516,187 @@ fn sort_and_count_tree(
     (total, max_mod, max_cre)
 }
 
+pub fn format_now_timestamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn note_stem_from_filename(file_name: &str) -> String {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".todo.md") && file_name.len() > 8 {
+        return file_name[..file_name.len() - 8].to_string();
+    }
+    if lower.ends_with(".markdown") && file_name.len() > 9 {
+        return file_name[..file_name.len() - 9].to_string();
+    }
+    if let Some(dot) = file_name.rfind('.') {
+        if dot > 0 {
+            return file_name[..dot].to_string();
+        }
+    }
+    file_name.to_string()
+}
+
+fn format_yaml_scalar(value: &str) -> String {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let needs_quote = value.is_empty()
+        || trimmed != value
+        || matches!(
+            lower.as_str(),
+            "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~"
+        )
+        || value.chars().any(|c| {
+            matches!(
+                c,
+                ':' | '#' | '"' | '\'' | '\n' | '\r' | '[' | ']' | '{' | '}' | ',' | '&' | '*'
+                    | '!' | '|' | '>' | '%' | '@' | '`'
+            )
+        })
+        || value.starts_with('-')
+        || value.starts_with('?');
+    if needs_quote {
+        serde_json::to_string(value).unwrap_or_else(|_| format!("\"{}\"", value))
+    } else {
+        value.to_string()
+    }
+}
+
+/// Build the default initial Markdown content for a newly created note with built-in YAML properties
+/// (`title`, `created`, `updated`, and optional `tags`) plus an opening `# <stem>` heading.
+pub fn build_new_note_content(stem: &str, tags: &[String]) -> String {
+    let now = format_now_timestamp();
+    let mut out = String::with_capacity(160);
+    out.push_str("---\n");
+    out.push_str(&format!("title: {}\n", format_yaml_scalar(stem)));
+    out.push_str(&format!("created: {}\n", now));
+    out.push_str(&format!("updated: {}\n", now));
+    let clean_tags: Vec<String> = tags
+        .iter()
+        .map(|t| t.trim().trim_start_matches('#').to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !clean_tags.is_empty() {
+        out.push_str("tags:\n");
+        for tag in &clean_tags {
+            out.push_str(&format!("  - {}\n", format_yaml_scalar(tag)));
+        }
+    }
+    out.push_str("---\n\n");
+    out.push_str(&format!("# {}\n\n", stem));
+    out
+}
+
+/// When renaming a note from `old_stem` to `new_stem`, update frontmatter `title:` (if it still
+/// matches `old_stem` or is empty) and the opening `# <old_stem>` H1 heading, refreshing `updated:`.
+pub fn sync_note_content_on_rename(
+    content: &str,
+    old_stem: &str,
+    new_stem: &str,
+    now_ts: &str,
+) -> Option<String> {
+    if old_stem.eq_ignore_ascii_case(new_stem) || new_stem.trim().is_empty() {
+        return None;
+    }
+    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = content.ends_with('\n');
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut fm_end: Option<usize> = None;
+    if lines[0].trim() == "---" {
+        for (i, line) in lines.iter().enumerate().skip(1) {
+            if line.trim() == "---" || line.trim() == "..." {
+                fm_end = Some(i);
+                break;
+            }
+        }
+    }
+
+    let mut changed = false;
+    let mut updated_line_idx: Option<usize> = None;
+
+    if let Some(end_idx) = fm_end {
+        for (i, line) in lines.iter_mut().enumerate().take(end_idx).skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                if key.eq_ignore_ascii_case("title") {
+                    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                    if val.is_empty() || val.eq_ignore_ascii_case(old_stem.trim()) {
+                        *line = format!("title: {}", format_yaml_scalar(new_stem));
+                        changed = true;
+                    }
+                } else if key.eq_ignore_ascii_case("updated") {
+                    updated_line_idx = Some(i);
+                }
+            }
+        }
+    }
+
+    let body_start = fm_end.map(|i| i + 1).unwrap_or(0);
+    for line in lines.iter_mut().skip(body_start) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            if rest.trim().eq_ignore_ascii_case(old_stem.trim()) {
+                *line = format!("# {}", new_stem);
+                changed = true;
+            }
+        }
+        break;
+    }
+
+    if !changed {
+        return None;
+    }
+    if let Some(idx) = updated_line_idx {
+        lines[idx] = format!("updated: {}", now_ts);
+    }
+
+    let mut out = lines.join(line_ending);
+    if trailing_newline {
+        out.push_str(line_ending);
+    }
+    Some(out)
+}
+
+/// Refresh an existing `updated:` frontmatter line in-place when auto-saving a dirty Markdown note
+/// (skips if the user's cursor is currently sitting on that exact line).
+pub fn touch_updated_in_lines(lines: &mut [String], cursor_row: usize) -> bool {
+    if lines.len() < 3 || lines[0].trim() != "---" {
+        return false;
+    }
+    let mut fm_end = None;
+    for (i, line) in lines.iter().enumerate().skip(1) {
+        if line.trim() == "---" || line.trim() == "..." {
+            fm_end = Some(i);
+            break;
+        }
+    }
+    let Some(end_idx) = fm_end else {
+        return false;
+    };
+    for (i, line) in lines.iter_mut().enumerate().take(end_idx).skip(1) {
+        if i == cursor_row {
+            continue;
+        }
+        if let Some((k, _)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("updated") {
+                let next = format!("updated: {}", format_now_timestamp());
+                if *line != next {
+                    *line = next;
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1599,6 +1829,47 @@ mod tests {
         assert!(is_hidden_by_patterns("_drafts/a.md", "a.md", &patterns));
         assert!(is_hidden_by_patterns("archive/old.md", "old.md", &patterns));
         assert!(!is_hidden_by_patterns("notes/alpha.md", "alpha.md", &patterns));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn new_note_has_builtin_properties_tags_and_rename_syncs_heading() {
+        let tmp = std::env::temp_dir().join(format!("mid_vault_props_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut vault = Vault::open(tmp.clone(), "assets".to_string());
+        let created = vault
+            .create_note_in_folder_with_tags(
+                None,
+                &["project/alpha".to_string()],
+                FileSortOrder::ModifiedDesc,
+            )
+            .unwrap();
+        assert_eq!(created, "Untitled.md");
+        let initial = vault.ensure_note_loaded(&created).unwrap();
+        assert!(initial.contains("title: Untitled"));
+        assert!(initial.contains("created: "));
+        assert!(initial.contains("updated: "));
+        assert!(initial.contains("  - project/alpha"));
+        assert!(initial.contains("# Untitled"));
+        assert!(vault.tags.contains_key("project/alpha"));
+
+        let (renamed, kind) = vault
+            .rename_note(&created, "Architecture Plan.md", FileSortOrder::ModifiedDesc)
+            .unwrap();
+        assert_eq!(renamed, "Architecture Plan.md");
+        assert_eq!(kind, NoteKind::Markdown);
+        let after = fs::read_to_string(tmp.join("Architecture Plan.md")).unwrap();
+        assert!(after.contains("title: Architecture Plan"));
+        assert!(after.contains("# Architecture Plan"));
+        assert!(!after.contains("# Untitled"));
+        assert!(after.contains("  - project/alpha"));
+        assert_eq!(vault.note(&renamed).unwrap().title, "Architecture Plan");
+        assert_eq!(
+            vault.tags.get("project/alpha").map(|v| v.as_slice()),
+            Some(&["Architecture Plan.md".to_string()][..])
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

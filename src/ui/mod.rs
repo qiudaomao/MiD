@@ -30,8 +30,9 @@ use crate::search::{
     build_search_snapshot, fuzzy_score_lower, global_search_snapshot, query_palette,
 };
 use crate::sync::{
-    ConflictChoice, SyncConflict, SyncProgressEvent, decrypt_webdav_to_plaintext_with_progress,
-    resolve_conflict, run_sync_with_progress,
+    ConflictChoice, SyncConflict, SyncHistoryEntry, SyncProgressEvent, append_sync_history,
+    decrypt_webdav_to_plaintext_with_progress, load_sync_history, resolve_conflict,
+    run_sync_with_progress,
 };
 use crate::text_input::TextInputState;
 use crate::theme::{Theme, ThemeMode, ThemePref};
@@ -44,6 +45,7 @@ use crate::updater::{
 };
 use crate::vault::{
     FileSortOrder, FolderNode, NoteKind, Vault, index_notes_batch, is_hidden_by_patterns,
+    touch_updated_in_lines,
 };
 use crate::vim::{VimBuffer, VimCommandResult, VimMode};
 use chrono::Local;
@@ -99,6 +101,7 @@ pub enum ContextMenuTarget {
     SortMenu,
     SidebarFile(String),
     SidebarFolder(String),
+    SidebarTag(String),
     Preview(String),
     Editor(String),
     Tab(usize),
@@ -720,7 +723,12 @@ pub struct MiDWorkspace {
     pub sync_last_summary: Option<String>,
     pub sync_last_error: Option<String>,
     pub sync_logs: Vec<(String, String, bool)>,
+    pub sync_history: Vec<SyncHistoryEntry>,
     pub sync_log_open: bool,
+    pub sync_popover_open: bool,
+    pub sync_btn_hovered: bool,
+    pub sync_popover_hovered: bool,
+    pub sync_popover_gen: u64,
     pub pending_conflicts: Vec<SyncConflict>,
 
     // Right-side AI Chat Sidebar (persisted as JSONL in `<vault>/.mid/chats/*.jsonl`)
@@ -882,6 +890,7 @@ impl MiDWorkspace {
         let initial_webui_username = config.http.webui_username.clone();
         let initial_webui_password = config.http.webui_password.clone();
         let initial_sessions = list_chat_sessions(&vault_path);
+        let initial_sync_history = load_sync_history(&vault_path);
         let (initial_session_id, initial_messages) = if let Some(latest) = initial_sessions.first()
         {
             let msgs = load_chat_session(&vault_path, &latest.id);
@@ -946,10 +955,21 @@ impl MiDWorkspace {
             table_cell_input: TextInputState::default(),
             sync_in_progress: false,
             sync_progress_text: None,
-            sync_last_summary: None,
-            sync_last_error: None,
+            sync_last_summary: initial_sync_history
+                .first()
+                .filter(|e| e.success)
+                .map(|e| e.summary.clone()),
+            sync_last_error: initial_sync_history
+                .first()
+                .filter(|e| !e.success)
+                .map(|e| e.summary.clone()),
             sync_logs: Vec::new(),
+            sync_history: initial_sync_history,
             sync_log_open: false,
+            sync_popover_open: false,
+            sync_btn_hovered: false,
+            sync_popover_hovered: false,
+            sync_popover_gen: 0,
             pending_conflicts: Vec::new(),
             ai_sidebar_open: false,
             ai_anim_progress: 0.0,
@@ -1235,6 +1255,15 @@ impl MiDWorkspace {
                     reveal_in_file_manager(&abs);
                 }
                 7 => self.confirm_delete_folder(folder, window, cx),
+                _ => {}
+            },
+            ContextMenuTarget::SidebarTag(tag) => match chosen {
+                1 => self.create_note_with_tag(&tag, false, cx),
+                2 => self.create_note_with_tag(&tag, true, cx),
+                3 => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(format!("#{}", tag)));
+                    self.notify_toast(format!("Copied #{}", tag), cx);
+                }
                 _ => {}
             },
             ContextMenuTarget::SidebarFile(rel) => match chosen {
@@ -2135,6 +2164,12 @@ impl MiDWorkspace {
             if tab.kind == NoteKind::Todo || !tab.buffer.dirty {
                 continue;
             }
+            if tab.kind == NoteKind::Markdown
+                && touch_updated_in_lines(&mut tab.buffer.lines, tab.buffer.row)
+            {
+                tab.buffer.version = tab.buffer.version.wrapping_add(1);
+                tab.cached_meta_version = 0;
+            }
             let content = tab.buffer.to_text();
             if self.vault.update_note_content(&tab.rel_path, content).is_ok() {
                 tab.buffer.dirty = false;
@@ -2172,6 +2207,50 @@ impl MiDWorkspace {
             self.trigger_sync(cx);
         } else {
             self.notify_toast(self.tr("editor.autosaved"), cx);
+        }
+    }
+
+    pub fn update_sync_popover_hover(
+        &mut self,
+        btn_hovered: Option<bool>,
+        pop_hovered: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(h) = btn_hovered {
+            self.sync_btn_hovered = h;
+        }
+        if let Some(h) = pop_hovered {
+            self.sync_popover_hovered = h;
+        }
+        self.sync_popover_gen = self.sync_popover_gen.wrapping_add(1);
+        if self.sync_btn_hovered || self.sync_popover_hovered {
+            self.sync_popover_open = true;
+            return;
+        }
+        let gen_id = self.sync_popover_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.sync_popover_gen == gen_id
+                    && !ws.sync_btn_hovered
+                    && !ws.sync_popover_hovered
+                {
+                    ws.sync_popover_open = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_mode_label(&self) -> String {
+        match self.config.sync.mode {
+            SyncMode::Off => "Off".to_string(),
+            SyncMode::WebDav if self.config.sync.webdav_e2ee => "WebDAV E2EE".to_string(),
+            SyncMode::WebDav => "WebDAV".to_string(),
+            SyncMode::Git => "Git".to_string(),
         }
     }
 
@@ -2287,6 +2366,17 @@ impl MiDWorkspace {
                         ws.sync_last_error = None;
                         ws.sync_last_summary = Some(report.summary.clone());
                         ws.push_sync_log(format!("✓ {}", report.summary), false);
+                        let history_entry = SyncHistoryEntry {
+                            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                            mode: ws.sync_mode_label(),
+                            success: true,
+                            summary: report.summary.clone(),
+                            uploaded: report.uploaded,
+                            downloaded: report.downloaded,
+                            auto_merged: report.auto_merged,
+                            conflicts: report.conflicts.len(),
+                        };
+                        ws.sync_history = append_sync_history(&ws.vault.root, history_entry);
                         if !report.conflicts.is_empty() {
                             ws.pending_conflicts = report.conflicts;
                             let msg = format!(
@@ -2303,6 +2393,17 @@ impl MiDWorkspace {
                     Err(err) => {
                         ws.sync_last_error = Some(err.clone());
                         ws.push_sync_log(format!("✕ {}", err), true);
+                        let history_entry = SyncHistoryEntry {
+                            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                            mode: ws.sync_mode_label(),
+                            success: false,
+                            summary: err.clone(),
+                            uploaded: 0,
+                            downloaded: 0,
+                            auto_merged: 0,
+                            conflicts: 0,
+                        };
+                        ws.sync_history = append_sync_history(&ws.vault.root, history_entry);
                         ws.notify_toast(err, cx);
                     }
                 }
@@ -2404,11 +2505,33 @@ impl MiDWorkspace {
                         ws.sync_last_error = None;
                         ws.sync_last_summary = Some(report.summary.clone());
                         ws.push_sync_log(format!("✓ {}", report.summary), false);
+                        let history_entry = SyncHistoryEntry {
+                            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                            mode: "WebDAV Decrypt".to_string(),
+                            success: true,
+                            summary: report.summary.clone(),
+                            uploaded: report.uploaded,
+                            downloaded: report.downloaded,
+                            auto_merged: report.auto_merged,
+                            conflicts: report.conflicts.len(),
+                        };
+                        ws.sync_history = append_sync_history(&ws.vault.root, history_entry);
                         ws.notify_toast(report.summary, cx);
                     }
                     Err(err) => {
                         ws.sync_last_error = Some(err.clone());
                         ws.push_sync_log(format!("✕ {}", err), true);
+                        let history_entry = SyncHistoryEntry {
+                            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                            mode: "WebDAV Decrypt".to_string(),
+                            success: false,
+                            summary: err.clone(),
+                            uploaded: 0,
+                            downloaded: 0,
+                            auto_merged: 0,
+                            conflicts: 0,
+                        };
+                        ws.sync_history = append_sync_history(&ws.vault.root, history_entry);
                         ws.notify_toast(err, cx);
                     }
                 }
@@ -3475,6 +3598,18 @@ impl MiDWorkspace {
             self.ai_messages.clear();
         }
         self.ai_history_open = false;
+        self.sync_history = load_sync_history(&path);
+        self.sync_last_summary = self
+            .sync_history
+            .first()
+            .filter(|e| e.success)
+            .map(|e| e.summary.clone());
+        self.sync_last_error = self
+            .sync_history
+            .first()
+            .filter(|e| !e.success)
+            .map(|e| e.summary.clone());
+        self.sync_popover_open = false;
         if let Some(ref srv) = self.http_server {
             srv.state.update_context(
                 path.clone(),
@@ -4034,6 +4169,42 @@ impl MiDWorkspace {
         }
     }
 
+    pub fn create_note_with_tag(
+        &mut self,
+        tag: &str,
+        is_todo: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_tag = tag.trim().trim_start_matches('#').to_string();
+        self.nav = ActiveNav::Notes;
+        self.ensure_sidebar_open();
+        self.sidebar_filter.clear();
+        self.selected_tag = Some(clean_tag.clone());
+
+        let res = if is_todo {
+            self.vault
+                .create_todo_in_folder_with_tags(None, &[clean_tag], self.file_sort)
+        } else {
+            self.vault
+                .create_note_in_folder_with_tags(None, &[clean_tag], self.file_sort)
+        };
+        match res {
+            Ok(created_rel) => {
+                self.sidebar_tab = SidebarTab::Files;
+                self.rebuild_sidebar_rows();
+                self.open_note(&created_rel, None);
+                self.start_renaming(&created_rel);
+                if let Some(row_idx) = self.sidebar_rows.iter().position(|r| {
+                    matches!(r, SidebarRow::File { rel_path, .. } if rel_path == &created_rel)
+                }) {
+                    self.sidebar_scroll_handle
+                        .scroll_to_item(row_idx, ScrollStrategy::Center);
+                }
+            }
+            Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
     /// Enter inline rename mode for an existing sidebar note, pre-selecting the stem while
     /// keeping the extension (`.md`, `.todo.md`, `.txt`, etc.) fully editable.
     pub fn start_renaming(&mut self, rel_path: &str) {
@@ -4137,8 +4308,14 @@ impl MiDWorkspace {
             return;
         }
 
+        self.flush_dirty_tabs_silently();
         match self.vault.rename_note(&old_rel, &new_name, self.file_sort) {
             Ok((new_rel, new_kind)) => {
+                let updated_disk_content = self
+                    .vault
+                    .note(&new_rel)
+                    .filter(|n| n.content_loaded)
+                    .map(|n| n.content.to_string());
                 if self.active_todo_rel.as_deref() == Some(old_rel.as_str()) {
                     if let Some(abs) = self.vault.note(&new_rel).map(|n| n.abs_path.clone()) {
                         self.todos.file_path = abs;
@@ -4149,6 +4326,19 @@ impl MiDWorkspace {
                     if tab.rel_path == old_rel {
                         tab.rel_path = new_rel.clone();
                         tab.kind = new_kind;
+                        if let Some(ref synced) = updated_disk_content {
+                            if tab.buffer.to_text() != *synced {
+                                let prev_row = tab.buffer.row;
+                                let prev_col = tab.buffer.col;
+                                let vim_on = tab.buffer.vim_enabled;
+                                tab.buffer = VimBuffer::from_text(synced, vim_on);
+                                tab.buffer.row =
+                                    prev_row.min(tab.buffer.lines.len().saturating_sub(1));
+                                let line_len = tab.buffer.lines[tab.buffer.row].chars().count();
+                                tab.buffer.col = prev_col.min(line_len);
+                                tab.buffer.dirty = false;
+                            }
+                        }
                         tab.cached_meta_version = 0;
                         tab.cached_blocks_version = 0;
                         if new_kind != NoteKind::Todo {
@@ -4529,6 +4719,39 @@ impl MiDWorkspace {
             pos,
             entries,
             ContextMenuTarget::SidebarFolder(folder),
+            window,
+            cx,
+        );
+    }
+
+    pub fn show_sidebar_tag_context_menu(
+        &mut self,
+        tag: &str,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = tag.trim().trim_start_matches('#').to_string();
+        let entries = vec![
+            NativeMenuEntry::item(
+                1,
+                format!("{} (#{})", self.tr("ctx.new_note_with_tag"), clean),
+                "",
+                true,
+            ),
+            NativeMenuEntry::item(
+                2,
+                format!("{} (#{})", self.tr("ctx.new_todo_with_tag"), clean),
+                "",
+                true,
+            ),
+            NativeMenuEntry::separator(),
+            NativeMenuEntry::item(3, format!("{} #{}", self.tr("ctx.copy_tag"), clean), "", true),
+        ];
+        self.open_context_menu(
+            pos,
+            entries,
+            ContextMenuTarget::SidebarTag(clean),
             window,
             cx,
         );
@@ -8205,6 +8428,274 @@ impl MiDWorkspace {
             .into_any_element()
     }
 
+    /// Floating Sync History hover card anchored directly above the sidebar Sync button.
+    fn render_sync_history_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let syncing = self.sync_in_progress;
+        let mode_label = self.sync_mode_label();
+        let pop_w = 308.0_f32;
+        let pop_left = (self.left_sidebar_width - pop_w + 36.0).max(10.0);
+        let recent: Vec<SyncHistoryEntry> = self.sync_history.iter().take(6).cloned().collect();
+        let progress_msg = self.sync_progress_text.clone();
+
+        div()
+            .id("sync-history-popover-wrap")
+            .occlude()
+            .absolute()
+            .left(px(pop_left))
+            .bottom(px(36.0))
+            .w(px(pop_w))
+            .pb(px(8.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.update_sync_popover_hover(None, Some(*hovered), cx);
+                cx.notify();
+            }))
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(11.0))
+                    .bg(t.bg_canvas)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .bg(t.bg_elevated)
+                            .border_b_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(if syncing {
+                                        icon(Icon::Refresh, px(12.5), t.accent_primary)
+                                            .with_animation(
+                                                "sync-pop-spin",
+                                                Animation::new(Duration::from_millis(900)).repeat(),
+                                                |svg, delta| {
+                                                    svg.with_transformation(Transformation::rotate(
+                                                        percentage(delta),
+                                                    ))
+                                                },
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        icon(
+                                            Icon::Refresh,
+                                            px(12.5),
+                                            if self.sync_last_error.is_some() {
+                                                t.tag_emergency
+                                            } else {
+                                                t.accent_primary
+                                            },
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(self.tr("sync.history_title")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(99.0))
+                                    .bg(t.bg_sidebar)
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_muted)
+                                    .child(mode_label),
+                            ),
+                    )
+                    // Active live progress row when syncing
+                    .when(syncing, |el| {
+                        let msg = progress_msg
+                            .clone()
+                            .unwrap_or_else(|| self.tr("editor.syncing").to_string());
+                        el.child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .bg(t.accent_soft)
+                                .border_b_1()
+                                .border_color(t.border_subtle)
+                                .text_size(px(11.0))
+                                .text_color(t.accent_primary)
+                                .truncate()
+                                .whitespace_nowrap()
+                                .child(msg),
+                        )
+                    })
+                    // History runs list
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .p(px(6.0))
+                            .gap(px(2.0))
+                            .max_h(px(240.0))
+                            .when(recent.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(12.0))
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(t.text_muted)
+                                        .child(self.tr("sync.history_empty")),
+                                )
+                            })
+                            .children(recent.into_iter().enumerate().map(|(idx, entry)| {
+                                let short_ts = if entry.timestamp.len() >= 16 {
+                                    entry.timestamp[5..16].to_string()
+                                } else {
+                                    entry.timestamp.clone()
+                                };
+                                let badge_color = if !entry.success {
+                                    t.tag_emergency
+                                } else if entry.conflicts > 0 {
+                                    t.tag_important
+                                } else {
+                                    t.success
+                                };
+                                let badge_char = if !entry.success {
+                                    "✕"
+                                } else if entry.conflicts > 0 {
+                                    "⚠"
+                                } else {
+                                    "✓"
+                                };
+                                div()
+                                    .id(SharedString::from(format!("sync-pop-item-{}", idx)))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sync_popover_open = false;
+                                        this.sync_log_open = true;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(badge_color)
+                                                            .child(badge_char),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t.text_secondary)
+                                                            .child(entry.mode),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.text_muted)
+                                                    .child(short_ts),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl(px(14.0))
+                                            .text_size(px(11.0))
+                                            .text_color(if entry.success {
+                                                t.text_primary
+                                            } else {
+                                                t.tag_emergency
+                                            })
+                                            .truncate()
+                                            .whitespace_nowrap()
+                                            .child(entry.summary),
+                                    )
+                            })),
+                    )
+                    // Footer with quick Sync Now & View Full Log
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .bg(t.bg_elevated)
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .id("sync-pop-trigger")
+                                    .px(px(8.0))
+                                    .py(px(3.5))
+                                    .rounded(px(6.0))
+                                    .bg(t.accent_soft)
+                                    .hover(|s| s.bg(t.bg_selected))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_sync(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(if syncing {
+                                        self.tr("editor.syncing")
+                                    } else {
+                                        self.tr("editor.sync_now")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("sync-pop-open-log")
+                                    .px(px(6.0))
+                                    .py(px(3.5))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_secondary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sync_popover_open = false;
+                                        this.sync_log_open = true;
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("sync.view_full_log")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Scrollable Sync Activity & Error Log modal (clickable from status bar, sidebar sync button, or Settings).
     fn render_sync_log_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
@@ -8378,6 +8869,93 @@ impl MiDWorkspace {
                             )
                         },
                     )
+                    // Persisted Recent Sync History runs
+                    .when(!self.sync_history.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .mx(px(16.0))
+                                .mt(px(12.0))
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(t.bg_elevated)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_muted)
+                                        .child(self.tr("sync.history_title")),
+                                )
+                                .child(
+                                    div()
+                                        .id("sync-log-history-scroll")
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .max_h(px(112.0))
+                                        .overflow_y_scroll()
+                                        .children(self.sync_history.iter().take(12).map(|entry| {
+                                            let short_ts = if entry.timestamp.len() >= 16 {
+                                                entry.timestamp[5..16].to_string()
+                                            } else {
+                                                entry.timestamp.clone()
+                                            };
+                                            let (icon_ch, icon_col) = if !entry.success {
+                                                ("✕", t.tag_emergency)
+                                            } else if entry.conflicts > 0 {
+                                                ("⚠", t.tag_important)
+                                            } else {
+                                                ("✓", t.success)
+                                            };
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .text_size(px(11.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(icon_col)
+                                                        .child(icon_ch),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_color(t.text_muted)
+                                                        .child(short_ts),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.bg_sidebar)
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.text_secondary)
+                                                        .child(entry.mode.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .whitespace_nowrap()
+                                                        .text_color(if entry.success {
+                                                            t.text_primary
+                                                        } else {
+                                                            t.tag_emergency
+                                                        })
+                                                        .child(entry.summary.clone()),
+                                                )
+                                        })),
+                                ),
+                        )
+                    })
                     // Scrollable activity log (newest first for immediate visibility)
                     .child(
                         div()
@@ -9565,6 +10143,14 @@ impl Render for MiDWorkspace {
                         )
                     })
             })
+            .when(
+                self.sync_popover_open
+                    && self.sidebar_visible
+                    && self.config.sync.mode != SyncMode::Off
+                    && !self.sync_log_open
+                    && !self.settings_open,
+                |el| el.child(self.render_sync_history_popover(cx)),
+            )
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
             })

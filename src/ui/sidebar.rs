@@ -280,7 +280,12 @@ impl MiDWorkspace {
                                             !self.sync_in_progress && self.sync_last_error.is_none(),
                                             |d| d.hover(|s| s.bg(t.bg_glass_hover)),
                                         )
+                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                            this.update_sync_popover_hover(Some(*hovered), None, cx);
+                                            cx.notify();
+                                        }))
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sync_popover_open = false;
                                             if this.sync_in_progress || this.sync_last_error.is_some()
                                             {
                                                 this.sync_log_open = true;
@@ -797,7 +802,19 @@ impl MiDWorkspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .gap(px(2.0));
+            .gap(px(2.0))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(tag) = this.selected_tag.clone() {
+                        this.show_sidebar_tag_context_menu(&tag, ev.position, window, cx);
+                    } else {
+                        this.show_add_menu(ev.position, window, cx);
+                    }
+                    cx.notify();
+                }),
+            );
 
         if let Some((done, total)) = self.index_progress {
             list = list.child(
@@ -815,6 +832,7 @@ impl MiDWorkspace {
         for (tag, files) in tags {
             let selected = self.selected_tag.as_deref() == Some(tag.as_str());
             let tag_click = tag.clone();
+            let tag_ctx = tag.clone();
             let count = files.len();
             let tag_col = t.tag_color(&tag);
 
@@ -851,6 +869,19 @@ impl MiDWorkspace {
                                 }
                                 cx.notify();
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.show_sidebar_tag_context_menu(
+                                        &tag_ctx,
+                                        ev.position,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -878,6 +909,7 @@ impl MiDWorkspace {
                     .when(selected, |el| {
                         el.children(files.into_iter().take(80).map(|rel| {
                             let rel_open = rel.clone();
+                            let rel_ctx = rel.clone();
                             div()
                                 .id(SharedString::from(format!("tag-file-{}-{}", tag, rel)))
                                 .flex()
@@ -895,6 +927,19 @@ impl MiDWorkspace {
                                     this.open_note(&rel_open, None);
                                     cx.notify();
                                 }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.show_sidebar_file_context_menu(
+                                            &rel_ctx,
+                                            ev.position,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(icon(Icon::FileText, px(11.5), t.text_muted))
                                 .child(
                                     div()
