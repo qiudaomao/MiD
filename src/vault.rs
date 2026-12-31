@@ -1104,7 +1104,7 @@ impl Vault {
         }
     }
 
-    pub fn toggle_pin(&mut self, rel_path: &str, order: FileSortOrder) -> bool {
+    pub fn toggle_pin(&mut self, rel_path: &str, _order: FileSortOrder) -> bool {
         let pinned = if self.pins.contains(rel_path) {
             self.pins.remove(rel_path);
             false
@@ -1113,7 +1113,6 @@ impl Vault {
             true
         };
         self.save_pins();
-        self.resort(order);
         pinned
     }
 
@@ -1381,11 +1380,9 @@ fn compare_notes(
     a: &NoteEntry,
     b: &NoteEntry,
     order: FileSortOrder,
-    pins: &BTreeSet<String>,
+    _pins: &BTreeSet<String>,
 ) -> std::cmp::Ordering {
-    let a_pin = pins.contains(&a.rel_path);
-    let b_pin = pins.contains(&b.rel_path);
-    b_pin.cmp(&a_pin).then_with(|| match order {
+    match order {
         FileSortOrder::ModifiedDesc => b
             .modified_secs
             .cmp(&a.modified_secs)
@@ -1398,7 +1395,7 @@ fn compare_notes(
             .then_with(|| cmp_ignore_ascii_case(&a.file_name, &b.file_name)),
         FileSortOrder::NameAsc => cmp_ignore_ascii_case(&a.file_name, &b.file_name)
             .then_with(|| cmp_ignore_ascii_case(&a.rel_path, &b.rel_path)),
-    })
+    }
 }
 
 fn build_folder_tree(
@@ -1838,9 +1835,11 @@ mod tests {
         assert_eq!(txt, "Untitled.txt");
         assert_eq!(vault.note(&txt).unwrap().kind, NoteKind::PlainText);
 
-        // Pin zeta.md -> must sort before alpha.md even in NameAsc order
+        // Pin zeta.md -> persists in `vault.pins` (shown in dedicated Pinned section)
+        // WITHOUT disturbing normal file sorting below (alpha.md stays first in NameAsc)
         assert!(vault.toggle_pin("zeta.md", FileSortOrder::NameAsc));
-        assert_eq!(vault.tree.files.first().map(|s| s.as_str()), Some("zeta.md"));
+        assert!(vault.pins.contains("zeta.md"));
+        assert_eq!(vault.tree.files.first().map(|s| s.as_str()), Some("alpha.md"));
 
         // Persist across reload
         let mut reloaded = Vault::open(tmp.clone(), "assets".to_string());
@@ -1848,7 +1847,7 @@ mod tests {
         assert!(reloaded.pins.contains("zeta.md"));
         assert_eq!(
             reloaded.tree.files.first().map(|s| s.as_str()),
-            Some("zeta.md")
+            Some("alpha.md")
         );
 
         // Wildcard matching
