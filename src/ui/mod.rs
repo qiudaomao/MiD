@@ -5804,7 +5804,7 @@ impl MiDWorkspace {
             .relative()
             .flex()
             .items_center()
-            .h(px(44.0))
+            .h(px(if cfg!(target_os = "macos") { 40.0 } else { 44.0 }))
             .when(!cfg!(target_os = "windows"), |el| el.pr(px(10.0)))
             // Full-topbar drag surface underneath interactive controls (fixes Windows dragging everywhere on empty topbar!)
             .child(
@@ -6240,7 +6240,11 @@ impl MiDWorkspace {
 
     fn render_windows_controls(&self, is_maximized: bool) -> impl IntoElement {
         let t = self.theme;
-        let max_glyph = if is_maximized { "❐" } else { "□" };
+        let max_icon = if is_maximized {
+            Icon::WinRestore
+        } else {
+            Icon::WinMax
+        };
 
         div()
             .flex()
@@ -6254,13 +6258,17 @@ impl MiDWorkspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(44.0))
+                    .w(px(46.0))
                     .h_full()
-                    .text_sm()
                     .text_color(t.text_secondary)
                     .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
                     .window_control_area(WindowControlArea::Min)
-                    .child("─"),
+                    .child(
+                        svg()
+                            .path(Icon::WinMin.path())
+                            .size(px(16.0))
+                            .flex_shrink_0(),
+                    ),
             )
             .child(
                 div()
@@ -6269,13 +6277,17 @@ impl MiDWorkspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(44.0))
+                    .w(px(46.0))
                     .h_full()
-                    .text_xs()
                     .text_color(t.text_secondary)
                     .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
                     .window_control_area(WindowControlArea::Max)
-                    .child(max_glyph),
+                    .child(
+                        svg()
+                            .path(max_icon.path())
+                            .size(px(15.0))
+                            .flex_shrink_0(),
+                    ),
             )
             .child(
                 div()
@@ -6284,13 +6296,17 @@ impl MiDWorkspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(46.0))
+                    .w(px(48.0))
                     .h_full()
-                    .text_sm()
                     .text_color(t.text_secondary)
                     .hover(|s| s.bg(rgb(0xe81123)).text_color(rgb(0xffffff)))
                     .window_control_area(WindowControlArea::Close)
-                    .child("×"),
+                    .child(
+                        svg()
+                            .path(Icon::WinClose.path())
+                            .size(px(16.0))
+                            .flex_shrink_0(),
+                    ),
             )
     }
 

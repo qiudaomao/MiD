@@ -35,6 +35,10 @@ pub enum Icon {
     Refresh,
     Send,
     Table,
+    WinMin,
+    WinMax,
+    WinRestore,
+    WinClose,
 }
 
 impl Icon {
@@ -71,6 +75,10 @@ impl Icon {
             Self::Refresh => "icons/refresh.svg",
             Self::Send => "icons/send.svg",
             Self::Table => "icons/table.svg",
+            Self::WinMin => "icons/win-min.svg",
+            Self::WinMax => "icons/win-max.svg",
+            Self::WinRestore => "icons/win-restore.svg",
+            Self::WinClose => "icons/win-close.svg",
         }
     }
 }
@@ -217,6 +225,19 @@ impl AssetSource for IconAssets {
             "icons/table.svg" => Some(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/></svg>"##,
             ),
+            // Windows caption controls (vector SVGs stay crisp & properly sized at 100%-200%+ HiDPI)
+            "icons/win-min.svg" => Some(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round"><path d="M5 12h14"/></svg>"##,
+            ),
+            "icons/win-max.svg" => Some(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="1.6"/></svg>"##,
+            ),
+            "icons/win-restore.svg" => Some(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="8" width="11.5" height="11.5" rx="1.4"/><path d="M8 8V6.2A1.7 1.7 0 0 1 9.7 4.5h8.1a1.7 1.7 0 0 1 1.7 1.7v8.1a1.7 1.7 0 0 1-1.7 1.7H16"/></svg>"##,
+            ),
+            "icons/win-close.svg" => Some(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></svg>"##,
+            ),
             _ => None,
         };
         Ok(data.map(|s| Cow::Borrowed(s.as_bytes())))
@@ -265,6 +286,10 @@ mod tests {
             Icon::Refresh,
             Icon::Send,
             Icon::Table,
+            Icon::WinMin,
+            Icon::WinMax,
+            Icon::WinRestore,
+            Icon::WinClose,
         ];
         let assets = IconAssets;
         for ic in all {
