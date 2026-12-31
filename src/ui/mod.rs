@@ -271,6 +271,10 @@ pub enum InputFocus {
 
 #[derive(Clone, Debug)]
 pub enum SidebarRow {
+    PinnedHeader {
+        count: usize,
+        collapsed: bool,
+    },
     Folder {
         name: String,
         rel_path: String,
@@ -283,6 +287,7 @@ pub enum SidebarRow {
         file_name: String,
         kind: NoteKind,
         depth: usize,
+        in_pinned_section: bool,
     },
 }
 
@@ -693,6 +698,7 @@ pub struct MiDWorkspace {
     pub prop_edit_val: TextInputState,
 
     pub collapsed_folders: BTreeSet<String>,
+    pub pinned_section_collapsed: bool,
     pub selected_tag: Option<String>,
     pub rename_target: Option<String>,
     pub rename_is_folder: bool,
@@ -935,6 +941,7 @@ impl MiDWorkspace {
             prop_edit_idx: None,
             prop_edit_val: TextInputState::default(),
             collapsed_folders: BTreeSet::new(),
+            pinned_section_collapsed: false,
             selected_tag: None,
             rename_target: None,
             rename_is_folder: false,
@@ -2009,28 +2016,41 @@ impl MiDWorkspace {
     }
 
     /// Rebuild cached flattened sidebar rows for O(visible) `uniform_list` rendering,
-    /// hoisting pinned notes to the very top (above folders) and respecting wildcard hidden patterns.
+    /// placing pinned notes in a dedicated collapsible top section without altering folder tree order.
     pub fn rebuild_sidebar_rows(&mut self) {
         self.sidebar_rows.clear();
         let filter = self.sidebar_filter.text.trim().to_lowercase();
         let hidden = &self.config.hidden_patterns;
         if filter.is_empty() {
-            // 1. Pinned notes always appear at the very top of the sidebar list (above all folders!)
-            for note in &self.vault.notes {
-                if !self.vault.pins.contains(&note.rel_path) {
-                    continue;
-                }
-                if is_hidden_by_patterns(&note.rel_path, &note.file_name, hidden) {
-                    continue;
-                }
-                self.sidebar_rows.push(SidebarRow::File {
-                    rel_path: note.rel_path.clone(),
-                    file_name: note.file_name.clone(),
-                    kind: note.kind,
-                    depth: 0,
+            // 1. Dedicated collapsible "Pinned" section at the very top (never disturbs folder tree order below!)
+            let pinned_notes: Vec<(String, String, NoteKind)> = self
+                .vault
+                .notes
+                .iter()
+                .filter(|note| {
+                    self.vault.pins.contains(&note.rel_path)
+                        && !is_hidden_by_patterns(&note.rel_path, &note.file_name, hidden)
+                })
+                .map(|note| (note.rel_path.clone(), note.file_name.clone(), note.kind))
+                .collect();
+            if !pinned_notes.is_empty() {
+                self.sidebar_rows.push(SidebarRow::PinnedHeader {
+                    count: pinned_notes.len(),
+                    collapsed: self.pinned_section_collapsed,
                 });
+                if !self.pinned_section_collapsed {
+                    for (rel_path, file_name, kind) in pinned_notes {
+                        self.sidebar_rows.push(SidebarRow::File {
+                            rel_path,
+                            file_name,
+                            kind,
+                            depth: 1,
+                            in_pinned_section: true,
+                        });
+                    }
+                }
             }
-            // 2. Remaining folders & unpinned files below
+            // 2. Full folder tree & files below in their normal untouched order
             flatten_folder_node(
                 &self.vault.tree,
                 0,
@@ -2064,6 +2084,7 @@ impl MiDWorkspace {
                     file_name: note.file_name.clone(),
                     kind: note.kind,
                     depth: 0,
+                    in_pinned_section: false,
                 });
             }
         }
@@ -10750,10 +10771,6 @@ fn flatten_folder_node(
         }
     }
     for file_rel in &node.files {
-        if vault.pins.contains(file_rel) {
-            // Already hoisted to the top of the sidebar list above all folders
-            continue;
-        }
         if let Some(note) = vault.note(file_rel) {
             if is_hidden_by_patterns(&note.rel_path, &note.file_name, hidden_patterns) {
                 continue;
@@ -10763,6 +10780,7 @@ fn flatten_folder_node(
                 file_name: note.file_name.clone(),
                 kind: note.kind,
                 depth,
+                in_pinned_section: false,
             });
         }
     }

@@ -486,6 +486,67 @@ impl MiDWorkspace {
                         continue;
                     };
                     let el: AnyElement = match row {
+                        SidebarRow::PinnedHeader { count, collapsed } => {
+                            let chevron = if *collapsed {
+                                Icon::ChevronRight
+                            } else {
+                                Icon::ChevronDown
+                            };
+                            let count = *count;
+                            div()
+                                .id(SharedString::from(format!("pinned-hdr-{}", idx)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .h(px(28.0))
+                                .w_full()
+                                .pl(px(4.0))
+                                .pr(px(8.0))
+                                .rounded(px(7.0))
+                                .hover(|s| s.bg(t.bg_glass_hover))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.accent_primary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pinned_section_collapsed =
+                                        !this.pinned_section_collapsed;
+                                    this.rebuild_sidebar_rows();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(icon(chevron, px(11.0), t.accent_primary))
+                                        .child(icon(Icon::Pin, px(12.5), t.accent_primary))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .whitespace_nowrap()
+                                                .child(this.tr("sidebar.pinned")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .flex_shrink_0()
+                                        .min_w(px(24.0))
+                                        .pl(px(6.0))
+                                        .text_right()
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .child(format!("{}", count)),
+                                )
+                                .into_any_element()
+                        }
                         SidebarRow::Folder {
                             name,
                             rel_path,
@@ -556,7 +617,7 @@ impl MiDWorkspace {
                                     .h(px(28.0))
                                     .w_full()
                                     .pl(pad_left)
-                                    .pr(px(6.0))
+                                    .pr(px(8.0))
                                     .rounded(px(7.0))
                                     .hover(|s| s.bg(t.bg_glass_hover))
                                     .cursor_pointer()
@@ -632,7 +693,13 @@ impl MiDWorkspace {
                                     )
                                     .child(
                                         div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .flex_shrink_0()
+                                            .min_w(px(24.0))
                                             .pl(px(6.0))
+                                            .text_right()
                                             .text_size(px(10.0))
                                             .text_color(t.text_muted)
                                             .child(format!("{}", count)),
@@ -645,9 +712,11 @@ impl MiDWorkspace {
                             file_name,
                             kind,
                             depth,
+                            in_pinned_section,
                         } => {
-                            let is_renaming =
-                                !this.rename_is_folder && rename_rel == Some(rel_path.as_str());
+                            let is_renaming = !*in_pinned_section
+                                && !this.rename_is_folder
+                                && rename_rel == Some(rel_path.as_str());
                             let is_active = active_rel == Some(rel_path.as_str());
                             let is_bookmarked = this.vault.bookmarks.contains(rel_path);
                             let is_pinned = this.vault.pins.contains(rel_path);
@@ -730,7 +799,7 @@ impl MiDWorkspace {
                                     .h(px(28.0))
                                     .w_full()
                                     .pl(pad_left)
-                                    .pr(px(4.0))
+                                    .pr(px(8.0))
                                     .rounded(px(7.0))
                                     .cursor_pointer()
                                     .when(is_active, |el| {
@@ -820,7 +889,10 @@ impl MiDWorkspace {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(1.0))
+                                            .justify_end()
+                                            .flex_shrink_0()
+                                            .pl(px(4.0))
+                                            .gap(px(2.0))
                                             .when(is_pinned, |el| {
                                                 el.child(
                                                     div()
@@ -828,7 +900,7 @@ impl MiDWorkspace {
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .w(px(18.0))
+                                                        .w(px(16.0))
                                                         .h(px(20.0))
                                                         .rounded(px(4.0))
                                                         .hover(|s| s.bg(t.bg_glass_hover))
@@ -851,8 +923,8 @@ impl MiDWorkspace {
                                                     .id(SharedString::from(format!("star-{}", idx)))
                                                     .flex()
                                                     .items_center()
-                                                    .justify_center()
-                                                    .w(px(20.0))
+                                                    .justify_end()
+                                                    .w(px(16.0))
                                                     .h(px(20.0))
                                                     .rounded(px(4.0))
                                                     .hover(|s| s.bg(t.bg_glass_hover))
