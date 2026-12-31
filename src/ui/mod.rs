@@ -115,17 +115,13 @@ pub struct FloatingContextMenu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorMode {
     Edit,
-    Merged,
-    Dual,
     View,
 }
 
 impl EditorMode {
     pub fn cycle(&self) -> Self {
         match self {
-            Self::Edit => Self::Merged,
-            Self::Merged => Self::Dual,
-            Self::Dual => Self::View,
+            Self::Edit => Self::View,
             Self::View => Self::Edit,
         }
     }
@@ -327,8 +323,9 @@ pub struct OpenTab {
     pub cached_raw: String,
     pub cached_image_paths: HashMap<String, Option<PathBuf>>,
     // View/Preview text selection state + live TextLayout registry for hit-testing
+    // Value tuple: (text, TextLayout, separator before this piece when joining multi-block/table selections)
     pub preview_selection: Option<PreviewSelection>,
-    pub preview_layouts: Rc<RefCell<BTreeMap<usize, (String, TextLayout)>>>,
+    pub preview_layouts: Rc<RefCell<BTreeMap<usize, (String, TextLayout, &'static str)>>>,
 }
 
 impl OpenTab {
@@ -390,8 +387,8 @@ impl OpenTab {
         }
         let (start, end) = sel.ordered();
         let layouts = self.preview_layouts.borrow();
-        let mut pieces = Vec::new();
-        for (&bidx, (text, _)) in layouts.range(start.block_idx..=end.block_idx) {
+        let mut out = String::new();
+        for (&bidx, (text, _, sep)) in layouts.range(start.block_idx..=end.block_idx) {
             let len = text.len();
             let s = if bidx == start.block_idx {
                 clamp_char_boundary(text, start.byte_offset)
@@ -404,14 +401,13 @@ impl OpenTab {
                 len
             };
             if s < e {
-                pieces.push(text[s..e].to_string());
+                if !out.is_empty() {
+                    out.push_str(sep);
+                }
+                out.push_str(&text[s..e]);
             }
         }
-        if pieces.is_empty() {
-            None
-        } else {
-            Some(pieces.join("\n\n"))
-        }
+        if out.is_empty() { None } else { Some(out) }
     }
 
     pub fn select_all_preview(&mut self) {
@@ -419,7 +415,7 @@ impl OpenTab {
         let Some((&first_idx, _)) = layouts.iter().next() else {
             return;
         };
-        let Some((&last_idx, (last_text, _))) = layouts.iter().next_back() else {
+        let Some((&last_idx, (last_text, _, _))) = layouts.iter().next_back() else {
             return;
         };
         self.preview_selection = Some(PreviewSelection {
@@ -439,33 +435,63 @@ impl OpenTab {
         if layouts.is_empty() {
             return None;
         }
-        let mut closest: Option<(f32, usize, usize)> = None;
-        for (&bidx, (text, layout)) in layouts.iter() {
+        // 2D hit-test: prioritize exact (x, y) cell hit, then closest horizontal cell in the same
+        // vertical band (essential for multi-column Markdown tables!), then closest (dy, dx).
+        let mut best_in_band: Option<(f32, usize, usize)> = None;
+        let mut closest: Option<(f32, f32, usize, usize)> = None;
+        for (&bidx, (text, layout, _)) in layouts.iter() {
             let bounds = layout.bounds();
             if bounds.size.width <= px(0.0) && bounds.size.height <= px(0.0) {
                 continue;
             }
-            // Exact or vertical-band hit
-            if pos.y >= bounds.top() && pos.y <= bounds.bottom() {
-                let offset = match layout.index_for_position(pos) {
-                    Ok(ix) | Err(ix) => clamp_char_boundary(text, ix),
+            let in_y = pos.y >= bounds.top() && pos.y <= bounds.bottom();
+            let dx = if pos.x < bounds.left() {
+                f32::from(bounds.left() - pos.x)
+            } else if pos.x > bounds.right() {
+                f32::from(pos.x - bounds.right())
+            } else {
+                0.0
+            };
+            if in_y {
+                let offset = if pos.x < bounds.left() {
+                    0
+                } else if pos.x > bounds.right() {
+                    text.len()
+                } else {
+                    match layout.index_for_position(pos) {
+                        Ok(ix) | Err(ix) => clamp_char_boundary(text, ix),
+                    }
                 };
-                return Some(PreviewPos {
-                    block_idx: bidx,
-                    byte_offset: offset,
-                });
+                if dx == 0.0 {
+                    return Some(PreviewPos {
+                        block_idx: bidx,
+                        byte_offset: offset,
+                    });
+                }
+                if best_in_band.is_none_or(|(best_dx, _, _)| dx < best_dx) {
+                    best_in_band = Some((dx, bidx, offset));
+                }
+                continue;
             }
-            let dist = if pos.y < bounds.top() {
+            let dy = if pos.y < bounds.top() {
                 f32::from(bounds.top() - pos.y)
             } else {
                 f32::from(pos.y - bounds.bottom())
             };
             let offset = if pos.y < bounds.top() { 0 } else { text.len() };
-            if closest.is_none_or(|(best_d, _, _)| dist < best_d) {
-                closest = Some((dist, bidx, offset));
+            if closest.is_none_or(|(best_dy, best_dx, _, _)| {
+                dy < best_dy - 0.5 || ((dy - best_dy).abs() <= 0.5 && dx < best_dx)
+            }) {
+                closest = Some((dy, dx, bidx, offset));
             }
         }
-        closest.map(|(_, block_idx, byte_offset)| PreviewPos {
+        if let Some((_, block_idx, byte_offset)) = best_in_band {
+            return Some(PreviewPos {
+                block_idx,
+                byte_offset,
+            });
+        }
+        closest.map(|(_, _, block_idx, byte_offset)| PreviewPos {
             block_idx,
             byte_offset,
         })
@@ -882,7 +908,7 @@ impl MiDWorkspace {
             file_sort: FileSortOrder::ModifiedDesc,
             sidebar_rows: Vec::new(),
             sidebar_scroll_handle: UniformListScrollHandle::new(),
-            editor_mode: EditorMode::Merged,
+            editor_mode: EditorMode::Edit,
             yaml_collapsed: false,
             prop_adding: false,
             prop_new_key: TextInputState::default(),
@@ -1059,7 +1085,7 @@ impl MiDWorkspace {
             self.input_focus = InputFocus::TodoTitle;
         } else {
             self.input_focus = InputFocus::Editor;
-            if matches!(self.editor_mode, EditorMode::Dual | EditorMode::View) {
+            if self.editor_mode == EditorMode::View {
                 let vault = &self.vault;
                 self.tabs[idx].ensure_preview_cache(vault);
             }
@@ -1238,15 +1264,7 @@ impl MiDWorkspace {
                         tab.select_all_preview();
                     }
                 }
-                4 => {
-                    let target_mode = if self.editor_mode == EditorMode::View {
-                        EditorMode::Dual
-                    } else {
-                        EditorMode::View
-                    };
-                    self.set_editor_mode(target_mode);
-                }
-                5 => self.set_editor_mode(EditorMode::Edit),
+                4 => self.set_editor_mode(EditorMode::Edit),
                 10 => self.toggle_pin_note(&rel, cx),
                 6 => {
                     let added = self.vault.toggle_bookmark(&rel);
@@ -1619,12 +1637,15 @@ impl MiDWorkspace {
 
     pub fn hit_test_ai_message(&self, msg_idx: usize, pos: Point<Pixels>) -> Option<PreviewPos> {
         let layouts = self.ai_layouts.borrow();
-        let mut best: Option<(f32, PreviewPos)> = None;
+        let mut best: Option<(f32, f32, PreviewPos)> = None;
         for ((m, b_idx), (text, layout)) in layouts.iter() {
             if *m != msg_idx {
                 continue;
             }
             let bounds = layout.bounds();
+            if bounds.size.width <= px(0.0) && bounds.size.height <= px(0.0) {
+                continue;
+            }
             let dy = if pos.y < bounds.top() {
                 f32::from(bounds.top() - pos.y)
             } else if pos.y > bounds.bottom() {
@@ -1632,21 +1653,36 @@ impl MiDWorkspace {
             } else {
                 0.0
             };
-            let offset = match layout.index_for_position(pos) {
-                Ok(ix) | Err(ix) => clamp_char_boundary(text, ix),
+            let dx = if pos.x < bounds.left() {
+                f32::from(bounds.left() - pos.x)
+            } else if pos.x > bounds.right() {
+                f32::from(pos.x - bounds.right())
+            } else {
+                0.0
+            };
+            let offset = if dy == 0.0 && pos.x < bounds.left() {
+                0
+            } else if dy == 0.0 && pos.x > bounds.right() {
+                text.len()
+            } else {
+                match layout.index_for_position(pos) {
+                    Ok(ix) | Err(ix) => clamp_char_boundary(text, ix),
+                }
             };
             let cand = PreviewPos {
                 block_idx: *b_idx,
                 byte_offset: offset,
             };
-            if dy == 0.0 {
+            if dy == 0.0 && dx == 0.0 {
                 return Some(cand);
             }
-            if best.map(|(d, _)| dy < d).unwrap_or(true) {
-                best = Some((dy, cand));
+            if best.is_none_or(|(bdy, bdx, _)| {
+                dy < bdy - 0.5 || ((dy - bdy).abs() <= 0.5 && dx < bdx)
+            }) {
+                best = Some((dy, dx, cand));
             }
         }
-        best.map(|(_, p)| p)
+        best.map(|(_, _, p)| p)
     }
 
     /// Popup menu for the `+` (Add) button: Note (.md), Plain Text (.txt), Todo Note, or Folder.
@@ -2030,7 +2066,7 @@ impl MiDWorkspace {
     pub fn set_editor_mode(&mut self, mode: EditorMode) {
         self.nav = ActiveNav::Notes;
         self.editor_mode = mode;
-        if mode == EditorMode::Dual || mode == EditorMode::View {
+        if mode == EditorMode::View {
             if let Some(idx) = self.active_tab {
                 let vault = &self.vault;
                 self.tabs[idx].ensure_preview_cache(vault);
@@ -2048,7 +2084,7 @@ impl MiDWorkspace {
         self.tabs[idx].scroll_cursor_into_view();
         self.schedule_auto_save(cx);
 
-        if matches!(self.editor_mode, EditorMode::Edit | EditorMode::Merged) {
+        if self.editor_mode == EditorMode::Edit {
             return;
         }
 
@@ -4173,7 +4209,7 @@ impl MiDWorkspace {
         if self.nav == ActiveNav::Notes {
             let mode = self.editor_mode;
             if let Some(tab) = self.active_tab_mut() {
-                if mode == EditorMode::View || mode == EditorMode::Dual {
+                if mode == EditorMode::View {
                     tab.select_all_preview();
                 } else {
                     tab.buffer.mode = VimMode::Visual;
@@ -4374,17 +4410,7 @@ impl MiDWorkspace {
             NativeMenuEntry::item(2, self.tr("ctx.copy_all"), "", true),
             NativeMenuEntry::item(3, self.tr("ctx.select_all"), "a", true),
             NativeMenuEntry::separator(),
-            NativeMenuEntry::item(
-                4,
-                if self.editor_mode == EditorMode::View {
-                    self.tr("ctx.switch_dual")
-                } else {
-                    self.tr("ctx.switch_view")
-                },
-                "",
-                true,
-            ),
-            NativeMenuEntry::item(5, self.tr("ctx.switch_edit"), "", true),
+            NativeMenuEntry::item(4, self.tr("ctx.switch_edit"), "", true),
             NativeMenuEntry::separator(),
             NativeMenuEntry::item(
                 10,
@@ -4658,7 +4684,6 @@ impl MiDWorkspace {
                     }
                 }
                 PaletteAction::ModeEdit => self.set_editor_mode(EditorMode::Edit),
-                PaletteAction::ModeDual => self.set_editor_mode(EditorMode::Dual),
                 PaletteAction::ModeView => self.set_editor_mode(EditorMode::View),
                 PaletteAction::ToggleVim => self.toggle_vim(cx),
                 PaletteAction::ToggleTheme => self.toggle_theme(),
@@ -5301,11 +5326,11 @@ impl MiDWorkspace {
                         self.save_and_sync(cx);
                         self.close_tab(idx);
                     }
-                    VimCommandResult::SwitchMode("edit") => self.set_editor_mode(EditorMode::Edit),
-                    VimCommandResult::SwitchMode("merged") => {
-                        self.set_editor_mode(EditorMode::Merged)
+                    VimCommandResult::SwitchMode("edit")
+                    | VimCommandResult::SwitchMode("merged")
+                    | VimCommandResult::SwitchMode("dual") => {
+                        self.set_editor_mode(EditorMode::Edit)
                     }
-                    VimCommandResult::SwitchMode("dual") => self.set_editor_mode(EditorMode::Dual),
                     VimCommandResult::SwitchMode("view") => self.set_editor_mode(EditorMode::View),
                     VimCommandResult::SwitchMode(_) => {}
                     VimCommandResult::OpenTodos => self.nav = ActiveNav::Todos,
@@ -5730,13 +5755,6 @@ impl MiDWorkspace {
                             .border_1()
                             .border_color(t.border_glass)
                             .child(self.mode_pill("edit", self.tr("mode.edit"), EditorMode::Edit, cx))
-                            .child(self.mode_pill(
-                                "merged",
-                                self.tr("mode.merged"),
-                                EditorMode::Merged,
-                                cx,
-                            ))
-                            .child(self.mode_pill("dual", self.tr("mode.dual"), EditorMode::Dual, cx))
                             .child(self.mode_pill("view", self.tr("mode.view"), EditorMode::View, cx)),
                     )
                     .child(
@@ -8456,14 +8474,6 @@ impl Render for MiDWorkspace {
                 this.set_editor_mode(EditorMode::Edit);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &actions::ModeMerged, _, cx| {
-                this.set_editor_mode(EditorMode::Merged);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &actions::ModeDual, _, cx| {
-                this.set_editor_mode(EditorMode::Dual);
-                cx.notify();
-            }))
             .on_action(cx.listener(|this, _: &actions::ModeView, _, cx| {
                 this.set_editor_mode(EditorMode::View);
                 cx.notify();
@@ -9085,8 +9095,14 @@ pub fn word_bounds_at(s: &str, byte_idx: usize) -> Range<usize> {
     if s.is_empty() {
         return 0..0;
     }
-    let idx = clamp_char_boundary(s, byte_idx);
+    let mut idx = clamp_char_boundary(s, byte_idx);
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    // If double-clicked past end of text (e.g. table cell right padding), step onto last char
+    if idx == s.len() {
+        if let Some((prev_i, _)) = s.char_indices().next_back() {
+            idx = prev_i;
+        }
+    }
     let mut start = idx;
     for (i, ch) in s[..idx].char_indices().rev() {
         if is_word(ch) {

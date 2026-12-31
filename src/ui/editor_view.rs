@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 const MAX_PREVIEW_BLOCKS: usize = 400;
+const PREVIEW_BLOCK_STRIDE: usize = 65_536;
 
 impl MiDWorkspace {
     pub fn render_editor_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -128,19 +129,11 @@ impl MiDWorkspace {
         let raw_text = &tab.cached_raw;
         let image_paths = &tab.cached_image_paths;
 
-        let effective_mode =
-            if note_kind == NoteKind::PlainText
-                && matches!(self.editor_mode, EditorMode::Dual | EditorMode::Merged)
-            {
-                EditorMode::Edit
-            } else {
-                self.editor_mode
-            };
-
-        // Keep right preview scroll synchronized with left editor scroll in Dual mode
-        if effective_mode == EditorMode::Dual {
-            tab.sync_preview_from_editor_scroll();
-        }
+        let effective_mode = if note_kind == NoteKind::PlainText {
+            EditorMode::Edit
+        } else {
+            self.editor_mode
+        };
 
         div()
             .flex()
@@ -159,36 +152,27 @@ impl MiDWorkspace {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(
-                        matches!(
-                            effective_mode,
-                            EditorMode::Edit | EditorMode::Merged | EditorMode::Dual
-                        ),
-                        |el| {
-                            el.child(self.render_editor_pane(
-                                active_idx,
-                                frontmatter,
-                                effective_mode == EditorMode::Dual,
-                                effective_mode == EditorMode::Merged,
-                                cx,
-                            ))
-                        },
-                    )
-                    .when(
-                        effective_mode == EditorMode::View || effective_mode == EditorMode::Dual,
-                        |el| {
-                            el.child(self.render_preview_pane(
-                                active_idx,
-                                note_kind,
-                                frontmatter,
-                                blocks,
-                                raw_text,
-                                image_paths,
-                                effective_mode == EditorMode::View,
-                                cx,
-                            ))
-                        },
-                    )
+                    .when(effective_mode == EditorMode::Edit, |el| {
+                        el.child(self.render_editor_pane(
+                            active_idx,
+                            frontmatter,
+                            false,
+                            note_kind == NoteKind::Markdown,
+                            cx,
+                        ))
+                    })
+                    .when(effective_mode == EditorMode::View, |el| {
+                        el.child(self.render_preview_pane(
+                            active_idx,
+                            note_kind,
+                            frontmatter,
+                            blocks,
+                            raw_text,
+                            image_paths,
+                            true,
+                            cx,
+                        ))
+                    })
                     .when(self.slash_open, |el| {
                         el.child(self.render_slash_menu(cx))
                     }),
@@ -943,11 +927,49 @@ impl MiDWorkspace {
                             .when(!is_editing, |d| {
                                 d.hover(|s| s.bg(t.bg_hover)).cursor_text()
                             })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.focus_handle.focus(window);
-                                this.start_edit_table_cell(start_row, 0, ci, cx);
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_handle.focus(window);
+                                    if this.table_edit_cell == Some((start_row, 0, ci)) {
+                                        this.input_focus = InputFocus::TableCell;
+                                        if this.table_cell_input.handle_mouse_down(
+                                            event.position,
+                                            event.click_count,
+                                            event.modifiers.shift,
+                                        ) {
+                                            this.text_input_dragging = Some(InputFocus::TableCell);
+                                        } else {
+                                            this.text_input_dragging = None;
+                                        }
+                                    } else {
+                                        this.start_edit_table_cell(start_row, 0, ci, cx);
+                                        if event.click_count >= 2 {
+                                            this.table_cell_input.select_all();
+                                        }
+                                        this.text_input_dragging = None;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_handle.focus(window);
+                                    if this.table_edit_cell != Some((start_row, 0, ci)) {
+                                        this.start_edit_table_cell(start_row, 0, ci, cx);
+                                        this.table_cell_input.select_all();
+                                    }
+                                    this.show_text_input_context_menu(
+                                        InputFocus::TableCell,
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .child(if is_editing {
                                 self.table_cell_input
                                     .render_content("Header", cell_focused, t, px(13.0))
@@ -1026,11 +1048,49 @@ impl MiDWorkspace {
                             .when(!is_editing, |d| {
                                 d.hover(|s| s.bg(t.bg_hover)).cursor_text()
                             })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.focus_handle.focus(window);
-                                this.start_edit_table_cell(start_row, row_in_table, ci, cx);
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_handle.focus(window);
+                                    if this.table_edit_cell == Some((start_row, row_in_table, ci)) {
+                                        this.input_focus = InputFocus::TableCell;
+                                        if this.table_cell_input.handle_mouse_down(
+                                            event.position,
+                                            event.click_count,
+                                            event.modifiers.shift,
+                                        ) {
+                                            this.text_input_dragging = Some(InputFocus::TableCell);
+                                        } else {
+                                            this.text_input_dragging = None;
+                                        }
+                                    } else {
+                                        this.start_edit_table_cell(start_row, row_in_table, ci, cx);
+                                        if event.click_count >= 2 {
+                                            this.table_cell_input.select_all();
+                                        }
+                                        this.text_input_dragging = None;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_handle.focus(window);
+                                    if this.table_edit_cell != Some((start_row, row_in_table, ci)) {
+                                        this.start_edit_table_cell(start_row, row_in_table, ci, cx);
+                                        this.table_cell_input.select_all();
+                                    }
+                                    this.show_text_input_context_menu(
+                                        InputFocus::TableCell,
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .child(if is_editing {
                                 self.table_cell_input
                                     .render_content("...", cell_focused, t, px(13.0))
@@ -2179,8 +2239,20 @@ impl MiDWorkspace {
         base_highlights: Vec<(Range<usize>, HighlightStyle)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.render_selectable_text_with_sep(tab_idx, block_idx, text, base_highlights, "\n\n", cx)
+    }
+
+    fn render_selectable_text_with_sep(
+        &self,
+        tab_idx: usize,
+        sel_id: usize,
+        text: String,
+        base_highlights: Vec<(Range<usize>, HighlightStyle)>,
+        join_sep: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme;
-        let sel_range = self.tabs[tab_idx].preview_selection_range_for_block(block_idx, text.len());
+        let sel_range = self.tabs[tab_idx].preview_selection_range_for_block(sel_id, text.len());
         let final_highlights = if let Some(sel) = sel_range {
             merge_selection_highlight(base_highlights, sel, t.selection_bg.into())
         } else {
@@ -2196,7 +2268,7 @@ impl MiDWorkspace {
         self.tabs[tab_idx]
             .preview_layouts
             .borrow_mut()
-            .insert(block_idx, (text, layout_handle.clone()));
+            .insert(sel_id, (text, layout_handle.clone(), join_sep));
 
         div()
             .w_full()
@@ -2205,6 +2277,7 @@ impl MiDWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
                     this.focus_handle.focus(window);
                     let Some(tab) = this.tabs.get_mut(tab_idx) else {
                         return;
@@ -2212,8 +2285,8 @@ impl MiDWorkspace {
                     let raw_text = tab
                         .preview_layouts
                         .borrow()
-                        .get(&block_idx)
-                        .map(|(s, _)| s.clone())
+                        .get(&sel_id)
+                        .map(|(s, _, _)| s.clone())
                         .unwrap_or_default();
                     let offset = match layout_handle.index_for_position(event.position) {
                         Ok(ix) | Err(ix) => clamp_char_boundary(&raw_text, ix),
@@ -2222,11 +2295,11 @@ impl MiDWorkspace {
                     if event.click_count >= 3 {
                         tab.preview_selection = Some(PreviewSelection {
                             anchor: PreviewPos {
-                                block_idx,
+                                block_idx: sel_id,
                                 byte_offset: 0,
                             },
                             head: PreviewPos {
-                                block_idx,
+                                block_idx: sel_id,
                                 byte_offset: raw_text.len(),
                             },
                         });
@@ -2235,11 +2308,11 @@ impl MiDWorkspace {
                         let range = word_bounds_at(&raw_text, offset);
                         tab.preview_selection = Some(PreviewSelection {
                             anchor: PreviewPos {
-                                block_idx,
+                                block_idx: sel_id,
                                 byte_offset: range.start,
                             },
                             head: PreviewPos {
-                                block_idx,
+                                block_idx: sel_id,
                                 byte_offset: range.end,
                             },
                         });
@@ -2249,20 +2322,20 @@ impl MiDWorkspace {
                             .preview_selection
                             .map(|s| s.anchor)
                             .unwrap_or(PreviewPos {
-                                block_idx,
+                                block_idx: sel_id,
                                 byte_offset: offset,
                             });
                         tab.preview_selection = Some(PreviewSelection {
                             anchor,
                             head: PreviewPos {
-                                block_idx,
+                                block_idx: sel_id,
                                 byte_offset: offset,
                             },
                         });
                         this.preview_dragging = true;
                     } else {
                         let pos = PreviewPos {
-                            block_idx,
+                            block_idx: sel_id,
                             byte_offset: offset,
                         };
                         tab.preview_selection = Some(PreviewSelection {
@@ -2286,6 +2359,7 @@ impl MiDWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let base_sel_id = block_idx * PREVIEW_BLOCK_STRIDE;
 
         match block {
             MdBlock::Heading { level, text } => {
@@ -2309,11 +2383,11 @@ impl MiDWorkspace {
                     3 => d.text_lg(),
                     _ => d.text_base(),
                 };
-                d.child(self.render_selectable_text(tab_idx, block_idx, text.clone(), Vec::new(), cx))
+                d.child(self.render_selectable_text(tab_idx, base_sel_id, text.clone(), Vec::new(), cx))
                     .into_any_element()
             }
             MdBlock::Paragraph(inlines) => {
-                self.render_inlines(tab_idx, block_idx, inlines, false, cx)
+                self.render_inlines(tab_idx, base_sel_id, inlines, false, cx)
             }
             MdBlock::ListItem {
                 depth,
@@ -2399,7 +2473,7 @@ impl MiDWorkspace {
                             .min_w_0()
                             .child(self.render_inlines(
                                 tab_idx,
-                                block_idx,
+                                base_sel_id,
                                 inlines,
                                 checked == &Some(true),
                                 cx,
@@ -2474,7 +2548,7 @@ impl MiDWorkspace {
                             .text_color(t.text_primary)
                             .child(self.render_selectable_text(
                                 tab_idx,
-                                block_idx,
+                                base_sel_id,
                                 code_trimmed,
                                 Vec::new(),
                                 cx,
@@ -2498,7 +2572,7 @@ impl MiDWorkspace {
                 .text_color(t.accent_primary)
                 .child(self.render_selectable_text(
                     tab_idx,
-                    block_idx,
+                    base_sel_id,
                     pretty_math_text(tex),
                     Vec::new(),
                     cx,
@@ -2517,57 +2591,107 @@ impl MiDWorkspace {
                 .text_sm()
                 .italic()
                 .text_color(t.text_secondary)
-                .child(self.render_selectable_text(tab_idx, block_idx, text.clone(), Vec::new(), cx))
+                .child(self.render_selectable_text(tab_idx, base_sel_id, text.clone(), Vec::new(), cx))
                 .into_any_element(),
-            MdBlock::Table { headers, rows } => div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .rounded(px(9.0))
-                .border_1()
-                .border_color(t.border_subtle)
-                .overflow_hidden()
-                .when(!headers.is_empty(), |el| {
-                    el.child(
+            MdBlock::Table { headers, rows } => {
+                let cols = headers
+                    .len()
+                    .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+                    .max(1);
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .overflow_hidden()
+                    .when(!headers.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .bg(t.bg_elevated)
+                                .border_b_1()
+                                .border_color(t.border_strong)
+                                .children(headers.iter().enumerate().map(|(ci, h)| {
+                                    let cell_id = base_sel_id + ci;
+                                    let sep = if ci == 0 { "\n\n" } else { "\t" };
+                                    let cell_el: AnyElement = if h.is_empty() {
+                                        div().child(" ").into_any_element()
+                                    } else {
+                                        self.render_selectable_text_with_sep(
+                                            tab_idx,
+                                            cell_id,
+                                            h.clone(),
+                                            Vec::new(),
+                                            sep,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    };
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(10.0))
+                                        .py(px(6.5))
+                                        .when(ci > 0, |d| {
+                                            d.border_l_1().border_color(t.border_subtle)
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(cell_el)
+                                })),
+                        )
+                    })
+                    .children(rows.iter().enumerate().map(|(ri, row)| {
                         div()
                             .flex()
                             .w_full()
-                            .bg(t.bg_elevated)
+                            .when(ri % 2 == 1, |d| d.bg(t.bg_sidebar))
                             .border_b_1()
-                            .border_color(t.border_strong)
-                            .children(headers.iter().map(|h| {
+                            .border_color(t.border_subtle)
+                            .children(row.iter().enumerate().map(|(ci, cell)| {
+                                let cell_id = base_sel_id + (ri + 1) * cols + ci;
+                                let sep = if ci == 0 {
+                                    if headers.is_empty() && ri == 0 {
+                                        "\n\n"
+                                    } else {
+                                        "\n"
+                                    }
+                                } else {
+                                    "\t"
+                                };
+                                let cell_el: AnyElement = if cell.is_empty() {
+                                    div().child(" ").into_any_element()
+                                } else {
+                                    self.render_selectable_text_with_sep(
+                                        tab_idx,
+                                        cell_id,
+                                        cell.clone(),
+                                        Vec::new(),
+                                        sep,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                };
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .px(px(10.0))
-                                    .py(px(6.5))
+                                    .py(px(6.0))
+                                    .when(ci > 0, |d| {
+                                        d.border_l_1().border_color(t.border_subtle)
+                                    })
                                     .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child(h.clone())
-                            })),
-                    )
-                })
-                .children(rows.iter().enumerate().map(|(ri, row)| {
-                    div()
-                        .flex()
-                        .w_full()
-                        .when(ri % 2 == 1, |d| d.bg(t.bg_sidebar))
-                        .border_b_1()
-                        .border_color(t.border_subtle)
-                        .children(row.iter().map(|cell| {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .text_xs()
-                                .text_color(t.text_secondary)
-                                .child(cell.clone())
-                        }))
-                }))
-                .into_any_element(),
+                                    .text_color(t.text_secondary)
+                                    .child(cell_el)
+                            }))
+                    }))
+                    .into_any_element()
+            }
             MdBlock::Image { alt, path } => {
                 if let Some(Some(resolved)) = image_paths.get(path) {
                     div()
