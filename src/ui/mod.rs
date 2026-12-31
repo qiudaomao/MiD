@@ -2009,12 +2009,28 @@ impl MiDWorkspace {
     }
 
     /// Rebuild cached flattened sidebar rows for O(visible) `uniform_list` rendering,
-    /// respecting user-configured wildcard hidden patterns.
+    /// hoisting pinned notes to the very top (above folders) and respecting wildcard hidden patterns.
     pub fn rebuild_sidebar_rows(&mut self) {
         self.sidebar_rows.clear();
         let filter = self.sidebar_filter.text.trim().to_lowercase();
         let hidden = &self.config.hidden_patterns;
         if filter.is_empty() {
+            // 1. Pinned notes always appear at the very top of the sidebar list (above all folders!)
+            for note in &self.vault.notes {
+                if !self.vault.pins.contains(&note.rel_path) {
+                    continue;
+                }
+                if is_hidden_by_patterns(&note.rel_path, &note.file_name, hidden) {
+                    continue;
+                }
+                self.sidebar_rows.push(SidebarRow::File {
+                    rel_path: note.rel_path.clone(),
+                    file_name: note.file_name.clone(),
+                    kind: note.kind,
+                    depth: 0,
+                });
+            }
+            // 2. Remaining folders & unpinned files below
             flatten_folder_node(
                 &self.vault.tree,
                 0,
@@ -2024,8 +2040,8 @@ impl MiDWorkspace {
                 &mut self.sidebar_rows,
             );
         } else {
-            // Instant fuzzy-filtered flat file list when sidebar filter is active
-            let mut scored: Vec<(i32, usize)> = self
+            // Instant fuzzy-filtered flat file list when sidebar filter is active (pinned first!)
+            let mut scored: Vec<(bool, i32, usize)> = self
                 .vault
                 .notes
                 .iter()
@@ -2034,11 +2050,14 @@ impl MiDWorkspace {
                 .filter_map(|(idx, note)| {
                     let s1 = fuzzy_score_lower(&filter, &note.rel_path);
                     let s2 = fuzzy_score_lower(&filter, &note.title);
-                    s1.into_iter().chain(s2).max().map(|score| (score, idx))
+                    s1.into_iter()
+                        .chain(s2)
+                        .max()
+                        .map(|score| (self.vault.pins.contains(&note.rel_path), score, idx))
                 })
                 .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
-            for (_, idx) in scored {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, _, idx) in scored {
                 let note = &self.vault.notes[idx];
                 self.sidebar_rows.push(SidebarRow::File {
                     rel_path: note.rel_path.clone(),
@@ -10731,6 +10750,10 @@ fn flatten_folder_node(
         }
     }
     for file_rel in &node.files {
+        if vault.pins.contains(file_rel) {
+            // Already hoisted to the top of the sidebar list above all folders
+            continue;
+        }
         if let Some(note) = vault.note(file_rel) {
             if is_hidden_by_patterns(&note.rel_path, &note.file_name, hidden_patterns) {
                 continue;
