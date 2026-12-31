@@ -6318,58 +6318,52 @@ impl MiDWorkspace {
             .child(
                 div()
                     .id("win-min-btn")
+                    .group("win-min")
                     .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
                     .w(px(46.0))
                     .h_full()
-                    .text_color(t.text_secondary)
-                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                    .hover(|s| s.bg(t.bg_hover))
                     .window_control_area(WindowControlArea::Min)
                     .child(
-                        svg()
-                            .path(Icon::WinMin.path())
-                            .size(px(16.0))
-                            .flex_shrink_0(),
+                        icon(Icon::WinMin, px(16.0), t.text_secondary)
+                            .group_hover("win-min", |s| s.text_color(t.text_primary)),
                     ),
             )
             .child(
                 div()
                     .id("win-max-btn")
+                    .group("win-max")
                     .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
                     .w(px(46.0))
                     .h_full()
-                    .text_color(t.text_secondary)
-                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                    .hover(|s| s.bg(t.bg_hover))
                     .window_control_area(WindowControlArea::Max)
                     .child(
-                        svg()
-                            .path(max_icon.path())
-                            .size(px(15.0))
-                            .flex_shrink_0(),
+                        icon(max_icon, px(15.0), t.text_secondary)
+                            .group_hover("win-max", |s| s.text_color(t.text_primary)),
                     ),
             )
             .child(
                 div()
                     .id("win-close-btn")
+                    .group("win-close")
                     .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
                     .w(px(48.0))
                     .h_full()
-                    .text_color(t.text_secondary)
-                    .hover(|s| s.bg(rgb(0xe81123)).text_color(rgb(0xffffff)))
+                    .hover(|s| s.bg(rgb(0xe81123)))
                     .window_control_area(WindowControlArea::Close)
                     .child(
-                        svg()
-                            .path(Icon::WinClose.path())
-                            .size(px(16.0))
-                            .flex_shrink_0(),
+                        icon(Icon::WinClose, px(16.0), t.text_secondary)
+                            .group_hover("win-close", |s| s.text_color(rgb(0xffffff))),
                     ),
             )
     }
