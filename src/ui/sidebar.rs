@@ -9,13 +9,13 @@ use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct DraggedSidebarFile {
-    pub rel_path: String,
-    pub file_name: String,
+    pub rel_paths: Vec<String>,
+    pub label: String,
     pub kind: NoteKind,
 }
 
 struct DraggedFilePreview {
-    file_name: String,
+    label: String,
     kind: NoteKind,
     theme: Theme,
 }
@@ -44,8 +44,15 @@ impl Render for DraggedFilePreview {
             .text_color(t.text_primary)
             .opacity(0.92)
             .child(icon(ic, px(13.0), col))
-            .child(self.file_name.clone())
+            .child(self.label.clone())
     }
+}
+
+fn drag_would_change_folder(dragged: &DraggedSidebarFile, dest: Option<&str>) -> bool {
+    dragged
+        .rel_paths
+        .iter()
+        .any(|p| parent_folder_of(p) != dest)
 }
 
 fn parent_folder_of(rel_path: &str) -> Option<&str> {
@@ -628,14 +635,17 @@ impl MiDWorkspace {
                                         value
                                             .downcast_ref::<DraggedSidebarFile>()
                                             .is_some_and(|d| {
-                                                parent_folder_of(&d.rel_path)
-                                                    != Some(rel_can_drop.as_str())
+                                                drag_would_change_folder(
+                                                    d,
+                                                    Some(rel_can_drop.as_str()),
+                                                )
                                             })
                                     })
                                     .drag_over::<DraggedSidebarFile>(move |style, dragged, _, _| {
-                                        if parent_folder_of(&dragged.rel_path)
-                                            == Some(rel_drag_over.as_str())
-                                        {
+                                        if !drag_would_change_folder(
+                                            dragged,
+                                            Some(rel_drag_over.as_str()),
+                                        ) {
                                             style
                                         } else {
                                             style
@@ -647,8 +657,8 @@ impl MiDWorkspace {
                                     })
                                     .on_drop(cx.listener(
                                         move |this, dragged: &DraggedSidebarFile, _, cx| {
-                                            this.move_note_to_folder(
-                                                &dragged.rel_path,
+                                            this.move_notes_to_folder(
+                                                &dragged.rel_paths,
                                                 Some(&rel_drop),
                                                 cx,
                                             );
@@ -718,6 +728,7 @@ impl MiDWorkspace {
                                 && !this.rename_is_folder
                                 && rename_rel == Some(rel_path.as_str());
                             let is_active = active_rel == Some(rel_path.as_str());
+                            let is_multi_selected = this.selected_files.contains(rel_path);
                             let is_bookmarked = this.vault.bookmarks.contains(rel_path);
                             let is_pinned = this.vault.pins.contains(rel_path);
                             let rel_open = rel_path.clone();
@@ -725,10 +736,22 @@ impl MiDWorkspace {
                             let rel_star = rel_path.clone();
                             let rel_pin = rel_path.clone();
                             let fname = file_name.clone();
-                            let drag_payload = DraggedSidebarFile {
-                                rel_path: rel_path.clone(),
-                                file_name: file_name.clone(),
-                                kind: *kind,
+                            let drag_payload = if is_multi_selected && this.selected_files.len() > 1
+                            {
+                                let paths: Vec<String> =
+                                    this.selected_files.iter().cloned().collect();
+                                let lbl = format!("{} ({})", file_name, paths.len());
+                                DraggedSidebarFile {
+                                    rel_paths: paths,
+                                    label: lbl,
+                                    kind: *kind,
+                                }
+                            } else {
+                                DraggedSidebarFile {
+                                    rel_paths: vec![rel_path.clone()],
+                                    label: file_name.clone(),
+                                    kind: *kind,
+                                }
                             };
                             let target_parent: Option<String> =
                                 parent_folder_of(rel_path).map(|s| s.to_string());
@@ -806,18 +829,25 @@ impl MiDWorkspace {
                                     .pr(px(4.0))
                                     .rounded(px(7.0))
                                     .cursor_pointer()
-                                    .when(is_active, |el| {
+                                    .when(is_multi_selected, |el| {
+                                        el.bg(t.accent_soft)
+                                            .border_1()
+                                            .border_color(t.accent_primary)
+                                            .text_color(t.text_primary)
+                                            .font_weight(FontWeight::MEDIUM)
+                                    })
+                                    .when(!is_multi_selected && is_active, |el| {
                                         el.bg(t.bg_glass_selected)
                                             .text_color(t.text_primary)
                                             .font_weight(FontWeight::MEDIUM)
                                     })
-                                    .when(!is_active, |el| {
+                                    .when(!is_multi_selected && !is_active, |el| {
                                         el.text_color(t.text_secondary)
                                             .hover(|s| s.bg(t.bg_glass_hover).text_color(t.text_primary))
                                     })
                                     .on_drag(drag_payload, move |dragged, _, _, cx| {
                                         let preview = DraggedFilePreview {
-                                            file_name: dragged.file_name.clone(),
+                                            label: dragged.label.clone(),
                                             kind: dragged.kind,
                                             theme: t,
                                         };
@@ -827,14 +857,11 @@ impl MiDWorkspace {
                                         value
                                             .downcast_ref::<DraggedSidebarFile>()
                                             .is_some_and(|d| {
-                                                parent_folder_of(&d.rel_path)
-                                                    != tp_can.as_deref()
+                                                drag_would_change_folder(d, tp_can.as_deref())
                                             })
                                     })
                                     .drag_over::<DraggedSidebarFile>(move |style, dragged, _, _| {
-                                        if parent_folder_of(&dragged.rel_path)
-                                            == tp_over.as_deref()
-                                        {
+                                        if !drag_would_change_folder(dragged, tp_over.as_deref()) {
                                             style
                                         } else {
                                             style
@@ -845,19 +872,20 @@ impl MiDWorkspace {
                                     })
                                     .on_drop(cx.listener(
                                         move |this, dragged: &DraggedSidebarFile, _, cx| {
-                                            this.move_note_to_folder(
-                                                &dragged.rel_path,
+                                            this.move_notes_to_folder(
+                                                &dragged.rel_paths,
                                                 tp_drop.as_deref(),
                                                 cx,
                                             );
                                             cx.notify();
                                         },
                                     ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.rename_target.is_some() {
-                                            this.commit_rename(cx);
-                                        }
-                                        this.open_note(&rel_open, None);
+                                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                        this.handle_sidebar_file_click(
+                                            &rel_open,
+                                            event.modifiers(),
+                                            cx,
+                                        );
                                         cx.notify();
                                     }))
                                     .on_mouse_down(
@@ -1000,6 +1028,8 @@ impl MiDWorkspace {
         .flex_1()
         .size_full();
 
+        let selected_count = self.selected_files.len();
+
         div()
             .id("files-tree-root-drop")
             .flex()
@@ -1011,19 +1041,90 @@ impl MiDWorkspace {
             .can_drop(|value, _, _| {
                 value
                     .downcast_ref::<DraggedSidebarFile>()
-                    .is_some_and(|d| parent_folder_of(&d.rel_path).is_some())
+                    .is_some_and(|d| drag_would_change_folder(d, None))
             })
             .drag_over::<DraggedSidebarFile>(move |style, dragged, _, _| {
-                if parent_folder_of(&dragged.rel_path).is_some() {
+                if drag_would_change_folder(dragged, None) {
                     style.border_1().border_color(t.accent_primary)
                 } else {
                     style
                 }
             })
             .on_drop(cx.listener(|this, dragged: &DraggedSidebarFile, _, cx| {
-                this.move_note_to_folder(&dragged.rel_path, None, cx);
+                this.move_notes_to_folder(&dragged.rel_paths, None, cx);
                 cx.notify();
             }))
+            .when(selected_count > 1, |el| {
+                el.child(
+                    div()
+                        .id("sidebar-multi-bar")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .h(px(28.0))
+                        .mb(px(4.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(t.accent_soft)
+                        .border_1()
+                        .border_color(t.accent_primary)
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.accent_primary)
+                                .child(format!(
+                                    "{} {}",
+                                    selected_count,
+                                    self.tr("sidebar.selected_count")
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("sidebar-multi-delete")
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.tag_emergency)
+                                        .text_color(rgb(0xffffff))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let files: Vec<String> =
+                                                this.selected_files.iter().cloned().collect();
+                                            this.confirm_delete_notes(files, window, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(self.tr("sidebar.delete_selected")),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-multi-clear")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .hover(|s| s.bg(t.bg_hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_files.clear();
+                                            this.selection_anchor = None;
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Close, px(11.0), t.text_secondary)),
+                                ),
+                        ),
+                )
+            })
             .when(dragging, |el| {
                 el.child(
                     div()
@@ -1044,10 +1145,10 @@ impl MiDWorkspace {
                         .can_drop(|value, _, _| {
                             value
                                 .downcast_ref::<DraggedSidebarFile>()
-                                .is_some_and(|d| parent_folder_of(&d.rel_path).is_some())
+                                .is_some_and(|d| drag_would_change_folder(d, None))
                         })
                         .drag_over::<DraggedSidebarFile>(move |style, dragged, _, _| {
-                            if parent_folder_of(&dragged.rel_path).is_some() {
+                            if drag_would_change_folder(dragged, None) {
                                 style
                                     .bg(t.accent_soft)
                                     .border_color(t.accent_primary)
@@ -1057,7 +1158,7 @@ impl MiDWorkspace {
                             }
                         })
                         .on_drop(cx.listener(|this, dragged: &DraggedSidebarFile, _, cx| {
-                            this.move_note_to_folder(&dragged.rel_path, None, cx);
+                            this.move_notes_to_folder(&dragged.rel_paths, None, cx);
                             cx.notify();
                         }))
                         .child(icon(Icon::FolderOpen, px(12.0), t.accent_primary))

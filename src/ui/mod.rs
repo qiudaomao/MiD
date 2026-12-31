@@ -100,6 +100,7 @@ pub enum ContextMenuTarget {
     AddMenu,
     SortMenu,
     SidebarFile(String),
+    SidebarMultiFiles(Vec<String>),
     SidebarFolder(String),
     SidebarTag(String),
     Preview(String),
@@ -699,6 +700,8 @@ pub struct MiDWorkspace {
 
     pub collapsed_folders: BTreeSet<String>,
     pub pinned_section_collapsed: bool,
+    pub selected_files: BTreeSet<String>,
+    pub selection_anchor: Option<String>,
     pub selected_tag: Option<String>,
     pub rename_target: Option<String>,
     pub rename_is_folder: bool,
@@ -942,6 +945,8 @@ impl MiDWorkspace {
             prop_edit_val: TextInputState::default(),
             collapsed_folders: BTreeSet::new(),
             pinned_section_collapsed: false,
+            selected_files: BTreeSet::new(),
+            selection_anchor: None,
             selected_tag: None,
             rename_target: None,
             rename_is_folder: false,
@@ -1301,6 +1306,31 @@ impl MiDWorkspace {
                 6 => self.create_and_rename_note(cx),
                 9 => self.create_txt_in_folder(None, cx),
                 7 => self.confirm_delete_note(rel, window, cx),
+                _ => {}
+            },
+            ContextMenuTarget::SidebarMultiFiles(files) => match chosen {
+                1 => self.confirm_delete_notes(files, window, cx),
+                2 => {
+                    let all_pinned = files.iter().all(|f| self.vault.pins.contains(f));
+                    for f in &files {
+                        let is_p = self.vault.pins.contains(f);
+                        if all_pinned == is_p {
+                            self.vault.toggle_pin(f, self.file_sort);
+                        }
+                    }
+                    self.rebuild_sidebar_rows();
+                    let msg = match (self.effective_language(), all_pinned) {
+                        (Language::Zh, false) => format!("已置顶 {} 篇笔记", files.len()),
+                        (Language::Zh, true) => format!("已取消置顶 {} 篇笔记", files.len()),
+                        (Language::En, false) => format!("Pinned {} notes", files.len()),
+                        (Language::En, true) => format!("Unpinned {} notes", files.len()),
+                    };
+                    self.notify_toast(msg, cx);
+                }
+                3 => {
+                    self.selected_files.clear();
+                    self.selection_anchor = None;
+                }
                 _ => {}
             },
             ContextMenuTarget::Preview(rel) => match chosen {
@@ -3684,6 +3714,8 @@ impl MiDWorkspace {
         self.collapsed_folders.clear();
         self.sidebar_filter.clear();
         self.sidebar_rows.clear();
+        self.selected_files.clear();
+        self.selection_anchor = None;
         self.selected_tag = None;
         self.search_hits.clear();
         self.search_selected_file = None;
@@ -4429,6 +4461,157 @@ impl MiDWorkspace {
         }
     }
 
+    /// Move one or more notes into `dest_folder` (`Some("Dir/Sub")` or `None` for vault root).
+    pub fn move_notes_to_folder(
+        &mut self,
+        rel_paths: &[String],
+        dest_folder: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if rel_paths.len() <= 1 {
+            if let Some(first) = rel_paths.first() {
+                self.move_note_to_folder(first, dest_folder, cx);
+            }
+            return;
+        }
+        if self.rename_target.is_some() {
+            self.commit_rename(cx);
+        }
+        self.flush_dirty_tabs_silently();
+        let mut moved = 0usize;
+        let mut last_err: Option<String> = None;
+        let mut new_selected = BTreeSet::new();
+        for old_rel in rel_paths {
+            match self.vault.move_note_to_folder(old_rel, dest_folder, self.file_sort) {
+                Ok((new_rel, new_kind)) => {
+                    if new_rel != *old_rel {
+                        moved += 1;
+                        if self.active_todo_rel.as_deref() == Some(old_rel.as_str()) {
+                            if let Some(abs) =
+                                self.vault.note(&new_rel).map(|n| n.abs_path.clone())
+                            {
+                                self.todos.file_path = abs;
+                                self.active_todo_rel = Some(new_rel.clone());
+                            }
+                        }
+                        for tab in &mut self.tabs {
+                            if tab.rel_path == *old_rel {
+                                tab.rel_path = new_rel.clone();
+                                tab.kind = new_kind;
+                                tab.cached_meta_version = 0;
+                                tab.cached_blocks_version = 0;
+                                if new_kind != NoteKind::Todo {
+                                    tab.ensure_meta_cache();
+                                    if self.editor_mode != EditorMode::Edit {
+                                        let vault = &self.vault;
+                                        tab.ensure_preview_cache(vault);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    new_selected.insert(new_rel);
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if moved > 0 {
+            if let Some(dir) = dest_folder.map(|d| d.trim_matches('/')).filter(|d| !d.is_empty()) {
+                let mut accum = String::new();
+                for part in dir.split('/') {
+                    if !accum.is_empty() {
+                        accum.push('/');
+                    }
+                    accum.push_str(part);
+                    self.collapsed_folders.remove(&accum);
+                }
+            }
+            self.selected_files = new_selected;
+            self.rebuild_sidebar_rows();
+            let toast = match (
+                self.effective_language(),
+                dest_folder.map(|d| d.trim_matches('/')).filter(|d| !d.is_empty()),
+            ) {
+                (Language::Zh, Some(dir)) => format!("已将 {} 篇笔记移至 {}", moved, dir),
+                (Language::Zh, None) => format!("已将 {} 篇笔记移至根目录", moved),
+                (Language::En, Some(dir)) => format!("Moved {} notes to {}", moved, dir),
+                (Language::En, None) => format!("Moved {} notes to root", moved),
+            };
+            self.notify_toast(toast, cx);
+        } else if let Some(err) = last_err {
+            self.notify_toast(err, cx);
+        }
+    }
+
+    /// Handle left-clicking a file in the sidebar:
+    /// - Plain click: clear multi-selection and open note
+    /// - Cmd+Click (macOS) / Ctrl+Click (Windows/Linux): toggle file in multi-selection
+    /// - Shift+Click: select contiguous range of visible files from anchor to clicked file
+    pub fn handle_sidebar_file_click(
+        &mut self,
+        rel_path: &str,
+        mods: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rename_target.is_some() {
+            self.commit_rename(cx);
+        }
+        let primary = is_primary_mod(&mods);
+        if primary {
+            if self.selected_files.is_empty() {
+                if let Some(seed) = self
+                    .selection_anchor
+                    .clone()
+                    .or_else(|| self.active_tab_ref().map(|t| t.rel_path.clone()))
+                {
+                    if seed != rel_path && self.vault.note(&seed).is_some() {
+                        self.selected_files.insert(seed);
+                    }
+                }
+            }
+            if !self.selected_files.remove(rel_path) {
+                self.selected_files.insert(rel_path.to_string());
+            }
+            self.selection_anchor = Some(rel_path.to_string());
+            return;
+        }
+        if mods.shift {
+            let mut visible_files: Vec<String> = Vec::new();
+            for row in &self.sidebar_rows {
+                if let SidebarRow::File { rel_path: r, .. } = row {
+                    if !visible_files.contains(r) {
+                        visible_files.push(r.clone());
+                    }
+                }
+            }
+            let anchor = self
+                .selection_anchor
+                .clone()
+                .or_else(|| self.active_tab_ref().map(|t| t.rel_path.clone()));
+            if let (Some(a), Some(target_idx)) = (
+                anchor.and_then(|a| visible_files.iter().position(|r| r == &a)),
+                visible_files.iter().position(|r| r == rel_path),
+            ) {
+                let (lo, hi) = if a <= target_idx {
+                    (a, target_idx)
+                } else {
+                    (target_idx, a)
+                };
+                self.selected_files.clear();
+                for r in &visible_files[lo..=hi] {
+                    self.selected_files.insert(r.clone());
+                }
+                return;
+            }
+            self.selected_files.insert(rel_path.to_string());
+            self.selection_anchor = Some(rel_path.to_string());
+            return;
+        }
+        self.selected_files.clear();
+        self.selection_anchor = Some(rel_path.to_string());
+        self.open_note(rel_path, None);
+    }
+
     /// Move a note into `dest_folder` (`Some("Dir/Sub")` or `None` for vault root),
     /// updating any open tabs, active todo file, folder expansion state, and sidebar rows.
     pub fn move_note_to_folder(
@@ -4693,6 +4876,110 @@ impl MiDWorkspace {
     }
 
     /// Show a native OS confirmation alert before moving a note to Trash / deleting it.
+    pub fn confirm_delete_notes(
+        &mut self,
+        rel_paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if rel_paths.is_empty() {
+            return;
+        }
+        if rel_paths.len() == 1 {
+            self.confirm_delete_note(rel_paths[0].clone(), window, cx);
+            return;
+        }
+        let count = rel_paths.len();
+        let preview_names: Vec<&str> = rel_paths
+            .iter()
+            .take(5)
+            .map(|p| p.rsplit('/').next().unwrap_or(p.as_str()))
+            .collect();
+        let suffix = if count > 5 {
+            format!(" … (+{})", count - 5)
+        } else {
+            String::new()
+        };
+        let title = match self.effective_language() {
+            Language::Zh => format!("{} ({} 篇)", self.tr("dialog.delete_multi_title"), count),
+            Language::En => format!("{} ({})", self.tr("dialog.delete_multi_title"), count),
+        };
+        let detail = format!(
+            "{}\n\n{}{}",
+            self.tr("dialog.delete_multi_detail"),
+            preview_names.join(", "),
+            suffix
+        );
+        let answers = [
+            PromptButton::ok(self.tr("dialog.delete_confirm")),
+            PromptButton::cancel(self.tr("dialog.cancel")),
+        ];
+        let receiver = window.prompt(PromptLevel::Warning, &title, Some(&detail), &answers, cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(0) = receiver.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.delete_notes(&rel_paths, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn delete_notes(&mut self, rel_paths: &[String], cx: &mut Context<Self>) {
+        let mut deleted = 0usize;
+        let mut last_err: Option<String> = None;
+        for rel in rel_paths {
+            if self.rename_target.as_deref() == Some(rel.as_str()) {
+                self.cancel_rename();
+            }
+            match self.vault.delete_note(rel, self.file_sort) {
+                Ok(()) => {
+                    deleted += 1;
+                    self.selected_files.remove(rel);
+                    while let Some(pos) = self.tabs.iter().position(|t| t.rel_path == *rel) {
+                        self.close_tab(pos);
+                    }
+                    if self.active_todo_rel.as_deref() == Some(rel.as_str()) {
+                        self.active_todo_rel = None;
+                    }
+                    self.search_hits.retain(|h| h.rel_path != *rel);
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if self.active_todo_rel.is_none() {
+            if let Some(next_todo) = self.vault.todo_files().into_iter().next() {
+                self.activate_todo_file(&next_todo);
+            } else {
+                self.todos.items.clear();
+            }
+        }
+        if self
+            .search_selected_file
+            .as_ref()
+            .is_some_and(|sel| !self.search_hits.iter().any(|h| &h.rel_path == sel))
+        {
+            self.search_selected_file = self.search_hits.first().map(|h| h.rel_path.clone());
+            self.search_selected_idx = 0;
+        }
+        self.selected_files.clear();
+        self.selection_anchor = None;
+        self.rebuild_sidebar_rows();
+        if self.palette_open {
+            self.refresh_palette_results();
+        }
+        if deleted > 0 {
+            let msg = match self.effective_language() {
+                Language::En => format!("Deleted {} notes", deleted),
+                Language::Zh => format!("已删除 {} 篇笔记", deleted),
+            };
+            self.notify_toast(msg, cx);
+        } else if let Some(err) = last_err {
+            self.notify_toast(err, cx);
+        }
+    }
+
     pub fn confirm_delete_note(
         &mut self,
         rel_path: String,
@@ -5009,6 +5296,38 @@ impl MiDWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.selected_files.len() > 1 && self.selected_files.contains(rel_path) {
+            let files: Vec<String> = self.selected_files.iter().cloned().collect();
+            let count = files.len();
+            let all_pinned = files.iter().all(|f| self.vault.pins.contains(f));
+            let del_label = match self.effective_language() {
+                Language::Zh => format!("删除 {} 篇笔记…", count),
+                Language::En => format!("Delete {} Notes…", count),
+            };
+            let pin_label = match (self.effective_language(), all_pinned) {
+                (Language::Zh, false) => format!("置顶 {} 篇笔记", count),
+                (Language::Zh, true) => format!("取消置顶 {} 篇笔记", count),
+                (Language::En, false) => format!("Pin {} Notes", count),
+                (Language::En, true) => format!("Unpin {} Notes", count),
+            };
+            let entries = vec![
+                NativeMenuEntry::item(1, del_label, "", true),
+                NativeMenuEntry::item(2, pin_label, "", true),
+                NativeMenuEntry::separator(),
+                NativeMenuEntry::item(3, self.tr("sidebar.clear_selection"), "", true),
+            ];
+            self.open_context_menu(
+                pos,
+                entries,
+                ContextMenuTarget::SidebarMultiFiles(files),
+                window,
+                cx,
+            );
+            return;
+        }
+        if !self.selected_files.is_empty() && !self.selected_files.contains(rel_path) {
+            self.selected_files.clear();
+        }
         let rel = rel_path.to_string();
         let is_bookmarked = self.vault.bookmarks.contains(rel_path);
         let is_pinned = self.vault.pins.contains(rel_path);
@@ -5333,6 +5652,28 @@ impl MiDWorkspace {
 
         if self.sync_log_open && key == "escape" {
             self.sync_log_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if key == "escape"
+            && !self.selected_files.is_empty()
+            && !self.settings_open
+            && !self.palette_open
+            && !self.search_open
+            && self.todo_edit_id.is_none()
+            && self.pending_conflicts.is_empty()
+            && !self.active_tab_ref().is_some_and(|t| {
+                t.buffer.vim_enabled
+                    && matches!(
+                        t.buffer.mode,
+                        VimMode::Insert | VimMode::Visual | VimMode::Command
+                    )
+            })
+        {
+            self.selected_files.clear();
+            self.selection_anchor = None;
             cx.stop_propagation();
             cx.notify();
             return;

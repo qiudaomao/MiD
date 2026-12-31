@@ -107,6 +107,9 @@ fn tr_en(key: &str) -> &'static str {
         "sidebar.drop_to_root" => "Drop here to move to root",
         "sidebar.moved_to_root" => "Moved to root",
         "sidebar.moved_to" => "Moved to",
+        "sidebar.selected_count" => "selected",
+        "sidebar.delete_selected" => "Delete",
+        "sidebar.clear_selection" => "Clear Selection",
         // Sort
         "sort.modified" => "Latest Modified",
         "sort.created" => "Latest Created",
@@ -350,6 +353,8 @@ fn tr_en(key: &str) -> &'static str {
         // Dialogs
         "dialog.delete_title" => "Delete Note?",
         "dialog.delete_detail" => "This note will be moved to Trash (or deleted from disk).",
+        "dialog.delete_multi_title" => "Delete Selected Notes?",
+        "dialog.delete_multi_detail" => "Selected notes will be moved to Trash (or deleted from disk).",
         "dialog.delete_folder_title" => "Delete Folder?",
         "dialog.delete_folder_detail" => "This folder and all notes inside it will be moved to Trash.",
         "dialog.delete_confirm" => "Delete",
@@ -424,6 +429,9 @@ fn tr_zh(key: &str) -> &'static str {
         "sidebar.drop_to_root" => "拖放到此处移至根目录",
         "sidebar.moved_to_root" => "已移至根目录",
         "sidebar.moved_to" => "已移至",
+        "sidebar.selected_count" => "项已选",
+        "sidebar.delete_selected" => "删除",
+        "sidebar.clear_selection" => "取消多选",
         // Sort
         "sort.modified" => "最新修改",
         "sort.created" => "最新创建",
@@ -667,6 +675,8 @@ fn tr_zh(key: &str) -> &'static str {
         // Dialogs
         "dialog.delete_title" => "确认删除笔记？",
         "dialog.delete_detail" => "该笔记将被移至废纸篓（或从磁盘移除）。",
+        "dialog.delete_multi_title" => "确认删除所选笔记？",
+        "dialog.delete_multi_detail" => "所选笔记将被移至废纸篓（或从磁盘移除）。",
         "dialog.delete_folder_title" => "确认删除文件夹？",
         "dialog.delete_folder_detail" => "该文件夹及其包含的所有笔记将被移至废纸篓。",
         "dialog.delete_confirm" => "删除",
