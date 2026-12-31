@@ -21,7 +21,21 @@ pub fn install_app_icon() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn install_app_icon() {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+    }
+    // Give MiD a dedicated Windows AppUserModelID so Taskbar never falls back to stale
+    // shortcut/class caches from older builds.
+    let app_id: Vec<u16> = "com.qiudaomao.MiD\0".encode_utf16().collect();
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn install_app_icon() {}
 
 /// Install a genuine, unmodified macOS `NSVisualEffectView` (`NSVisualEffectMaterial::Sidebar`,
@@ -167,7 +181,103 @@ pub fn update_vibrancy_appearance(window: &Window, dark_mode: bool, override_dar
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn install_vibrancy(_window: &Window, _dark_mode: bool, _override_dark: Option<bool>) {
+    use std::ffi::c_void;
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x0000_8000;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const GCLP_HICON: i32 = -14;
+    const GCLP_HICONSM: i32 = -34;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn LoadImageW(
+            hinst: *mut c_void,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> *mut c_void;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetClassLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> isize;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn EnumWindows(
+            cb: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+    }
+
+    struct IconCtx {
+        pid: u32,
+        big: isize,
+        small: isize,
+    }
+
+    unsafe extern "system" fn apply_to_own_windows(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let ctx = unsafe { &*(lparam as *const IconCtx) };
+        let mut win_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == ctx.pid {
+                if ctx.big != 0 {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, ctx.big);
+                    SetClassLongPtrW(hwnd, GCLP_HICON, ctx.big);
+                }
+                if ctx.small != 0 {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, ctx.small);
+                    SetClassLongPtrW(hwnd, GCLP_HICONSM, ctx.small);
+                }
+            }
+        }
+        1
+    }
+
+    unsafe {
+        let hmod = GetModuleHandleW(std::ptr::null());
+        if hmod.is_null() {
+            return;
+        }
+        let big_w = GetSystemMetrics(SM_CXICON).max(48);
+        let big_h = GetSystemMetrics(SM_CYICON).max(48);
+        let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+        let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+
+        let hbig = LoadImageW(hmod, 1usize as *const u16, IMAGE_ICON, big_w, big_h, LR_SHARED);
+        let hsmall = LoadImageW(hmod, 1usize as *const u16, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+        if hbig.is_null() && hsmall.is_null() {
+            return;
+        }
+
+        let ctx = IconCtx {
+            pid: GetCurrentProcessId(),
+            big: hbig as isize,
+            small: if hsmall.is_null() {
+                hbig as isize
+            } else {
+                hsmall as isize
+            },
+        };
+        EnumWindows(apply_to_own_windows, (&ctx as *const IconCtx) as isize);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn install_vibrancy(_window: &Window, _dark_mode: bool, _override_dark: Option<bool>) {}
 
 #[cfg(not(target_os = "macos"))]

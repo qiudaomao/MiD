@@ -42,9 +42,9 @@ Source: "..\..\target\release\mid-cli.exe"; DestDir: "{app}"; Flags: ignoreversi
 Source: "..\..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\MiD"; Filename: "{app}\mid.exe"; IconFilename: "{app}\icon.ico"
+Name: "{group}\MiD"; Filename: "{app}\mid.exe"; IconFilename: "{app}\mid.exe"
 Name: "{group}\Uninstall MiD"; Filename: "{uninstallexe}"; IconFilename: "{app}\icon.ico"
-Name: "{autodesktop}\MiD"; Filename: "{app}\mid.exe"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
+Name: "{autodesktop}\MiD"; Filename: "{app}\mid.exe"; IconFilename: "{app}\mid.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\mid.exe"; Description: "{cm:LaunchProgram,MiD}"; Flags: nowait postinstall skipifsilent

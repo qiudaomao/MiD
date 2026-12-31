@@ -540,6 +540,68 @@ impl MiDWorkspace {
                     }
                 }
 
+                // Group each fenced code block (opening ``` .. closing ```) into one seamless code container
+                if is_md
+                    && matches!(
+                        syn,
+                        LineSyntaxKind::CodeFence | LineSyntaxKind::CodeBody
+                    )
+                {
+                    let start_r = r;
+                    let mut code_rows: Vec<AnyElement> = Vec::new();
+                    code_rows.push(self.render_rich_editor_line(
+                        tab_idx,
+                        r,
+                        is_md,
+                        is_focused,
+                        is_merged && is_md,
+                        cursor_color,
+                        cx,
+                    ));
+                    r += 1;
+                    while r < total_lines {
+                        let s = tab
+                            .cached_line_syntax
+                            .get(r)
+                            .copied()
+                            .unwrap_or(LineSyntaxKind::Normal);
+                        if !matches!(s, LineSyntaxKind::CodeFence | LineSyntaxKind::CodeBody) {
+                            break;
+                        }
+                        code_rows.push(self.render_rich_editor_line(
+                            tab_idx,
+                            r,
+                            is_md,
+                            is_focused,
+                            is_merged && is_md,
+                            cursor_color,
+                            cx,
+                        ));
+                        r += 1;
+                        if s == LineSyntaxKind::CodeFence {
+                            break;
+                        }
+                    }
+                    row_items.push(
+                        div()
+                            .id(SharedString::from(format!("merged-code-{}", start_r)))
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .min_w_0()
+                            .my(px(4.0))
+                            .py(px(6.0))
+                            .px(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(t.bg_code)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .children(code_rows)
+                            .into_any_element(),
+                    );
+                    continue;
+                }
+
                 row_items.push(self.render_rich_editor_line(
                     tab_idx,
                     r,
@@ -1444,24 +1506,16 @@ impl MiDWorkspace {
             .w_full()
             .min_w_0()
             .px(px(10.0))
-            .py(px(2.0))
+            .py(px(if is_code { 1.5 } else { 2.0 }))
             .rounded(px(5.0))
             .text_color(base_color)
             .when(is_vis, |el| el.bg(t.soft_bg(t.vim_visual)))
-            .when(is_cur && !is_vis, |el| {
-                el.bg(t.bg_elevated).child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(3.0))
-                        .bottom(px(3.0))
-                        .w(px(2.5))
-                        .rounded(px(2.0))
-                        .bg(cursor_color),
-                )
-            })
-            .when(!is_cur && !is_vis && is_code, |el| {
-                el.bg(t.bg_code).rounded(px(3.0))
+            .when(is_cur && is_focused && !is_vis, |el| {
+                el.bg(if is_code {
+                    t.bg_hover
+                } else {
+                    t.bg_elevated
+                })
             })
             .when(!is_cur && !is_vis && is_math, |el| {
                 el.bg(t.bg_elevated).rounded(px(5.0)).font_family("monospace")
