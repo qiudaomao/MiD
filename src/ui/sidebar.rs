@@ -803,7 +803,7 @@ impl MiDWorkspace {
                                     .h(px(28.0))
                                     .w_full()
                                     .pl(pad_left)
-                                    .pr(px(8.0))
+                                    .pr(px(4.0))
                                     .rounded(px(7.0))
                                     .cursor_pointer()
                                     .when(is_active, |el| {
@@ -904,9 +904,9 @@ impl MiDWorkspace {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .w(px(16.0))
+                                                    .w(px(20.0))
                                                     .h(px(20.0))
-                                                    .rounded(px(4.0))
+                                                    .rounded(px(5.0))
                                                     .when(!is_pinned, |d| {
                                                         d.opacity(0.0).group_hover(
                                                             row_group.clone(),
@@ -924,7 +924,7 @@ impl MiDWorkspace {
                                                     .child(
                                                         icon(
                                                             Icon::Pin,
-                                                            px(11.0),
+                                                            px(11.5),
                                                             if is_pinned {
                                                                 t.accent_primary
                                                             } else {
@@ -942,10 +942,10 @@ impl MiDWorkspace {
                                                     .group(star_group.clone())
                                                     .flex()
                                                     .items_center()
-                                                    .justify_end()
-                                                    .w(px(16.0))
+                                                    .justify_center()
+                                                    .w(px(20.0))
                                                     .h(px(20.0))
-                                                    .rounded(px(4.0))
+                                                    .rounded(px(5.0))
                                                     .when(!is_bookmarked, |d| {
                                                         d.opacity(0.0).group_hover(row_group, |s| {
                                                             s.opacity(1.0)
@@ -973,7 +973,7 @@ impl MiDWorkspace {
                                                             } else {
                                                                 Icon::Star
                                                             },
-                                                            px(11.5),
+                                                            px(12.0),
                                                             if is_bookmarked {
                                                                 t.tag_important
                                                             } else {
