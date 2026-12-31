@@ -276,6 +276,7 @@ fn tr_en(key: &str) -> &'static str {
         "settings.install_update" => "Download & Install",
         "settings.updating" => "Updating…",
         "settings.up_to_date" => "Up to date",
+        "settings.close" => "Close",
         // Conflict Modal
         "conflict.title" => "Sync Conflict Detected",
         "conflict.subtitle" => "Automatic 3-way merge could not resolve overlapping changes. Choose how to resolve:",
@@ -584,6 +585,7 @@ fn tr_zh(key: &str) -> &'static str {
         "settings.install_update" => "下载并更新",
         "settings.updating" => "更新中…",
         "settings.up_to_date" => "已是最新版本",
+        "settings.close" => "关闭",
         // Conflict Modal
         "conflict.title" => "同步冲突处理",
         "conflict.subtitle" => "自动三方合并无法解决重叠修改，请手动选择保留版本：",
