@@ -33,6 +33,34 @@ pub enum ConflictChoice {
     KeepBoth,
 }
 
+#[derive(Clone, Debug)]
+pub struct SyncProgressEvent {
+    pub message: String,
+    pub done: usize,
+    pub total: usize,
+    pub is_error: bool,
+}
+
+impl SyncProgressEvent {
+    pub fn step(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            done: 0,
+            total: 0,
+            is_error: false,
+        }
+    }
+
+    pub fn file(message: impl Into<String>, done: usize, total: usize) -> Self {
+        Self {
+            message: message.into(),
+            done,
+            total,
+            is_error: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SyncReport {
     pub uploaded: usize,
@@ -225,6 +253,16 @@ pub fn run_sync(
     cfg: &SyncConfig,
     device_name: &str,
 ) -> Result<SyncReport, String> {
+    run_sync_with_progress(vault_root, cfg, device_name, &|_| {})
+}
+
+/// Run synchronization while streaming live phase & per-file progress events to `on_progress`.
+pub fn run_sync_with_progress(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+    on_progress: &dyn Fn(SyncProgressEvent),
+) -> Result<SyncReport, String> {
     let dev = if device_name.trim().is_empty() {
         "MiD-Device"
     } else {
@@ -232,8 +270,8 @@ pub fn run_sync(
     };
     match cfg.mode {
         SyncMode::Off => Err("Sync is disabled in Settings".to_string()),
-        SyncMode::WebDav => run_webdav_sync(vault_root, cfg, dev),
-        SyncMode::Git => run_git_sync(vault_root, cfg, dev),
+        SyncMode::WebDav => run_webdav_sync(vault_root, cfg, dev, on_progress),
+        SyncMode::Git => run_git_sync(vault_root, cfg, dev, on_progress),
     }
 }
 
@@ -305,13 +343,22 @@ pub fn decrypt_webdav_to_plaintext(
     cfg: &SyncConfig,
     device_name: &str,
 ) -> Result<SyncReport, String> {
+    decrypt_webdav_to_plaintext_with_progress(vault_root, cfg, device_name, &|_| {})
+}
+
+pub fn decrypt_webdav_to_plaintext_with_progress(
+    vault_root: &Path,
+    cfg: &SyncConfig,
+    device_name: &str,
+    on_progress: &dyn Fn(SyncProgressEvent),
+) -> Result<SyncReport, String> {
     let dev = if device_name.trim().is_empty() {
         "MiD-Device"
     } else {
         device_name.trim()
     };
     let backend = UreqWebDavBackend::new(cfg);
-    decrypt_webdav_to_plaintext_with_backend(vault_root, cfg, dev, &backend)
+    decrypt_webdav_to_plaintext_with_backend(vault_root, cfg, dev, &backend, on_progress)
 }
 
 // =============================================================================
@@ -756,9 +803,10 @@ fn run_webdav_sync(
     vault_root: &Path,
     cfg: &SyncConfig,
     device_name: &str,
+    on_progress: &dyn Fn(SyncProgressEvent),
 ) -> Result<SyncReport, String> {
     let backend = UreqWebDavBackend::new(cfg);
-    run_webdav_sync_with_backend(vault_root, cfg, device_name, &backend)
+    run_webdav_sync_with_backend(vault_root, cfg, device_name, &backend, on_progress)
 }
 
 fn run_webdav_sync_with_backend<B: WebDavBackend>(
@@ -766,7 +814,9 @@ fn run_webdav_sync_with_backend<B: WebDavBackend>(
     cfg: &SyncConfig,
     device_name: &str,
     backend: &B,
+    on_progress: &dyn Fn(SyncProgressEvent),
 ) -> Result<SyncReport, String> {
+    on_progress(SyncProgressEvent::step("Checking WebDAV remote…"));
     // 1. Always inspect `.mid-e2ee/manifest.json` FIRST to prevent split-brain / accidental plaintext leaks!
     let remote_manifest_bytes = backend.get_bytes(E2EE_MANIFEST_PATH)?;
 
@@ -782,7 +832,7 @@ fn run_webdav_sync_with_backend<B: WebDavBackend>(
                 created_by
             ));
         }
-        return run_plaintext_webdav_sync(vault_root, device_name, backend);
+        return run_plaintext_webdav_sync(vault_root, device_name, backend, on_progress);
     }
 
     // Encrypted WebDAV sync (`cfg.webdav_e2ee == true`)
@@ -791,12 +841,13 @@ fn run_webdav_sync_with_backend<B: WebDavBackend>(
     }
 
     match remote_manifest_bytes {
-        None => migrate_and_init_e2ee_webdav(vault_root, cfg, device_name, backend),
+        None => migrate_and_init_e2ee_webdav(vault_root, cfg, device_name, backend, on_progress),
         Some(manifest_bytes) => {
+            on_progress(SyncProgressEvent::step("Unlocking WebDAV E2EE key…"));
             let manifest: E2eeManifest = serde_json::from_slice(&manifest_bytes)
                 .map_err(|e| format!("Corrupted remote E2EE manifest: {}", e))?;
             let keys = E2eeKeys::unlock(&cfg.webdav_e2ee_passphrase, &manifest)?;
-            run_encrypted_webdav_sync(vault_root, device_name, backend, &keys)
+            run_encrypted_webdav_sync(vault_root, device_name, backend, &keys, on_progress)
         }
     }
 }
@@ -811,7 +862,9 @@ fn migrate_and_init_e2ee_webdav<B: WebDavBackend>(
     cfg: &SyncConfig,
     device_name: &str,
     backend: &B,
+    on_progress: &dyn Fn(SyncProgressEvent),
 ) -> Result<SyncReport, String> {
+    on_progress(SyncProgressEvent::step("Scanning remote files for E2EE migration…"));
     let all_legacy = backend.propfind("", "infinity")?;
     let legacy_syncable: BTreeMap<String, String> = all_legacy
         .iter()
@@ -822,7 +875,11 @@ fn migrate_and_init_e2ee_webdav<B: WebDavBackend>(
     // 1a. If remote already has plaintext files, sync/merge them first so zero edits from Device B are lost!
     let mut pre_report = SyncReport::default();
     if !legacy_syncable.is_empty() {
-        pre_report = run_plaintext_webdav_sync(vault_root, device_name, backend)?;
+        on_progress(SyncProgressEvent::step(format!(
+            "Pre-syncing {} legacy plaintext file(s)…",
+            legacy_syncable.len()
+        )));
+        pre_report = run_plaintext_webdav_sync(vault_root, device_name, backend, on_progress)?;
         if !pre_report.conflicts.is_empty() {
             pre_report.summary = format!(
                 "[{}] Resolve {} conflict(s) before enabling E2EE migration",
@@ -834,6 +891,7 @@ fn migrate_and_init_e2ee_webdav<B: WebDavBackend>(
     }
 
     // 1b. Create new E2EE manifest & keys, create `.mid-e2ee/f/`, upload all encrypted files
+    on_progress(SyncProgressEvent::step("Initializing E2EE keys…"));
     let (keys, mut manifest) = E2eeKeys::create_new(&cfg.webdav_e2ee_passphrase, device_name)?;
     let _ = backend.mkcol(E2EE_DIR);
     let _ = backend.mkcol(E2EE_FILES_DIR);
@@ -842,8 +900,14 @@ fn migrate_and_init_e2ee_webdav<B: WebDavBackend>(
     let mut state = load_webdav_state(vault_root, device_name);
     let mut uploaded_rels = BTreeSet::new();
     let mut uploaded_count = 0usize;
+    let total = local_files.len();
 
-    for (rel, local_text) in &local_files {
+    for (idx, (rel, local_text)) in local_files.iter().enumerate() {
+        on_progress(SyncProgressEvent::file(
+            format!("🔒 Encrypting & uploading {}/{}: {}", idx + 1, total, rel),
+            idx + 1,
+            total,
+        ));
         let id = keys.remote_id(rel);
         let blob = keys.encrypt_file(rel, local_text.as_bytes())?;
         let remote_path = keys.remote_rel_path(rel);
@@ -862,12 +926,19 @@ fn migrate_and_init_e2ee_webdav<B: WebDavBackend>(
     }
 
     // 1c. Commit point: upload `.mid-e2ee/manifest.json` AFTER all encrypted files succeeded
+    on_progress(SyncProgressEvent::step("Committing E2EE manifest…"));
     let manifest_json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     backend.put_bytes(E2EE_MANIFEST_PATH, &manifest_json, "application/json")?;
 
     // 1d. Clean up legacy plaintext files that are now safely encrypted on the server
     let mut cleaned = 0usize;
     let mut all_cleaned = true;
+    if !legacy_syncable.is_empty() {
+        on_progress(SyncProgressEvent::step(format!(
+            "Cleaning {} legacy plaintext remote file(s)…",
+            legacy_syncable.len()
+        )));
+    }
     for legacy_rel in legacy_syncable.keys() {
         if uploaded_rels.contains(legacy_rel) {
             if backend.delete(legacy_rel).is_ok() {
@@ -921,10 +992,12 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
     device_name: &str,
     backend: &B,
     keys: &E2eeKeys,
+    on_progress: &dyn Fn(SyncProgressEvent),
 ) -> Result<SyncReport, String> {
     let _ = backend.mkcol(E2EE_DIR);
     let _ = backend.mkcol(E2EE_FILES_DIR);
 
+    on_progress(SyncProgressEvent::step("Scanning encrypted WebDAV remote…"));
     // Single `Depth: 1` PROPFIND on `.mid-e2ee/f/` works on every WebDAV server!
     let raw_remote = backend.propfind(E2EE_FILES_DIR, "1")?;
     let mut remote_ids: BTreeMap<String, String> = BTreeMap::new();
@@ -956,7 +1029,15 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
     all_ids.extend(remote_ids.keys().cloned());
     all_ids.extend(id_to_rel.keys().cloned());
 
-    for id in all_ids {
+    let total = all_ids.len();
+    on_progress(SyncProgressEvent::step(format!(
+        "Comparing {} encrypted item(s) ({} local, {} remote)…",
+        total,
+        local_files.len(),
+        remote_ids.len()
+    )));
+
+    for (idx, id) in all_ids.into_iter().enumerate() {
         let rel_opt = id_to_rel.get(&id).cloned();
         let local_opt = rel_opt.as_ref().and_then(|r| local_files.get(r));
         let remote_etag_opt = remote_ids.get(&id);
@@ -966,6 +1047,11 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
             // Only exists locally -> encrypt & upload
             (Some(local_text), None) => {
                 let rel = rel_opt.unwrap();
+                on_progress(SyncProgressEvent::file(
+                    format!("↑ {}/{}: {}", idx + 1, total, rel),
+                    idx + 1,
+                    total,
+                ));
                 let blob = keys.encrypt_file(&rel, local_text.as_bytes())?;
                 let remote_path = keys.remote_rel_path(&rel);
                 let etag = backend.put_bytes(&remote_path, &blob, "application/octet-stream")?;
@@ -982,6 +1068,11 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
             }
             // Only exists remotely -> download & decrypt to discover original rel_path + content
             (None, Some(remote_etag)) => {
+                on_progress(SyncProgressEvent::file(
+                    format!("↓ {}/{}: decrypting remote item…", idx + 1, total),
+                    idx + 1,
+                    total,
+                ));
                 let remote_path = format!("{}/{}.mide", E2EE_FILES_DIR, id);
                 let Some(blob) = backend.get_bytes(&remote_path)? else {
                     continue;
@@ -1007,12 +1098,24 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
                     },
                 );
                 report.downloaded += 1;
+                on_progress(SyncProgressEvent::file(
+                    format!("↓ {}/{}: {}", idx + 1, total, rel),
+                    idx + 1,
+                    total,
+                ));
                 report.changed_files.push(rel);
             }
             // Exists on both sides
             (Some(local_text), Some(remote_etag)) => {
                 let rel = rel_opt.unwrap();
                 let local_hash = fnv1a_hex(local_text.as_bytes());
+                if (idx + 1) % 50 == 0 {
+                    on_progress(SyncProgressEvent::file(
+                        format!("Checking {}/{}…", idx + 1, total),
+                        idx + 1,
+                        total,
+                    ));
+                }
                 let local_changed = prev_opt
                     .as_ref()
                     .map(|p| p.hash != local_hash)
@@ -1204,7 +1307,9 @@ fn decrypt_webdav_to_plaintext_with_backend<B: WebDavBackend>(
     cfg: &SyncConfig,
     device_name: &str,
     backend: &B,
+    on_progress: &dyn Fn(SyncProgressEvent),
 ) -> Result<SyncReport, String> {
+    on_progress(SyncProgressEvent::step("Checking encrypted WebDAV manifest…"));
     let Some(manifest_bytes) = backend.get_bytes(E2EE_MANIFEST_PATH)? else {
         return Err("Remote WebDAV vault is already in plaintext mode".to_string());
     };
@@ -1213,7 +1318,7 @@ fn decrypt_webdav_to_plaintext_with_backend<B: WebDavBackend>(
     let keys = E2eeKeys::unlock(&cfg.webdav_e2ee_passphrase, &manifest)?;
 
     // 1. Sync latest encrypted changes first so nothing is lost
-    let pre = run_encrypted_webdav_sync(vault_root, device_name, backend, &keys)?;
+    let pre = run_encrypted_webdav_sync(vault_root, device_name, backend, &keys, on_progress)?;
     if !pre.conflicts.is_empty() {
         return Err(format!(
             "Resolve {} conflict(s) before decrypting remote vault back to plaintext",
@@ -1223,10 +1328,16 @@ fn decrypt_webdav_to_plaintext_with_backend<B: WebDavBackend>(
 
     // 2. Upload all local syncable files in plaintext
     let local_files = collect_local_sync_files(vault_root);
+    let total = local_files.len();
     let mut state = WebDavSyncState::default();
     let mut created_dirs = BTreeSet::new();
     let mut uploaded = 0usize;
-    for (rel, local_text) in &local_files {
+    for (idx, (rel, local_text)) in local_files.iter().enumerate() {
+        on_progress(SyncProgressEvent::file(
+            format!("🔓 Uploading plaintext {}/{}: {}", idx + 1, total, rel),
+            idx + 1,
+            total,
+        ));
         ensure_remote_parents(backend, rel, &mut created_dirs);
         let etag = backend.put_bytes(
             rel,
@@ -1246,6 +1357,7 @@ fn decrypt_webdav_to_plaintext_with_backend<B: WebDavBackend>(
     }
 
     // 3. Remove encrypted `.mid-e2ee/` manifest and ciphertext blobs
+    on_progress(SyncProgressEvent::step("Removing encrypted .mid-e2ee/ blobs…"));
     let enc_files = backend.propfind(E2EE_FILES_DIR, "1").unwrap_or_default();
     for enc_path in enc_files.keys() {
         let _ = backend.delete(enc_path);
@@ -1272,7 +1384,9 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
     vault_root: &Path,
     device_name: &str,
     backend: &B,
+    on_progress: &dyn Fn(SyncProgressEvent),
 ) -> Result<SyncReport, String> {
+    on_progress(SyncProgressEvent::step("Scanning WebDAV remote directory…"));
     let raw_remote = backend.propfind("", "infinity")?;
     let remote_files: BTreeMap<String, String> = raw_remote
         .into_iter()
@@ -1287,7 +1401,15 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
     all_paths.extend(local_files.keys().cloned());
     all_paths.extend(remote_files.keys().cloned());
 
-    for rel in all_paths {
+    let total = all_paths.len();
+    on_progress(SyncProgressEvent::step(format!(
+        "Comparing {} file(s) ({} local, {} remote)…",
+        total,
+        local_files.len(),
+        remote_files.len()
+    )));
+
+    for (idx, rel) in all_paths.into_iter().enumerate() {
         let local_opt = local_files.get(&rel);
         let remote_etag_opt = remote_files.get(&rel);
         let prev_opt = state.files.get(&rel).cloned();
@@ -1295,6 +1417,11 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
         match (local_opt, remote_etag_opt) {
             // Only exists locally -> upload
             (Some(local_text), None) => {
+                on_progress(SyncProgressEvent::file(
+                    format!("↑ {}/{}: {}", idx + 1, total, rel),
+                    idx + 1,
+                    total,
+                ));
                 ensure_remote_parents(backend, &rel, &mut created_dirs);
                 let etag = backend.put_bytes(
                     &rel,
@@ -1314,6 +1441,11 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
             }
             // Only exists remotely -> download
             (None, Some(remote_etag)) => {
+                on_progress(SyncProgressEvent::file(
+                    format!("↓ {}/{}: {}", idx + 1, total, rel),
+                    idx + 1,
+                    total,
+                ));
                 let Some(bytes) = backend.get_bytes(&rel)? else {
                     continue;
                 };
@@ -1338,6 +1470,13 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
             // Exists on both sides
             (Some(local_text), Some(remote_etag)) => {
                 let local_hash = fnv1a_hex(local_text.as_bytes());
+                if (idx + 1) % 50 == 0 {
+                    on_progress(SyncProgressEvent::file(
+                        format!("Checking {}/{}…", idx + 1, total),
+                        idx + 1,
+                        total,
+                    ));
+                }
                 let local_changed = prev_opt
                     .as_ref()
                     .map(|p| p.hash != local_hash)
@@ -1507,10 +1646,12 @@ fn run_git_sync(
     vault_root: &Path,
     cfg: &SyncConfig,
     device_name: &str,
+    on_progress: &dyn Fn(SyncProgressEvent),
 ) -> Result<SyncReport, String> {
     let mut report = SyncReport::default();
     let _ = ensure_mid_dir(vault_root);
 
+    on_progress(SyncProgressEvent::step("Checking local Git repository…"));
     // Ensure git repo exists
     if !vault_root.join(".git").exists() {
         run_git(vault_root, &["init"])?;
@@ -1533,17 +1674,24 @@ fn run_git_sync(
     // 1. Stage & commit local changes if any (tagged with this machine's device name!)
     let status = run_git(vault_root, &["status", "--porcelain"]).unwrap_or_default();
     if !status.trim().is_empty() {
+        let count = status.lines().count();
+        on_progress(SyncProgressEvent::step(format!(
+            "Committing {} local change(s)…",
+            count
+        )));
         let _ = run_git(vault_root, &["add", "-A"]);
         let commit_msg = format!("MiD sync ({})", device_name);
         let _ = run_git(vault_root, &["commit", "-m", &commit_msg]);
-        report.uploaded += status.lines().count();
+        report.uploaded += count;
     }
 
     // 2. Pull if a remote exists
     let remotes = run_git(vault_root, &["remote"]).unwrap_or_default();
     if !remotes.trim().is_empty() {
+        on_progress(SyncProgressEvent::step("Pulling from Git remote…"));
         let pull_res = run_git(vault_root, &["pull", "--no-rebase"]);
         if pull_res.is_err() {
+            on_progress(SyncProgressEvent::step("Resolving Git merge differences…"));
             // Check for unmerged conflict files
             let unmerged = run_git(vault_root, &["diff", "--name-only", "--diff-filter=U"])
                 .unwrap_or_default();
@@ -1575,12 +1723,14 @@ fn run_git_sync(
                 }
             }
             if report.conflicts.is_empty() {
+                on_progress(SyncProgressEvent::step("Pushing merged commits to Git remote…"));
                 let merge_msg = format!("MiD auto-merge ({})", device_name);
                 let _ = run_git(vault_root, &["commit", "-m", &merge_msg]);
                 let _ = git_push_if_remote(vault_root, cfg);
             }
         } else {
             // Clean pull -> push local commits
+            on_progress(SyncProgressEvent::step("Pushing commits to Git remote…"));
             let _ = git_push_if_remote(vault_root, cfg);
             if let Ok(changed) = run_git(vault_root, &["diff", "--name-only", "HEAD@{1}..HEAD"]) {
                 for f in changed.lines().filter(|l| !l.trim().is_empty()) {
@@ -1751,8 +1901,8 @@ mod tests {
             webdav_e2ee: false,
             ..Default::default()
         };
-        run_webdav_sync_with_backend(&vault_a, &plain_cfg, "MacBook-A", &server).unwrap();
-        run_webdav_sync_with_backend(&vault_b, &plain_cfg, "Linux-B", &server).unwrap();
+        run_webdav_sync_with_backend(&vault_a, &plain_cfg, "MacBook-A", &server, &|_| {}).unwrap();
+        run_webdav_sync_with_backend(&vault_b, &plain_cfg, "Linux-B", &server, &|_| {}).unwrap();
         assert_eq!(
             fs::read_to_string(vault_b.join("日记/2026-12-23.md")).unwrap(),
             "line 1\nline 2\nline 3\nline 4\n"
@@ -1779,9 +1929,17 @@ mod tests {
             webdav_e2ee_passphrase: "top-secret-vault-pass".to_string(),
             ..Default::default()
         };
-        let mig_report =
-            run_webdav_sync_with_backend(&vault_a, &e2ee_cfg, "MacBook-A", &server).unwrap();
+        let progress_events = std::sync::Mutex::new(Vec::<SyncProgressEvent>::new());
+        let mig_report = run_webdav_sync_with_backend(
+            &vault_a,
+            &e2ee_cfg,
+            "MacBook-A",
+            &server,
+            &|ev| progress_events.lock().unwrap().push(ev),
+        )
+        .unwrap();
         assert!(mig_report.uploaded >= 1);
+        assert!(!progress_events.lock().unwrap().is_empty());
 
         // Server must now ONLY have `.mid-e2ee/manifest.json` + `.mid-e2ee/f/*.mide` — ZERO plaintext names!
         let server_keys = server.keys();
@@ -1790,7 +1948,8 @@ mod tests {
         assert!(!server_keys.iter().any(|k| k.contains("日记") || k.ends_with(".md")));
 
         // 2. Device B still in plaintext mode tries to sync -> MUST BE BLOCKED (zero split-brain / zero leak!)
-        let blocked = run_webdav_sync_with_backend(&vault_b, &plain_cfg, "Linux-B", &server);
+        let blocked =
+            run_webdav_sync_with_backend(&vault_b, &plain_cfg, "Linux-B", &server, &|_| {});
         assert!(blocked.is_err());
         assert!(blocked.unwrap_err().contains("MacBook-A"));
         assert!(server.keys().iter().all(|k| k.starts_with(E2EE_DIR)));
@@ -1800,11 +1959,13 @@ mod tests {
             webdav_e2ee_passphrase: "wrong-pass".to_string(),
             ..e2ee_cfg.clone()
         };
-        assert!(run_webdav_sync_with_backend(&vault_b, &wrong_cfg, "Linux-B", &server).is_err());
+        assert!(
+            run_webdav_sync_with_backend(&vault_b, &wrong_cfg, "Linux-B", &server, &|_| {}).is_err()
+        );
 
         // 4. Device B enters correct passphrase -> auto-merges A's line 1 & B's offline line 4 via B's base_text!
         let b_report =
-            run_webdav_sync_with_backend(&vault_b, &e2ee_cfg, "Linux-B", &server).unwrap();
+            run_webdav_sync_with_backend(&vault_b, &e2ee_cfg, "Linux-B", &server, &|_| {}).unwrap();
         assert_eq!(b_report.auto_merged, 1);
         assert!(b_report.conflicts.is_empty());
         assert_eq!(
@@ -1815,7 +1976,8 @@ mod tests {
         // 5. Device A creates a brand-new Chinese note -> Device B downloads & discovers exact path
         fs::write(vault_a.join("秘密计划.md"), "# 加密测试\n").unwrap();
         let a_sync2 =
-            run_webdav_sync_with_backend(&vault_a, &e2ee_cfg, "MacBook-A", &server).unwrap();
+            run_webdav_sync_with_backend(&vault_a, &e2ee_cfg, "MacBook-A", &server, &|_| {})
+                .unwrap();
         assert_eq!(a_sync2.downloaded, 1); // received merged 2026-12-23.md
         assert_eq!(a_sync2.uploaded, 1); // uploaded 秘密计划.md
         assert_eq!(
@@ -1824,7 +1986,7 @@ mod tests {
         );
 
         let b_sync2 =
-            run_webdav_sync_with_backend(&vault_b, &e2ee_cfg, "Linux-B", &server).unwrap();
+            run_webdav_sync_with_backend(&vault_b, &e2ee_cfg, "Linux-B", &server, &|_| {}).unwrap();
         assert_eq!(b_sync2.downloaded, 1);
         assert_eq!(
             fs::read_to_string(vault_b.join("秘密计划.md")).unwrap(),
@@ -1832,9 +1994,14 @@ mod tests {
         );
 
         // 6. Explicit decrypt back to plaintext removes `.mid-e2ee/` and restores readable remote files
-        let dec_report =
-            decrypt_webdav_to_plaintext_with_backend(&vault_a, &e2ee_cfg, "MacBook-A", &server)
-                .unwrap();
+        let dec_report = decrypt_webdav_to_plaintext_with_backend(
+            &vault_a,
+            &e2ee_cfg,
+            "MacBook-A",
+            &server,
+            &|_| {},
+        )
+        .unwrap();
         assert!(dec_report.uploaded >= 2);
         let post_keys = server.keys();
         assert!(!post_keys.iter().any(|k| k.starts_with(E2EE_DIR)));

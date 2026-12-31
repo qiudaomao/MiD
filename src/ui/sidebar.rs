@@ -4,6 +4,7 @@ use crate::ui::{InputFocus, MiDWorkspace, SidebarRow, SidebarTab, track_ime_boun
 use crate::vault::NoteKind;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use std::time::Duration;
 
 impl MiDWorkspace {
     /// Unified Retty-style translucent macOS sidebar:
@@ -271,22 +272,50 @@ impl MiDWorkspace {
                                         .when(self.sync_in_progress, |d| {
                                             d.bg(t.accent_soft)
                                         })
-                                        .when(!self.sync_in_progress, |d| {
-                                            d.hover(|s| s.bg(t.bg_glass_hover))
-                                        })
+                                        .when(
+                                            !self.sync_in_progress && self.sync_last_error.is_some(),
+                                            |d| d.bg(t.soft_bg(t.tag_emergency)),
+                                        )
+                                        .when(
+                                            !self.sync_in_progress && self.sync_last_error.is_none(),
+                                            |d| d.hover(|s| s.bg(t.bg_glass_hover)),
+                                        )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_sync(cx);
+                                            if this.sync_in_progress || this.sync_last_error.is_some()
+                                            {
+                                                this.sync_log_open = true;
+                                            } else {
+                                                this.trigger_sync(cx);
+                                            }
                                             cx.notify();
                                         }))
-                                        .child(icon(
-                                            Icon::Refresh,
-                                            px(14.5),
-                                            if self.sync_in_progress {
-                                                t.accent_primary
-                                            } else {
-                                                t.text_secondary
-                                            },
-                                        )),
+                                        .child(if self.sync_in_progress {
+                                            icon(Icon::Refresh, px(14.5), t.accent_primary)
+                                                .with_animation(
+                                                    "sidebar-sync-spin",
+                                                    Animation::new(Duration::from_millis(900))
+                                                        .repeat(),
+                                                    |svg, delta| {
+                                                        svg.with_transformation(
+                                                            Transformation::rotate(percentage(
+                                                                delta,
+                                                            )),
+                                                        )
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            icon(
+                                                Icon::Refresh,
+                                                px(14.5),
+                                                if self.sync_last_error.is_some() {
+                                                    t.tag_emergency
+                                                } else {
+                                                    t.text_secondary
+                                                },
+                                            )
+                                            .into_any_element()
+                                        }),
                                 )
                             })
                             .child(

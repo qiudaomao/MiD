@@ -30,7 +30,8 @@ use crate::search::{
     build_search_snapshot, fuzzy_score_lower, global_search_snapshot, query_palette,
 };
 use crate::sync::{
-    ConflictChoice, SyncConflict, decrypt_webdav_to_plaintext, resolve_conflict, run_sync,
+    ConflictChoice, SyncConflict, SyncProgressEvent, decrypt_webdav_to_plaintext_with_progress,
+    resolve_conflict, run_sync_with_progress,
 };
 use crate::text_input::TextInputState;
 use crate::theme::{Theme, ThemeMode, ThemePref};
@@ -53,6 +54,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const INDEX_BATCH_SIZE: usize = 64;
@@ -711,6 +716,11 @@ pub struct MiDWorkspace {
 
     // WebDAV / Git Sync & Conflict Resolution
     pub sync_in_progress: bool,
+    pub sync_progress_text: Option<String>,
+    pub sync_last_summary: Option<String>,
+    pub sync_last_error: Option<String>,
+    pub sync_logs: Vec<(String, String, bool)>,
+    pub sync_log_open: bool,
     pub pending_conflicts: Vec<SyncConflict>,
 
     // Right-side AI Chat Sidebar (persisted as JSONL in `<vault>/.mid/chats/*.jsonl`)
@@ -935,6 +945,11 @@ impl MiDWorkspace {
             table_edit_cell: None,
             table_cell_input: TextInputState::default(),
             sync_in_progress: false,
+            sync_progress_text: None,
+            sync_last_summary: None,
+            sync_last_error: None,
+            sync_logs: Vec::new(),
+            sync_log_open: false,
             pending_conflicts: Vec::new(),
             ai_sidebar_open: false,
             ai_anim_progress: 0.0,
@@ -2160,6 +2175,27 @@ impl MiDWorkspace {
         }
     }
 
+    pub fn push_sync_log(&mut self, msg: impl Into<String>, is_error: bool) {
+        let ts = Local::now().format("%H:%M:%S").to_string();
+        self.sync_logs.push((ts, msg.into(), is_error));
+        if self.sync_logs.len() > 200 {
+            let excess = self.sync_logs.len() - 200;
+            self.sync_logs.drain(..excess);
+        }
+    }
+
+    fn apply_sync_progress_event(&mut self, ev: SyncProgressEvent) {
+        let display = if ev.total > 0 {
+            format!("[{}/{}] {}", ev.done, ev.total, ev.message)
+        } else {
+            ev.message
+        };
+        if self.sync_in_progress {
+            self.sync_progress_text = Some(display.clone());
+        }
+        self.push_sync_log(display, ev.is_error);
+    }
+
     /// Run WebDAV or Git sync on the background executor, auto-merging non-overlapping edits and
     /// popping up the manual Conflict Resolution Modal if overlapping edits cannot be auto-merged.
     pub fn trigger_sync(&mut self, cx: &mut Context<Self>) {
@@ -2176,39 +2212,99 @@ impl MiDWorkspace {
             self.sync_active_todo_to_vault();
         }
         self.sync_in_progress = true;
-        self.set_toast(self.tr("editor.syncing"));
+        self.sync_last_error = None;
+        let syncing_label = self.tr("editor.syncing").to_string();
+        self.sync_progress_text = Some(syncing_label);
+        self.push_sync_log(
+            format!("Starting {:?} sync…", self.config.sync.mode),
+            false,
+        );
         let vault_root = self.vault.root.clone();
         let sync_cfg = self.config.sync.clone();
         let device_name = self.config.effective_device_name();
 
+        let progress_queue: Arc<Mutex<Vec<SyncProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let bg_queue = progress_queue.clone();
+        let poll_queue = progress_queue.clone();
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let bg_done = done_flag.clone();
+        let poll_done = done_flag.clone();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let batch = poll_queue
+                    .lock()
+                    .map(|mut q| std::mem::take(&mut *q))
+                    .unwrap_or_default();
+                if !batch.is_empty() {
+                    let _ = this.update(cx, |ws, cx| {
+                        for ev in batch {
+                            ws.apply_sync_progress_event(ev);
+                        }
+                        cx.notify();
+                    });
+                }
+                if poll_done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { run_sync(&vault_root, &sync_cfg, &device_name) })
+                .spawn(async move {
+                    let r = run_sync_with_progress(&vault_root, &sync_cfg, &device_name, &|ev| {
+                        if let Ok(mut q) = bg_queue.lock() {
+                            q.push(ev);
+                        }
+                    });
+                    bg_done.store(true, Ordering::Release);
+                    r
+                })
                 .await;
 
+            let remaining = progress_queue
+                .lock()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default();
+
             let _ = this.update(cx, |ws, cx| {
+                for ev in remaining {
+                    ws.apply_sync_progress_event(ev);
+                }
                 ws.sync_in_progress = false;
+                ws.sync_progress_text = None;
                 match res {
                     Ok(report) => {
                         if !report.changed_files.is_empty() {
                             ws.reload_external_changes(&report.changed_files);
                         }
+                        ws.sync_last_error = None;
+                        ws.sync_last_summary = Some(report.summary.clone());
+                        ws.push_sync_log(format!("✓ {}", report.summary), false);
                         if !report.conflicts.is_empty() {
                             ws.pending_conflicts = report.conflicts;
-                            ws.notify_toast(
-                                format!(
-                                    "{} — {} conflict(s) require resolution",
-                                    report.summary,
-                                    ws.pending_conflicts.len()
-                                ),
-                                cx,
+                            let msg = format!(
+                                "{} — {} conflict(s) require resolution",
+                                report.summary,
+                                ws.pending_conflicts.len()
                             );
+                            ws.push_sync_log(msg.clone(), true);
+                            ws.notify_toast(msg, cx);
                         } else {
                             ws.notify_toast(report.summary, cx);
                         }
                     }
-                    Err(err) => ws.notify_toast(err, cx),
+                    Err(err) => {
+                        ws.sync_last_error = Some(err.clone());
+                        ws.push_sync_log(format!("✕ {}", err), true);
+                        ws.notify_toast(err, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -2229,21 +2325,74 @@ impl MiDWorkspace {
         }
         self.flush_dirty_tabs_silently();
         self.sync_in_progress = true;
-        self.set_toast(self.tr("editor.syncing"));
+        self.sync_last_error = None;
+        self.sync_progress_text = Some("Decrypting WebDAV vault…".to_string());
+        self.push_sync_log("Starting WebDAV E2EE decrypt to plaintext…", false);
         let vault_root = self.vault.root.clone();
         let sync_cfg = self.config.sync.clone();
         let device_name = self.config.effective_device_name();
+
+        let progress_queue: Arc<Mutex<Vec<SyncProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let bg_queue = progress_queue.clone();
+        let poll_queue = progress_queue.clone();
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let bg_done = done_flag.clone();
+        let poll_done = done_flag.clone();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let batch = poll_queue
+                    .lock()
+                    .map(|mut q| std::mem::take(&mut *q))
+                    .unwrap_or_default();
+                if !batch.is_empty() {
+                    let _ = this.update(cx, |ws, cx| {
+                        for ev in batch {
+                            ws.apply_sync_progress_event(ev);
+                        }
+                        cx.notify();
+                    });
+                }
+                if poll_done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    decrypt_webdav_to_plaintext(&vault_root, &sync_cfg, &device_name)
+                    let r = decrypt_webdav_to_plaintext_with_progress(
+                        &vault_root,
+                        &sync_cfg,
+                        &device_name,
+                        &|ev| {
+                            if let Ok(mut q) = bg_queue.lock() {
+                                q.push(ev);
+                            }
+                        },
+                    );
+                    bg_done.store(true, Ordering::Release);
+                    r
                 })
                 .await;
 
+            let remaining = progress_queue
+                .lock()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default();
+
             let _ = this.update(cx, |ws, cx| {
+                for ev in remaining {
+                    ws.apply_sync_progress_event(ev);
+                }
                 ws.sync_in_progress = false;
+                ws.sync_progress_text = None;
                 match res {
                     Ok(report) => {
                         if !report.changed_files.is_empty() {
@@ -2252,9 +2401,16 @@ impl MiDWorkspace {
                         ws.config.sync.webdav_e2ee = false;
                         let root = ws.vault.root.clone();
                         ws.config.save_vault_settings(&root);
+                        ws.sync_last_error = None;
+                        ws.sync_last_summary = Some(report.summary.clone());
+                        ws.push_sync_log(format!("✓ {}", report.summary), false);
                         ws.notify_toast(report.summary, cx);
                     }
-                    Err(err) => ws.notify_toast(err, cx),
+                    Err(err) => {
+                        ws.sync_last_error = Some(err.clone());
+                        ws.push_sync_log(format!("✕ {}", err), true);
+                        ws.notify_toast(err, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -4827,6 +4983,13 @@ impl MiDWorkspace {
             return;
         }
 
+        if self.sync_log_open && key == "escape" {
+            self.sync_log_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // Settings popup keyboard handling (allows full editing of Sync / AI / Hidden wildcard inputs!)
         if self.settings_open {
             if key == "escape" {
@@ -6726,6 +6889,7 @@ impl MiDWorkspace {
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
+                                                .gap(px(8.0))
                                                 .child(
                                                     div()
                                                         .text_size(px(10.5))
@@ -6734,30 +6898,174 @@ impl MiDWorkspace {
                                                 )
                                                 .child(
                                                     div()
-                                                        .id("settings-sync-now")
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(5.0))
-                                                        .px(px(12.0))
-                                                        .py(px(5.5))
-                                                        .rounded(px(6.0))
-                                                        .bg(t.accent_primary)
-                                                        .text_color(rgb(0xffffff))
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .id("settings-sync-log")
+                                                                .px(px(10.0))
+                                                                .py(px(5.5))
+                                                                .rounded(px(6.0))
+                                                                .bg(t.bg_sidebar)
+                                                                .border_1()
+                                                                .border_color(
+                                                                    if self.sync_last_error.is_some()
+                                                                    {
+                                                                        t.tag_emergency
+                                                                    } else {
+                                                                        t.border_subtle
+                                                                    },
+                                                                )
+                                                                .text_color(
+                                                                    if self.sync_last_error.is_some()
+                                                                    {
+                                                                        t.tag_emergency
+                                                                    } else {
+                                                                        t.text_secondary
+                                                                    },
+                                                                )
+                                                                .hover(|s| s.bg(t.bg_hover))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.sync_log_open = true;
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(self.tr("sync.log_btn")),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("settings-sync-now")
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.0))
+                                                                .px(px(12.0))
+                                                                .py(px(5.5))
+                                                                .rounded(px(6.0))
+                                                                .bg(t.accent_primary)
+                                                                .text_color(rgb(0xffffff))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.commit_settings_inputs();
+                                                                        this.trigger_sync(cx);
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(if self.sync_in_progress {
+                                                                    icon(
+                                                                        Icon::Refresh,
+                                                                        px(12.5),
+                                                                        rgb(0xffffff),
+                                                                    )
+                                                                    .with_animation(
+                                                                        "settings-sync-spin",
+                                                                        Animation::new(
+                                                                            Duration::from_millis(
+                                                                                900,
+                                                                            ),
+                                                                        )
+                                                                        .repeat(),
+                                                                        |svg, delta| {
+                                                                            svg.with_transformation(
+                                                                                Transformation::rotate(
+                                                                                    percentage(
+                                                                                        delta,
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .into_any_element()
+                                                                } else {
+                                                                    icon(
+                                                                        Icon::Refresh,
+                                                                        px(12.5),
+                                                                        rgb(0xffffff),
+                                                                    )
+                                                                    .into_any_element()
+                                                                })
+                                                                .child(if self.sync_in_progress {
+                                                                    self.tr("editor.syncing")
+                                                                } else {
+                                                                    self.tr("editor.sync_now")
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                        .when(self.sync_in_progress, |el| {
+                                            let msg = self
+                                                .sync_progress_text
+                                                .clone()
+                                                .unwrap_or_else(|| {
+                                                    self.tr("editor.syncing").to_string()
+                                                });
+                                            el.child(
+                                                div()
+                                                    .id("settings-sync-progress-banner")
+                                                    .px(px(10.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(t.accent_soft)
+                                                    .text_color(t.accent_primary)
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.sync_log_open = true;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(msg),
+                                            )
+                                        })
+                                        .when_some(
+                                            if !self.sync_in_progress {
+                                                self.sync_last_error.clone()
+                                            } else {
+                                                None
+                                            },
+                                            |el, err| {
+                                                el.child(
+                                                    div()
+                                                        .id("settings-sync-error-banner")
+                                                        .px(px(10.0))
+                                                        .py(px(7.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(t.soft_bg(t.tag_emergency))
+                                                        .border_1()
+                                                        .border_color(t.tag_emergency)
+                                                        .text_color(t.tag_emergency)
                                                         .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.commit_settings_inputs();
-                                                            this.trigger_sync(cx);
+                                                            this.sync_log_open = true;
                                                             cx.notify();
                                                         }))
-                                                        .child(icon(
-                                                            Icon::Refresh,
-                                                            px(12.5),
-                                                            rgb(0xffffff),
-                                                        ))
-                                                        .child(self.tr("editor.sync_now")),
-                                                ),
+                                                        .child(format!("⚠ {}", err)),
+                                                )
+                                            },
+                                        )
+                                        .when_some(
+                                            if !self.sync_in_progress
+                                                && self.sync_last_error.is_none()
+                                            {
+                                                self.sync_last_summary.clone()
+                                            } else {
+                                                None
+                                            },
+                                            |el, summary| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_muted)
+                                                        .child(format!("✓ {}", summary)),
+                                                )
+                                            },
                                         )
                                     }),
                             )
@@ -7897,6 +8205,388 @@ impl MiDWorkspace {
             .into_any_element()
     }
 
+    /// Scrollable Sync Activity & Error Log modal (clickable from status bar, sidebar sync button, or Settings).
+    fn render_sync_log_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let syncing = self.sync_in_progress;
+        let progress_msg = self.sync_progress_text.clone();
+        let last_err = self.sync_last_error.clone();
+        let last_summary = self.sync_last_summary.clone();
+        let has_logs = !self.sync_logs.is_empty();
+
+        div()
+            .id("sync-log-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_center()
+            .p(px(28.0))
+            .bg(rgba(0x00000078))
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.sync_log_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("sync-log-modal")
+                    .flex()
+                    .flex_col()
+                    .w(px(640.0))
+                    .max_h(px(520.0))
+                    .rounded(px(12.0))
+                    .bg(t.bg_canvas)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow_lg()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(18.0))
+                            .py(px(12.0))
+                            .rounded_t(px(11.0))
+                            .bg(t.bg_elevated)
+                            .border_b_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(if syncing {
+                                        icon(Icon::Refresh, px(15.0), t.accent_primary)
+                                            .with_animation(
+                                                "sync-log-header-spin",
+                                                Animation::new(Duration::from_millis(900)).repeat(),
+                                                |svg, delta| {
+                                                    svg.with_transformation(Transformation::rotate(
+                                                        percentage(delta),
+                                                    ))
+                                                },
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        icon(
+                                            Icon::Refresh,
+                                            px(15.0),
+                                            if last_err.is_some() {
+                                                t.tag_emergency
+                                            } else {
+                                                t.accent_primary
+                                            },
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.text_primary)
+                                            .child(self.tr("sync.log_title")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sync-log-close-x")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sync_log_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Close, px(13.0), t.text_muted)),
+                            ),
+                    )
+                    // Status / Error summary banner
+                    .when(syncing, |el| {
+                        let msg = progress_msg
+                            .clone()
+                            .unwrap_or_else(|| self.tr("editor.syncing").to_string());
+                        el.child(
+                            div()
+                                .mx(px(16.0))
+                                .mt(px(12.0))
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(t.accent_soft)
+                                .text_color(t.accent_primary)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(msg),
+                        )
+                    })
+                    .when_some(
+                        if !syncing { last_err.clone() } else { None },
+                        |el, err| {
+                            el.child(
+                                div()
+                                    .mx(px(16.0))
+                                    .mt(px(12.0))
+                                    .px(px(12.0))
+                                    .py(px(9.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.soft_bg(t.tag_emergency))
+                                    .border_1()
+                                    .border_color(t.tag_emergency)
+                                    .text_color(t.tag_emergency)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(format!("⚠ {}", err)),
+                            )
+                        },
+                    )
+                    .when_some(
+                        if !syncing && last_err.is_none() {
+                            last_summary.clone()
+                        } else {
+                            None
+                        },
+                        |el, summary| {
+                            el.child(
+                                div()
+                                    .mx(px(16.0))
+                                    .mt(px(12.0))
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.soft_bg(t.success))
+                                    .text_color(t.success)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(format!("✓ {}", summary)),
+                            )
+                        },
+                    )
+                    // Scrollable activity log (newest first for immediate visibility)
+                    .child(
+                        div()
+                            .id("sync-log-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(200.0))
+                            .max_h(px(340.0))
+                            .overflow_y_scroll()
+                            .m(px(16.0))
+                            .p(px(10.0))
+                            .gap(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(t.bg_elevated)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .font_family("monospace")
+                            .text_size(px(11.5))
+                            .when(!has_logs, |el| {
+                                el.child(
+                                    div()
+                                        .py(px(24.0))
+                                        .text_center()
+                                        .text_color(t.text_muted)
+                                        .child(self.tr("sync.log_empty")),
+                                )
+                            })
+                            .children(self.sync_logs.iter().rev().map(|(ts, msg, is_err)| {
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .py(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(t.text_muted)
+                                            .child(format!("[{}]", ts)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(if *is_err {
+                                                t.tag_emergency
+                                            } else {
+                                                t.text_primary
+                                            })
+                                            .child(msg.clone()),
+                                    )
+                            })),
+                    )
+                    // Footer actions
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(16.0))
+                            .py(px(11.0))
+                            .rounded_b(px(11.0))
+                            .bg(t.bg_elevated)
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("sync-log-copy")
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .px(px(10.0))
+                                            .py(px(5.5))
+                                            .rounded(px(6.0))
+                                            .bg(t.bg_sidebar)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .text_color(t.text_primary)
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let mut out = String::new();
+                                                if let Some(ref err) = this.sync_last_error {
+                                                    out.push_str(&format!("Last Error: {}\n", err));
+                                                }
+                                                for (ts, msg, is_err) in &this.sync_logs {
+                                                    let lvl = if *is_err { "ERROR" } else { "INFO" };
+                                                    out.push_str(&format!(
+                                                        "[{}] [{}] {}\n",
+                                                        ts, lvl, msg
+                                                    ));
+                                                }
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    out,
+                                                ));
+                                                let toast = this.tr("sync.copied_log").to_string();
+                                                this.notify_toast(toast, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(icon(Icon::Copy, px(12.0), t.text_secondary))
+                                            .child(self.tr("sync.copy_log")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sync-log-clear")
+                                            .px(px(10.0))
+                                            .py(px(5.5))
+                                            .rounded(px(6.0))
+                                            .bg(t.bg_sidebar)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .text_color(t.text_secondary)
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sync_logs.clear();
+                                                if !this.sync_in_progress {
+                                                    this.sync_last_error = None;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(self.tr("sync.clear_log")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(self.config.sync.mode != SyncMode::Off, |el| {
+                                        el.child(
+                                            div()
+                                                .id("sync-log-trigger")
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .px(px(12.0))
+                                                .py(px(5.5))
+                                                .rounded(px(6.0))
+                                                .bg(t.accent_primary)
+                                                .text_color(rgb(0xffffff))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.trigger_sync(cx);
+                                                    cx.notify();
+                                                }))
+                                                .child(if syncing {
+                                                    icon(Icon::Refresh, px(12.0), rgb(0xffffff))
+                                                        .with_animation(
+                                                            "sync-log-btn-spin",
+                                                            Animation::new(Duration::from_millis(
+                                                                900,
+                                                            ))
+                                                            .repeat(),
+                                                            |svg, delta| {
+                                                                svg.with_transformation(
+                                                                    Transformation::rotate(
+                                                                        percentage(delta),
+                                                                    ),
+                                                                )
+                                                            },
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    icon(Icon::Refresh, px(12.0), rgb(0xffffff))
+                                                        .into_any_element()
+                                                })
+                                                .child(if syncing {
+                                                    self.tr("editor.syncing")
+                                                } else {
+                                                    self.tr("editor.sync_now")
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("sync-log-close-btn")
+                                            .px(px(12.0))
+                                            .py(px(5.5))
+                                            .rounded(px(6.0))
+                                            .bg(t.bg_sidebar)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .text_color(t.text_primary)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sync_log_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child(self.tr("settings.close")),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let (mode_label, mode_bg, cursor_info, metrics_info, cmd_line) = if self.is_viewing_todos() {
@@ -8062,6 +8752,69 @@ impl MiDWorkspace {
                                     cx.notify();
                                 }))
                                 .child(format!("↑ {}", tag)),
+                        )
+                    })
+                    .when(self.sync_in_progress, |el| {
+                        let msg = self
+                            .sync_progress_text
+                            .clone()
+                            .unwrap_or_else(|| self.tr("editor.syncing").to_string());
+                        el.child(
+                            div()
+                                .id("status-sync-progress-pill")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .max_w(px(360.0))
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(t.accent_soft)
+                                .text_color(t.accent_primary)
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync_log_open = true;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    icon(Icon::Refresh, px(11.0), t.accent_primary)
+                                        .with_animation(
+                                            "status-sync-spin",
+                                            Animation::new(Duration::from_millis(900)).repeat(),
+                                            |svg, delta| {
+                                                svg.with_transformation(Transformation::rotate(
+                                                    percentage(delta),
+                                                ))
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .whitespace_nowrap()
+                                        .child(msg),
+                                ),
+                        )
+                    })
+                    .when(!self.sync_in_progress && self.sync_last_error.is_some(), |el| {
+                        el.child(
+                            div()
+                                .id("status-sync-error-pill")
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(t.soft_bg(t.tag_emergency))
+                                .text_color(t.tag_emergency)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync_log_open = true;
+                                    cx.notify();
+                                }))
+                                .child(format!("⚠ {}", self.tr("sync.error_pill"))),
                         )
                     })
                     .when_some(self.toast.clone(), |el, msg| {
@@ -8826,6 +9579,9 @@ impl Render for MiDWorkspace {
             })
             .when(!self.pending_conflicts.is_empty(), |el| {
                 el.child(self.render_conflict_overlay(cx))
+            })
+            .when(self.sync_log_open, |el| {
+                el.child(self.render_sync_log_overlay(cx))
             })
             .when(self.context_menu.is_some(), |el| {
                 el.child(self.render_context_menu_overlay(window, cx))
