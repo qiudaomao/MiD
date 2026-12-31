@@ -220,7 +220,7 @@ pub fn ensure_mid_dir(vault_root: &Path) -> PathBuf {
     if !gitignore.exists() {
         let _ = fs::write(
             &gitignore,
-            "# Machine-local MiD files (never committed)\nsync-state*.json\n*.local.json\n",
+            "# Machine-local MiD files (never committed)\nconfig.json\nsync-state*.json\n*.local.json\n",
         );
     }
     mid_dir

@@ -23,7 +23,247 @@ pub struct SyncConflict {
     pub remote_text: String,
     #[allow(dead_code)]
     pub base_text: String,
+    pub local_modified: Option<String>,
+    pub remote_modified: Option<String>,
     pub source: ConflictSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Same,
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConflictDiffRow {
+    pub local_line_no: Option<usize>,
+    pub local_text: String,
+    pub local_kind: DiffLineKind,
+    pub remote_line_no: Option<usize>,
+    pub remote_text: String,
+    pub remote_kind: DiffLineKind,
+}
+
+/// Compute aligned side-by-side diff rows between `local` and `remote` for conflict inspection.
+/// Uses exact LCS alignment (falling back to index-paired diff for very large files > 1200 lines)
+/// and pairs adjacent deletions/insertions into `Changed` rows so edits align horizontally.
+pub fn compute_side_by_side_diff(local: &str, remote: &str) -> Vec<ConflictDiffRow> {
+    let a: Vec<&str> = local.lines().collect();
+    let b: Vec<&str> = remote.lines().collect();
+    let n = a.len();
+    let m = b.len();
+
+    if n == 0 && m == 0 {
+        return Vec::new();
+    }
+
+    // Fast fallback for huge files so the UI modal opens instantaneously.
+    if n.saturating_mul(m) > 1_200_000 {
+        let max_len = n.max(m);
+        let mut rows = Vec::with_capacity(max_len);
+        for i in 0..max_len {
+            match (a.get(i), b.get(i)) {
+                (Some(&la), Some(&rb)) => {
+                    let kind = if la == rb {
+                        DiffLineKind::Same
+                    } else {
+                        DiffLineKind::Changed
+                    };
+                    rows.push(ConflictDiffRow {
+                        local_line_no: Some(i + 1),
+                        local_text: la.to_string(),
+                        local_kind: kind,
+                        remote_line_no: Some(i + 1),
+                        remote_text: rb.to_string(),
+                        remote_kind: kind,
+                    });
+                }
+                (Some(&la), None) => rows.push(ConflictDiffRow {
+                    local_line_no: Some(i + 1),
+                    local_text: la.to_string(),
+                    local_kind: DiffLineKind::Removed,
+                    remote_line_no: None,
+                    remote_text: String::new(),
+                    remote_kind: DiffLineKind::Removed,
+                }),
+                (None, Some(&rb)) => rows.push(ConflictDiffRow {
+                    local_line_no: None,
+                    local_text: String::new(),
+                    local_kind: DiffLineKind::Added,
+                    remote_line_no: Some(i + 1),
+                    remote_text: rb.to_string(),
+                    remote_kind: DiffLineKind::Added,
+                }),
+                (None, None) => {}
+            }
+        }
+        return rows;
+    }
+
+    // Trim common prefix & suffix before DP for O(diff^2) speed on typical edits
+    let mut prefix = 0usize;
+    while prefix < n && prefix < m && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (n - prefix)
+        && suffix < (m - prefix)
+        && a[n - 1 - suffix] == b[m - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut rows = Vec::with_capacity(n.max(m));
+    for i in 0..prefix {
+        rows.push(ConflictDiffRow {
+            local_line_no: Some(i + 1),
+            local_text: a[i].to_string(),
+            local_kind: DiffLineKind::Same,
+            remote_line_no: Some(i + 1),
+            remote_text: b[i].to_string(),
+            remote_kind: DiffLineKind::Same,
+        });
+    }
+
+    let ma = &a[prefix..n - suffix];
+    let mb = &b[prefix..m - suffix];
+    let an = ma.len();
+    let bm = mb.len();
+
+    let mut dp = vec![vec![0u32; bm + 1]; an + 1];
+    for i in (0..an).rev() {
+        for j in (0..bm).rev() {
+            dp[i][j] = if ma[i] == mb[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < an || j < bm {
+        if i < an && j < bm && ma[i] == mb[j] {
+            rows.push(ConflictDiffRow {
+                local_line_no: Some(prefix + i + 1),
+                local_text: ma[i].to_string(),
+                local_kind: DiffLineKind::Same,
+                remote_line_no: Some(prefix + j + 1),
+                remote_text: mb[j].to_string(),
+                remote_kind: DiffLineKind::Same,
+            });
+            i += 1;
+            j += 1;
+        } else {
+            let mut del_chunk = Vec::new();
+            let mut add_chunk = Vec::new();
+            while (i < an || j < bm) && !(i < an && j < bm && ma[i] == mb[j]) {
+                if i < an && (j == bm || dp[i + 1][j] >= dp[i][j + 1]) {
+                    del_chunk.push((prefix + i + 1, ma[i]));
+                    i += 1;
+                } else if j < bm {
+                    add_chunk.push((prefix + j + 1, mb[j]));
+                    j += 1;
+                }
+            }
+            let pair_len = del_chunk.len().max(add_chunk.len());
+            for k in 0..pair_len {
+                match (del_chunk.get(k), add_chunk.get(k)) {
+                    (Some(&(ln, lt)), Some(&(rn, rt))) => rows.push(ConflictDiffRow {
+                        local_line_no: Some(ln),
+                        local_text: lt.to_string(),
+                        local_kind: DiffLineKind::Changed,
+                        remote_line_no: Some(rn),
+                        remote_text: rt.to_string(),
+                        remote_kind: DiffLineKind::Changed,
+                    }),
+                    (Some(&(ln, lt)), None) => rows.push(ConflictDiffRow {
+                        local_line_no: Some(ln),
+                        local_text: lt.to_string(),
+                        local_kind: DiffLineKind::Removed,
+                        remote_line_no: None,
+                        remote_text: String::new(),
+                        remote_kind: DiffLineKind::Removed,
+                    }),
+                    (None, Some(&(rn, rt))) => rows.push(ConflictDiffRow {
+                        local_line_no: None,
+                        local_text: String::new(),
+                        local_kind: DiffLineKind::Added,
+                        remote_line_no: Some(rn),
+                        remote_text: rt.to_string(),
+                        remote_kind: DiffLineKind::Added,
+                    }),
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
+    for k in 0..suffix {
+        let ai = n - suffix + k;
+        let bi = m - suffix + k;
+        rows.push(ConflictDiffRow {
+            local_line_no: Some(ai + 1),
+            local_text: a[ai].to_string(),
+            local_kind: DiffLineKind::Same,
+            remote_line_no: Some(bi + 1),
+            remote_text: b[bi].to_string(),
+            remote_kind: DiffLineKind::Same,
+        });
+    }
+
+    rows
+}
+
+fn extract_frontmatter_updated(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("updated") {
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_local_file_mtime(path: &Path, text: &str) -> Option<String> {
+    if let Ok(meta) = fs::metadata(path) {
+        if let Ok(modified) = meta.modified() {
+            let dt: chrono::DateTime<Local> = modified.into();
+            return Some(dt.format("%Y-%m-%d %H:%M:%S").to_string());
+        }
+    }
+    extract_frontmatter_updated(text)
+}
+
+fn format_remote_mtime(raw_header: Option<&str>, text: &str) -> Option<String> {
+    if let Some(raw) = raw_header {
+        let trimmed = raw.trim();
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+            return Some(dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string());
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            return Some(dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string());
+        }
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    extract_frontmatter_updated(text)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,6 +662,10 @@ trait WebDavBackend {
     fn mkcol(&self, dir_path: &str) -> Result<(), String>;
     /// Delete a remote file or empty collection. Ignores 404.
     fn delete(&self, rel_path: &str) -> Result<(), String>;
+    /// Optional Last-Modified header lookup (used only when building conflict details).
+    fn get_last_modified(&self, _rel_path: &str) -> Option<String> {
+        None
+    }
 }
 
 struct UreqWebDavBackend<'a> {
@@ -694,6 +938,16 @@ impl<'a> WebDavBackend for UreqWebDavBackend<'a> {
             }
         })
     }
+
+    fn get_last_modified(&self, rel_path: &str) -> Option<String> {
+        let base = webdav_base_url(self.cfg).ok()?;
+        let url = format!("{}/{}", base, encode_url_path(rel_path));
+        let resp = self.apply_auth(self.agent.head(&url)).call().ok()?;
+        resp.header("last-modified")
+            .or_else(|| resp.header("Last-Modified"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 fn webdav_state_path(vault_root: &Path, device_name: &str) -> PathBuf {
@@ -723,25 +977,25 @@ fn save_webdav_state(vault_root: &Path, device_name: &str, state: &WebDavSyncSta
 }
 
 /// Shareable files synchronized across devices:
-/// - Notes: `.md`, `.markdown`, `.txt`
-/// - Vault MiD metadata: `.mid/config.json`, `.mid/pins.json`, `.mid/bookmarks.json`, `.mid/chats/*.jsonl`
-/// Strictly EXCLUDES local secrets (`*.local.json`) and per-device sync state (`.mid/sync-state*.json`)!
+/// - Non-hidden notes: `.md`, `.markdown`, `.txt` (rejects `.obsidian/`, `.git/`, `.trash/`, and any `.xx` hidden path)
+/// - Explicit MiD-only allowlist: `.mid/pins.json`, `.mid/bookmarks.json`, `.mid/chats/*.jsonl`
+/// Strictly EXCLUDES `.mid/config.json`, `.mid/sync-state*.json`, `*.local.json`, `.obsidian/`, and all other dotfiles/dotdirs!
 pub fn is_syncable_note(rel: &str) -> bool {
     let norm = rel.replace('\\', "/");
-    let lower = norm.to_ascii_lowercase();
-    if lower.starts_with(".mid/sync-state")
-        || lower.ends_with(".local.json")
-        || lower == ".mid/.gitignore"
-        || lower.starts_with(".mid/devices/")
-    {
-        return false;
-    }
-    if lower == ".mid/config.json"
-        || lower == ".mid/pins.json"
-        || lower == ".mid/bookmarks.json"
-        || (lower.starts_with(".mid/chats/") && lower.ends_with(".jsonl"))
-    {
+    let trimmed = norm.trim_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == ".mid/pins.json" || lower == ".mid/bookmarks.json" {
         return true;
+    }
+    if let Some(chat_name) = lower.strip_prefix(".mid/chats/") {
+        return !chat_name.is_empty()
+            && !chat_name.contains('/')
+            && !chat_name.starts_with('.')
+            && chat_name.ends_with(".jsonl");
+    }
+    // Reject ALL other dotfiles and dot-directories (.mid/config.json, .obsidian/, .git/, .trash/, .vscode/, etc.)
+    if trimmed.split('/').any(|seg| seg.starts_with('.')) {
+        return false;
     }
     lower.ends_with(".md")
         || lower.ends_with(".markdown")
@@ -1181,6 +1435,9 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
 
     let local_files = collect_local_sync_files(vault_root);
     let mut state = load_webdav_state(vault_root, device_name);
+    state.files.retain(|rel, _| is_syncable_note(rel));
+    // Never fetch or overwrite `.mid/config.json` even if an older client previously uploaded it.
+    remote_ids.remove(&keys.remote_id(".mid/config.json"));
     let mut report = SyncReport::default();
 
     // Map deterministic remote_id -> local rel_path (covers both fresh local files & pre-migration state!)
@@ -1425,11 +1682,18 @@ fn run_encrypted_webdav_sync<B: WebDavBackend>(
                             }
                         }
                         Err(()) => {
+                            let local_modified =
+                                format_local_file_mtime(&vault_root.join(&rel), local_text);
+                            let remote_lm = backend.get_last_modified(&remote_path);
+                            let remote_modified =
+                                format_remote_mtime(remote_lm.as_deref(), &remote_text);
                             report.conflicts.push(SyncConflict {
                                 rel_path: rel,
                                 local_text: local_text.clone(),
                                 remote_text,
                                 base_text: base_text.to_string(),
+                                local_modified,
+                                remote_modified,
                                 source: ConflictSource::WebDav,
                             });
                         }
@@ -1820,11 +2084,18 @@ fn run_plaintext_webdav_sync<B: WebDavBackend>(
                             report.changed_files.push(rel);
                         }
                         Err(()) => {
+                            let local_modified =
+                                format_local_file_mtime(&vault_root.join(&rel), local_text);
+                            let remote_lm = backend.get_last_modified(&rel);
+                            let remote_modified =
+                                format_remote_mtime(remote_lm.as_deref(), &remote_text);
                             report.conflicts.push(SyncConflict {
                                 rel_path: rel,
                                 local_text: local_text.clone(),
                                 remote_text,
                                 base_text: base_text.to_string(),
+                                local_modified,
+                                remote_modified,
                                 source: ConflictSource::WebDav,
                             });
                         }
@@ -1969,11 +2240,24 @@ fn run_git_sync(
                         report.changed_files.push(rel.to_string());
                     }
                     Err(()) => {
+                        let local_modified =
+                            format_local_file_mtime(&vault_root.join(rel), &local_text);
+                        let git_remote_ts = run_git(
+                            vault_root,
+                            &["log", "-1", "--format=%cI", "FETCH_HEAD", "--", rel],
+                        )
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                        let remote_modified =
+                            format_remote_mtime(git_remote_ts.as_deref(), &remote_text);
                         report.conflicts.push(SyncConflict {
                             rel_path: rel.to_string(),
                             local_text,
                             remote_text,
                             base_text,
+                            local_modified,
+                            remote_modified,
                             source: ConflictSource::Git,
                         });
                     }
@@ -2052,14 +2336,39 @@ mod tests {
 
     #[test]
     fn sync_includes_mid_config_and_jsonl_chats_but_excludes_local_state() {
-        assert!(is_syncable_note(".mid/config.json"));
+        // Explicit MiD allowlist
         assert!(is_syncable_note(".mid/pins.json"));
+        assert!(is_syncable_note(".mid/bookmarks.json"));
         assert!(is_syncable_note(".mid/chats/20261223-014500-ab12.jsonl"));
         assert!(is_syncable_note("Notes/plan.md"));
+        // Excluded MiD machine-local files
+        assert!(!is_syncable_note(".mid/config.json"));
         assert!(!is_syncable_note(".mid/sync-state.mbp.json"));
         assert!(!is_syncable_note(".mid/sync-history.local.json"));
         assert!(!is_syncable_note(".mid/secrets.local.json"));
         assert!(!is_syncable_note(".mid/.gitignore"));
+        assert!(!is_syncable_note(".mid/chats/.hidden.jsonl"));
+        // Excluded other dotfiles / dotdirs (.obsidian, .git, .trash, etc.)
+        assert!(!is_syncable_note(".obsidian/workspace.json"));
+        assert!(!is_syncable_note(".obsidian/plugins/demo/README.md"));
+        assert!(!is_syncable_note(".trash/deleted.md"));
+        assert!(!is_syncable_note(".git/COMMIT_EDITMSG.txt"));
+        assert!(!is_syncable_note("Notes/.hidden.md"));
+    }
+
+    #[test]
+    fn computes_aligned_side_by_side_conflict_diff() {
+        let local = "line 1\nlocal line 2\nline 3\nonly local\n";
+        let remote = "line 1\nremote line 2\nline 3\nonly remote 1\nonly remote 2\n";
+        let rows = compute_side_by_side_diff(local, remote);
+        assert_eq!(rows[0].local_kind, DiffLineKind::Same);
+        assert_eq!(rows[1].local_kind, DiffLineKind::Changed);
+        assert_eq!(rows[1].local_text, "local line 2");
+        assert_eq!(rows[1].remote_text, "remote line 2");
+        assert_eq!(rows[2].local_kind, DiffLineKind::Same);
+        assert_eq!(rows[3].local_kind, DiffLineKind::Changed);
+        assert_eq!(rows[4].local_line_no, None);
+        assert_eq!(rows[4].remote_kind, DiffLineKind::Added);
     }
 
     struct MemoryWebDavBackend {

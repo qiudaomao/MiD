@@ -285,6 +285,10 @@ fn tr_en(key: &str) -> &'static str {
         "conflict.keep_local" => "Keep Local",
         "conflict.use_remote" => "Use Remote",
         "conflict.keep_both" => "Keep Both",
+        "conflict.chars" => "chars",
+        "conflict.lines" => "lines",
+        "conflict.diff_lines" => "diff line(s)",
+        "conflict.unknown_time" => "Unknown time",
         // AI Sidebar
         "ai.title" => "AI Assistant",
         "ai.new_chat" => "New",
@@ -594,6 +598,10 @@ fn tr_zh(key: &str) -> &'static str {
         "conflict.keep_local" => "保留本地",
         "conflict.use_remote" => "使用远端",
         "conflict.keep_both" => "合并保留两者",
+        "conflict.chars" => "字",
+        "conflict.lines" => "行",
+        "conflict.diff_lines" => "处差异",
+        "conflict.unknown_time" => "时间未知",
         // AI Sidebar
         "ai.title" => "AI 助手",
         "ai.new_chat" => "新对话",

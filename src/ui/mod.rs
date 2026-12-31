@@ -30,9 +30,9 @@ use crate::search::{
     build_search_snapshot, fuzzy_score_lower, global_search_snapshot, query_palette,
 };
 use crate::sync::{
-    ConflictChoice, SyncConflict, SyncHistoryEntry, SyncProgressEvent, append_sync_history,
-    decrypt_webdav_to_plaintext_with_progress, load_sync_history, resolve_conflict,
-    run_sync_with_progress,
+    ConflictChoice, DiffLineKind, SyncConflict, SyncHistoryEntry, SyncProgressEvent,
+    append_sync_history, compute_side_by_side_diff, decrypt_webdav_to_plaintext_with_progress,
+    load_sync_history, resolve_conflict, run_sync_with_progress,
 };
 use crate::text_input::TextInputState;
 use crate::theme::{Theme, ThemeMode, ThemePref};
@@ -8208,8 +8208,30 @@ impl MiDWorkspace {
         };
         let remaining = self.pending_conflicts.len();
         let rel = conflict.rel_path.clone();
-        let local_preview: String = conflict.local_text.chars().take(2400).collect();
-        let remote_preview: String = conflict.remote_text.chars().take(2400).collect();
+        let local_chars = conflict.local_text.chars().count();
+        let remote_chars = conflict.remote_text.chars().count();
+        let local_lines = conflict.local_text.lines().count();
+        let remote_lines = conflict.remote_text.lines().count();
+        let local_mtime = conflict
+            .local_modified
+            .clone()
+            .unwrap_or_else(|| self.tr("conflict.unknown_time").to_string());
+        let remote_mtime = conflict
+            .remote_modified
+            .clone()
+            .unwrap_or_else(|| self.tr("conflict.unknown_time").to_string());
+
+        let diff_rows = compute_side_by_side_diff(&conflict.local_text, &conflict.remote_text);
+        let diff_count = diff_rows
+            .iter()
+            .filter(|r| r.local_kind != DiffLineKind::Same || r.remote_kind != DiffLineKind::Same)
+            .count();
+        let total_rows = diff_rows.len();
+        let visible_rows: Vec<_> = diff_rows.into_iter().take(600).collect();
+        let truncated = total_rows > visible_rows.len();
+
+        let chars_unit = self.tr("conflict.chars");
+        let lines_unit = self.tr("conflict.lines");
 
         div()
             .id("conflict-backdrop")
@@ -8219,7 +8241,7 @@ impl MiDWorkspace {
             .flex()
             .justify_center()
             .items_center()
-            .p(px(28.0))
+            .p(px(24.0))
             .bg(rgba(0x00000078))
             .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .child(
@@ -8227,18 +8249,20 @@ impl MiDWorkspace {
                     .id("conflict-modal")
                     .flex()
                     .flex_col()
-                    .w(px(780.0))
-                    .max_h(px(580.0))
+                    .w(px(900.0))
+                    .max_h(px(640.0))
                     .rounded(px(12.0))
                     .bg(t.bg_canvas)
                     .border_1()
                     .border_color(t.border_strong)
                     .shadow_lg()
+                    // Header
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(12.0))
                             .px(px(18.0))
                             .py(px(12.0))
                             .rounded_t(px(11.0))
@@ -8250,11 +8274,13 @@ impl MiDWorkspace {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(t.tag_emergency)
+                                            .truncate()
                                             .child(format!(
                                                 "{} ({}) — {}",
                                                 self.tr("conflict.title"),
@@ -8268,92 +8294,290 @@ impl MiDWorkspace {
                                             .text_color(t.text_muted)
                                             .child(self.tr("conflict.subtitle")),
                                     ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(px(10.0))
-                            .p(px(14.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(t.border_subtle)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .bg(t.bg_elevated)
-                                            .border_b_1()
-                                            .border_color(t.border_subtle)
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.accent_primary)
-                                            .child(format!(
-                                                "{} ({})",
-                                                self.tr("conflict.local"),
-                                                self.config.effective_device_name()
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("conflict-local-scroll")
-                                            .flex_1()
-                                            .min_h_0()
-                                            .overflow_y_scroll()
-                                            .p(px(10.0))
-                                            .bg(t.bg_code)
-                                            .font_family("monospace")
-                                            .text_xs()
-                                            .text_color(t.text_primary)
-                                            .child(local_preview),
-                                    ),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .rounded(px(99.0))
+                                    .bg(t.soft_bg(t.tag_important))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.tag_important)
+                                    .child(format!("Δ {} {}", diff_count, self.tr("conflict.diff_lines"))),
+                            ),
+                    )
+                    // Synchronized side-by-side diff container
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .m(px(14.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .overflow_hidden()
+                            // Column headers with modified time & char/line counts
+                            .child(
+                                div()
                                     .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .rounded(px(8.0))
-                                    .border_1()
+                                    .bg(t.bg_elevated)
+                                    .border_b_1()
                                     .border_color(t.border_subtle)
-                                    .overflow_hidden()
                                     .child(
                                         div()
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .bg(t.bg_elevated)
-                                            .border_b_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .border_r_1()
                                             .border_color(t.border_subtle)
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.tag_important)
-                                            .child(self.tr("conflict.remote")),
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent_primary)
+                                                    .child(format!(
+                                                        "{} ({})",
+                                                        self.tr("conflict.local"),
+                                                        self.config.effective_device_name()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_muted)
+                                                    .child(format!(
+                                                        "🕒 {} · {} {} · {} {}",
+                                                        local_mtime,
+                                                        local_chars,
+                                                        chars_unit,
+                                                        local_lines,
+                                                        lines_unit
+                                                    )),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .id("conflict-remote-scroll")
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
                                             .flex_1()
-                                            .min_h_0()
-                                            .overflow_y_scroll()
-                                            .p(px(10.0))
-                                            .bg(t.bg_code)
-                                            .font_family("monospace")
-                                            .text_xs()
-                                            .text_color(t.text_primary)
-                                            .child(remote_preview),
+                                            .min_w_0()
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.tag_important)
+                                                    .child(self.tr("conflict.remote")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_muted)
+                                                    .child(format!(
+                                                        "🕒 {} · {} {} · {} {}",
+                                                        remote_mtime,
+                                                        remote_chars,
+                                                        chars_unit,
+                                                        remote_lines,
+                                                        lines_unit
+                                                    )),
+                                            ),
                                     ),
+                            )
+                            // Aligned scrollable side-by-side rows
+                            .child(
+                                div()
+                                    .id("conflict-diff-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h(px(260.0))
+                                    .overflow_y_scroll()
+                                    .bg(t.bg_code)
+                                    .font_family("monospace")
+                                    .text_size(px(11.5))
+                                    .children(visible_rows.into_iter().map(|row| {
+                                        let (l_bg, l_bar, l_mark, l_mark_col) = match row.local_kind
+                                        {
+                                            DiffLineKind::Changed => (
+                                                t.soft_bg(t.tag_important),
+                                                Some(t.tag_important),
+                                                "~",
+                                                t.tag_important,
+                                            ),
+                                            DiffLineKind::Removed => (
+                                                t.soft_bg(t.tag_emergency),
+                                                Some(t.tag_emergency),
+                                                "-",
+                                                t.tag_emergency,
+                                            ),
+                                            DiffLineKind::Added => (
+                                                Hsla::from(t.bg_sidebar),
+                                                None,
+                                                " ",
+                                                t.text_muted,
+                                            ),
+                                            DiffLineKind::Same => (
+                                                Hsla::from(t.bg_code),
+                                                None,
+                                                " ",
+                                                t.text_muted,
+                                            ),
+                                        };
+                                        let (r_bg, r_bar, r_mark, r_mark_col) =
+                                            match row.remote_kind {
+                                                DiffLineKind::Changed => (
+                                                    t.soft_bg(t.accent_primary),
+                                                    Some(t.accent_primary),
+                                                    "~",
+                                                    t.accent_primary,
+                                                ),
+                                                DiffLineKind::Added => (
+                                                    t.soft_bg(t.success),
+                                                    Some(t.success),
+                                                    "+",
+                                                    t.success,
+                                                ),
+                                                DiffLineKind::Removed => (
+                                                    Hsla::from(t.bg_sidebar),
+                                                    None,
+                                                    " ",
+                                                    t.text_muted,
+                                                ),
+                                                DiffLineKind::Same => (
+                                                    Hsla::from(t.bg_code),
+                                                    None,
+                                                    " ",
+                                                    t.text_muted,
+                                                ),
+                                            };
+
+                                        div()
+                                            .flex()
+                                            .w_full()
+                                            .border_b_1()
+                                            .border_color(t.border_subtle)
+                                            // Local cell
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_start()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .bg(l_bg)
+                                                    .border_r_1()
+                                                    .border_color(t.border_subtle)
+                                                    .when_some(l_bar, |d, c| {
+                                                        d.border_l_2().border_color(c)
+                                                    })
+                                                    .px(px(6.0))
+                                                    .py(px(2.5))
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(30.0))
+                                                            .flex_shrink_0()
+                                                            .text_right()
+                                                            .text_size(px(10.0))
+                                                            .text_color(t.text_muted)
+                                                            .child(
+                                                                row.local_line_no
+                                                                    .map(|n| n.to_string())
+                                                                    .unwrap_or_default(),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(10.0))
+                                                            .flex_shrink_0()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(l_mark_col)
+                                                            .child(l_mark),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_color(t.text_primary)
+                                                            .child(if row.local_text.is_empty() {
+                                                                " ".to_string()
+                                                            } else {
+                                                                row.local_text
+                                                            }),
+                                                    ),
+                                            )
+                                            // Remote cell
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_start()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .bg(r_bg)
+                                                    .when_some(r_bar, |d, c| {
+                                                        d.border_l_2().border_color(c)
+                                                    })
+                                                    .px(px(6.0))
+                                                    .py(px(2.5))
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(30.0))
+                                                            .flex_shrink_0()
+                                                            .text_right()
+                                                            .text_size(px(10.0))
+                                                            .text_color(t.text_muted)
+                                                            .child(
+                                                                row.remote_line_no
+                                                                    .map(|n| n.to_string())
+                                                                    .unwrap_or_default(),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(10.0))
+                                                            .flex_shrink_0()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(r_mark_col)
+                                                            .child(r_mark),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_color(t.text_primary)
+                                                            .child(if row.remote_text.is_empty() {
+                                                                " ".to_string()
+                                                            } else {
+                                                                row.remote_text
+                                                            }),
+                                                    ),
+                                            )
+                                    }))
+                                    .when(truncated, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(12.0))
+                                                .py(px(8.0))
+                                                .text_center()
+                                                .text_xs()
+                                                .text_color(t.text_muted)
+                                                .child(format!(
+                                                    "… showing first 600 of {} lines",
+                                                    total_rows
+                                                )),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
