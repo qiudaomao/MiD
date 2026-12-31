@@ -4368,6 +4368,70 @@ impl MiDWorkspace {
         }
     }
 
+    /// Move a note into `dest_folder` (`Some("Dir/Sub")` or `None` for vault root),
+    /// updating any open tabs, active todo file, folder expansion state, and sidebar rows.
+    pub fn move_note_to_folder(
+        &mut self,
+        old_rel: &str,
+        dest_folder: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rename_target.is_some() {
+            self.commit_rename(cx);
+        }
+        self.flush_dirty_tabs_silently();
+        match self.vault.move_note_to_folder(old_rel, dest_folder, self.file_sort) {
+            Ok((new_rel, new_kind)) => {
+                if new_rel == old_rel {
+                    return;
+                }
+                if let Some(dir) = dest_folder.map(|d| d.trim_matches('/')).filter(|d| !d.is_empty())
+                {
+                    // Expand destination folder (and any ancestor folders) so the moved file is immediately visible
+                    let mut accum = String::new();
+                    for part in dir.split('/') {
+                        if !accum.is_empty() {
+                            accum.push('/');
+                        }
+                        accum.push_str(part);
+                        self.collapsed_folders.remove(&accum);
+                    }
+                }
+                if self.active_todo_rel.as_deref() == Some(old_rel) {
+                    if let Some(abs) = self.vault.note(&new_rel).map(|n| n.abs_path.clone()) {
+                        self.todos.file_path = abs;
+                        self.active_todo_rel = Some(new_rel.clone());
+                    }
+                }
+                for tab in &mut self.tabs {
+                    if tab.rel_path == old_rel {
+                        tab.rel_path = new_rel.clone();
+                        tab.kind = new_kind;
+                        tab.cached_meta_version = 0;
+                        tab.cached_blocks_version = 0;
+                        if new_kind != NoteKind::Todo {
+                            tab.ensure_meta_cache();
+                            if self.editor_mode != EditorMode::Edit {
+                                let vault = &self.vault;
+                                tab.ensure_preview_cache(vault);
+                            }
+                        }
+                    }
+                }
+                self.rebuild_sidebar_rows();
+                let toast = match dest_folder
+                    .map(|d| d.trim_matches('/'))
+                    .filter(|d| !d.is_empty())
+                {
+                    Some(dir) => format!("{} {}", self.tr("sidebar.moved_to"), dir),
+                    None => self.tr("sidebar.moved_to_root").to_string(),
+                };
+                self.notify_toast(toast, cx);
+            }
+            Err(err) => self.notify_toast(err, cx),
+        }
+    }
+
     /// Helper returning mutable access to whichever single-line `TextInputState` is currently focused.
     fn focused_text_input_mut(&mut self) -> Option<&mut TextInputState> {
         match self.input_focus {

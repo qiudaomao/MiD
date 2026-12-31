@@ -843,6 +843,26 @@ impl Vault {
         Ok(clean_rel)
     }
 
+    /// Move a note into `dest_folder` (`Some("Folder/Sub")` or `None` for vault root),
+    /// preserving its filename, tags, pins, bookmarks, and content.
+    pub fn move_note_to_folder(
+        &mut self,
+        old_rel: &str,
+        dest_folder: Option<&str>,
+        order: FileSortOrder,
+    ) -> Result<(String, NoteKind), String> {
+        let file_name = old_rel.rsplit('/').next().unwrap_or(old_rel);
+        let target_rel = match dest_folder
+            .map(|d| d.trim().replace('\\', "/"))
+            .map(|d| d.trim_matches('/').to_string())
+            .filter(|d| !d.is_empty())
+        {
+            Some(dir) => format!("{}/{}", dir, file_name),
+            None => file_name.to_string(),
+        };
+        self.rename_note_to_exact_rel(old_rel, target_rel, order)
+    }
+
     /// Rename a note in-place (preserving its parent folder unless a path is given),
     /// allowing the user to freely change both filename and extension (e.g. `.md` <-> `.txt`).
     pub fn rename_note(
@@ -855,11 +875,6 @@ impl Vault {
         if trimmed.is_empty() {
             return Err("Filename cannot be empty".to_string());
         }
-        let &idx = self
-            .note_index
-            .get(old_rel)
-            .ok_or_else(|| format!("Note not found: {}", old_rel))?;
-
         let new_rel = if trimmed.contains('/') {
             trimmed.trim_start_matches('/').to_string()
         } else if let Some((parent, _)) = old_rel.rsplit_once('/') {
@@ -867,6 +882,19 @@ impl Vault {
         } else {
             trimmed
         };
+        self.rename_note_to_exact_rel(old_rel, new_rel, order)
+    }
+
+    fn rename_note_to_exact_rel(
+        &mut self,
+        old_rel: &str,
+        new_rel: String,
+        order: FileSortOrder,
+    ) -> Result<(String, NoteKind), String> {
+        let &idx = self
+            .note_index
+            .get(old_rel)
+            .ok_or_else(|| format!("Note not found: {}", old_rel))?;
 
         if new_rel == old_rel {
             return Ok((new_rel, self.notes[idx].kind));
@@ -1870,6 +1898,57 @@ mod tests {
             vault.tags.get("project/alpha").map(|v| v.as_slice()),
             Some(&["Architecture Plan.md".to_string()][..])
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn moves_note_into_folder_and_back_to_root_preserving_metadata() {
+        let tmp = std::env::temp_dir().join(format!("mid_vault_move_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("Work")).unwrap();
+        fs::create_dir_all(tmp.join("Archive")).unwrap();
+        fs::write(
+            tmp.join("Plan.md"),
+            "---\ntitle: Plan\ntags:\n  - roadmap\n---\n\n# Plan\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("Archive/Plan.md"), "# Existing\n").unwrap();
+
+        let mut vault = Vault::open(tmp.clone(), "assets".to_string());
+        vault.toggle_bookmark("Plan.md");
+        vault.toggle_pin("Plan.md", FileSortOrder::ModifiedDesc);
+
+        // 1. Move root note -> Work/Plan.md
+        let (moved, kind) = vault
+            .move_note_to_folder("Plan.md", Some("Work"), FileSortOrder::ModifiedDesc)
+            .unwrap();
+        assert_eq!(moved, "Work/Plan.md");
+        assert_eq!(kind, NoteKind::Markdown);
+        assert!(tmp.join("Work/Plan.md").exists());
+        assert!(!tmp.join("Plan.md").exists());
+        assert!(vault.bookmarks.contains("Work/Plan.md"));
+        assert!(vault.pins.contains("Work/Plan.md"));
+        assert_eq!(
+            vault.tags.get("roadmap").map(|v| v.as_slice()),
+            Some(&["Work/Plan.md".to_string()][..])
+        );
+
+        // 2. Reject collision when destination already has same filename
+        assert!(
+            vault
+                .move_note_to_folder("Work/Plan.md", Some("Archive"), FileSortOrder::ModifiedDesc)
+                .is_err()
+        );
+
+        // 3. Move Work/Plan.md -> vault root (None)
+        let (back, _) = vault
+            .move_note_to_folder("Work/Plan.md", None, FileSortOrder::ModifiedDesc)
+            .unwrap();
+        assert_eq!(back, "Plan.md");
+        assert!(tmp.join("Plan.md").exists());
+        assert!(!tmp.join("Work/Plan.md").exists());
+        assert!(vault.bookmarks.contains("Plan.md"));
+        assert!(vault.pins.contains("Plan.md"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
