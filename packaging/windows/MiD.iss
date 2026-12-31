@@ -18,7 +18,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..
 OutputBaseFilename=MiD-windows-x86_64-setup
 SetupIconFile=..\..\assets\icon.ico
-UninstallDisplayIcon={app}\icon.ico
+UninstallDisplayIcon={app}\mid.exe
 UninstallDisplayName=MiD
 Compression=lzma2
 SolidCompression=yes
@@ -43,7 +43,7 @@ Source: "..\..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\MiD"; Filename: "{app}\mid.exe"; IconFilename: "{app}\icon.ico"
-Name: "{group}\Uninstall MiD"; Filename: "{uninstallexe}"
+Name: "{group}\Uninstall MiD"; Filename: "{uninstallexe}"; IconFilename: "{app}\icon.ico"
 Name: "{autodesktop}\MiD"; Filename: "{app}\mid.exe"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
 
 [Run]
