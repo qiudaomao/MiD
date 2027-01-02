@@ -109,6 +109,11 @@ fn main() {
                         // spans y = 2..14pt with zero clipping) and centers at ~18.75pt, matching our 38pt topbar!
                         traffic_light_position: Some(point(px(14.0), px(12.0))),
                     }),
+                    window_decorations: if cfg!(target_os = "linux") {
+                        Some(WindowDecorations::Client)
+                    } else {
+                        None
+                    },
                     window_background,
                     window_min_size: Some(size(px(900.0), px(600.0))),
                     ..Default::default()

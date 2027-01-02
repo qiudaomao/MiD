@@ -6291,6 +6291,9 @@ impl MiDWorkspace {
                                 window.start_window_move();
                             }
                         })
+                        .on_mouse_down(MouseButton::Right, |event, window, _| {
+                            window.show_window_menu(event.position);
+                        })
                     }),
             )
             // Transparent over native macOS NSVisualEffectView(Sidebar) vibrancy!
@@ -6769,7 +6772,8 @@ impl MiDWorkspace {
                     .hover(|s| s.bg(t.bg_hover))
                     .window_control_area(WindowControlArea::Min)
                     .when(cfg!(target_os = "linux"), |el| {
-                        el.on_click(|_, window, _| window.minimize_window())
+                        el.cursor_pointer()
+                            .on_click(|_, window, _| window.minimize_window())
                     })
                     .child(
                         icon(Icon::WinMin, px(16.0), t.text_secondary)
@@ -6789,7 +6793,8 @@ impl MiDWorkspace {
                     .hover(|s| s.bg(t.bg_hover))
                     .window_control_area(WindowControlArea::Max)
                     .when(cfg!(target_os = "linux"), |el| {
-                        el.on_click(|_, window, _| window.zoom_window())
+                        el.cursor_pointer()
+                            .on_click(|_, window, _| window.zoom_window())
                     })
                     .child(
                         icon(max_icon, px(15.0), t.text_secondary)
@@ -6809,7 +6814,8 @@ impl MiDWorkspace {
                     .hover(|s| s.bg(rgb(0xe81123)))
                     .window_control_area(WindowControlArea::Close)
                     .when(cfg!(target_os = "linux"), |el| {
-                        el.on_click(|_, window, _| window.remove_window())
+                        el.cursor_pointer()
+                            .on_click(|_, window, _| window.remove_window())
                     })
                     .child(
                         icon(Icon::WinClose, px(16.0), t.text_secondary)
@@ -10413,6 +10419,9 @@ impl Render for MiDWorkspace {
         let t = self.theme;
         let focus_for_ime = self.focus_handle.clone();
         let entity_for_ime = cx.entity().clone();
+        let linux_csd_resizable = cfg!(target_os = "linux")
+            && matches!(window.window_decorations(), Decorations::Client { .. })
+            && !window.is_maximized();
 
         div()
             .id("mid-root")
@@ -10420,6 +10429,9 @@ impl Render for MiDWorkspace {
             .flex()
             .flex_col()
             .size_full()
+            .when(linux_csd_resizable, |el| {
+                el.border_1().border_color(t.border_subtle)
+            })
             // Translucent frosted vibrancy backdrop (backed by macOS NSVisualEffectView blur)
             .bg(t.bg_vibrancy)
             .text_color(t.text_primary)
@@ -10919,6 +10931,121 @@ impl Render for MiDWorkspace {
             })
             .when(self.context_menu.is_some(), |el| {
                 el.child(self.render_context_menu_overlay(window, cx))
+            })
+            .when(linux_csd_resizable, |el| {
+                // 8-direction invisible resize handles for frameless Linux CSD windows
+                el.child(
+                    div()
+                        .id("csd-resize-top")
+                        .absolute()
+                        .top_0()
+                        .left(px(8.0))
+                        .right(px(8.0))
+                        .h(px(4.0))
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(ResizeEdge::Top);
+                        }),
+                )
+                .child(
+                    div()
+                        .id("csd-resize-bottom")
+                        .absolute()
+                        .bottom_0()
+                        .left(px(8.0))
+                        .right(px(8.0))
+                        .h(px(5.0))
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(ResizeEdge::Bottom);
+                        }),
+                )
+                .child(
+                    div()
+                        .id("csd-resize-left")
+                        .absolute()
+                        .left_0()
+                        .top(px(8.0))
+                        .bottom(px(8.0))
+                        .w(px(5.0))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(ResizeEdge::Left);
+                        }),
+                )
+                .child(
+                    div()
+                        .id("csd-resize-right")
+                        .absolute()
+                        .right_0()
+                        .top(px(44.0))
+                        .bottom(px(8.0))
+                        .w(px(5.0))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(ResizeEdge::Right);
+                        }),
+                )
+                .child(
+                    div()
+                        .id("csd-resize-tl")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .cursor(CursorStyle::ResizeUpLeftDownRight)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(ResizeEdge::TopLeft);
+                        }),
+                )
+                .child(
+                    div()
+                        .id("csd-resize-tr")
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .cursor(CursorStyle::ResizeUpRightDownLeft)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(ResizeEdge::TopRight);
+                        }),
+                )
+                .child(
+                    div()
+                        .id("csd-resize-bl")
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .cursor(CursorStyle::ResizeUpRightDownLeft)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(ResizeEdge::BottomLeft);
+                        }),
+                )
+                .child(
+                    div()
+                        .id("csd-resize-br")
+                        .absolute()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .cursor(CursorStyle::ResizeUpLeftDownRight)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_resize(ResizeEdge::BottomRight);
+                        }),
+                )
             })
     }
 }
