@@ -59,6 +59,10 @@ objc2-foundation = { version = "0.3", optional = true }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSVisualEffectView", "NSAppearance", "NSView", "NSWindow", "NSGraphics", "NSMenu", "NSMenuItem", "NSColor", "NSControl"], optional = true }
 objc2-quartz-core = { version = "0.3", features = ["CALayer"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 uses libc::ENOATTR removed on Linux in libc >= 0.2.190
+libc = ">=0.2.155, <=0.2.189"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
