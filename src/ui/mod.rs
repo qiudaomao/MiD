@@ -6266,19 +6266,32 @@ impl MiDWorkspace {
             spread_radius: px(0.0),
         }];
 
+        let show_client_controls = cfg!(target_os = "windows")
+            || (cfg!(target_os = "linux")
+                && matches!(window.window_decorations(), Decorations::Client { .. }));
+
         div()
             .relative()
             .flex()
             .items_center()
             .h(px(if cfg!(target_os = "macos") { 38.0 } else { 44.0 }))
-            .when(!cfg!(target_os = "windows"), |el| el.pr(px(10.0)))
-            // Full-topbar drag surface underneath interactive controls (fixes Windows dragging everywhere on empty topbar!)
+            .when(!show_client_controls, |el| el.pr(px(10.0)))
+            // Full-topbar drag surface underneath interactive controls (Windows WM_NCHITTEST + Linux Wayland/X11 start_window_move)
             .child(
                 div()
                     .id("topbar-drag-bg")
                     .absolute()
                     .inset_0()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "linux"), |el| {
+                        el.on_mouse_down(MouseButton::Left, |event, window, _| {
+                            if event.click_count >= 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
+                    }),
             )
             // Transparent over native macOS NSVisualEffectView(Sidebar) vibrancy!
             .child(
@@ -6669,7 +6682,7 @@ impl MiDWorkspace {
                                 },
                             )),
                     )
-                    .when(cfg!(target_os = "windows"), |el| {
+                    .when(show_client_controls, |el| {
                         el.child(self.render_windows_controls(is_maximized))
                     }),
             )
@@ -6755,6 +6768,9 @@ impl MiDWorkspace {
                     .h_full()
                     .hover(|s| s.bg(t.bg_hover))
                     .window_control_area(WindowControlArea::Min)
+                    .when(cfg!(target_os = "linux"), |el| {
+                        el.on_click(|_, window, _| window.minimize_window())
+                    })
                     .child(
                         icon(Icon::WinMin, px(16.0), t.text_secondary)
                             .group_hover("win-min", |s| s.text_color(t.text_primary)),
@@ -6772,6 +6788,9 @@ impl MiDWorkspace {
                     .h_full()
                     .hover(|s| s.bg(t.bg_hover))
                     .window_control_area(WindowControlArea::Max)
+                    .when(cfg!(target_os = "linux"), |el| {
+                        el.on_click(|_, window, _| window.zoom_window())
+                    })
                     .child(
                         icon(max_icon, px(15.0), t.text_secondary)
                             .group_hover("win-max", |s| s.text_color(t.text_primary)),
@@ -6789,6 +6808,9 @@ impl MiDWorkspace {
                     .h_full()
                     .hover(|s| s.bg(rgb(0xe81123)))
                     .window_control_area(WindowControlArea::Close)
+                    .when(cfg!(target_os = "linux"), |el| {
+                        el.on_click(|_, window, _| window.remove_window())
+                    })
                     .child(
                         icon(Icon::WinClose, px(16.0), t.text_secondary)
                             .group_hover("win-close", |s| s.text_color(rgb(0xffffff))),

@@ -100,6 +100,7 @@ fn main() {
             };
             cx.open_window(
                 WindowOptions {
+                    app_id: Some("com.mid.notes".into()),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("MiD".into()),
